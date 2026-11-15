@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from sanitaire import schema
 
@@ -13,11 +13,14 @@ ROOT = Path(__file__).resolve().parents[3]
 SCHEMA = json.loads((ROOT / "schemas" / "sanitaire.schema.json").read_text(encoding="utf-8"))
 FIXTURES = sorted((ROOT / "fixtures").glob("*.json"))
 
-DEFINITIONS: dict[str, tuple[str, type[BaseModel]]] = {
-    "event": ("Event", schema.Event),
-    "log_entry": ("LogEntry", schema.LogEntry),
-    "checkpoint": ("Checkpoint", schema.Checkpoint),
-    "receipt": ("Receipt", schema.Receipt),
+DEFINITIONS: dict[str, tuple[str, TypeAdapter]] = {
+    "event": ("Event", TypeAdapter(schema.Event)),
+    "log_entry": ("LogEntry", TypeAdapter(schema.LogEntry)),
+    "checkpoint": ("Checkpoint", TypeAdapter(schema.Checkpoint)),
+    "receipt": ("Receipt", TypeAdapter(schema.Receipt)),
+    "kernel_config": ("KernelConfig", TypeAdapter(schema.KernelConfig)),
+    "api_request": ("ApiRequest", TypeAdapter(schema.ApiRequest)),
+    "api_response": ("ApiResponse", TypeAdapter(schema.ApiResponse)),
 }
 
 
@@ -25,7 +28,7 @@ def load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def definition_for(path: Path) -> tuple[str, type[BaseModel]]:
+def definition_for(path: Path) -> tuple[str, TypeAdapter]:
     return DEFINITIONS[path.name.split(".")[0]]
 
 
@@ -47,10 +50,10 @@ def test_fixture_matches_json_schema(path: Path) -> None:
 
 @pytest.mark.parametrize("path", FIXTURES, ids=lambda path: path.name)
 def test_fixture_round_trips_through_pydantic(path: Path) -> None:
-    _, model = definition_for(path)
+    _, adapter = definition_for(path)
     raw = load(path)
-    dumped = model.model_validate(raw).model_dump(mode="json", by_alias=True, exclude_none=True)
-    assert dumped == raw
+    value = adapter.validate_python(raw)
+    assert adapter.dump_python(value, mode="json", by_alias=True, exclude_none=True) == raw
 
 
 def test_unknown_fields_are_rejected() -> None:

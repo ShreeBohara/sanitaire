@@ -1,0 +1,21 @@
+{
+  "op": "decide",
+  "request": {
+    "action": "request_credential",
+    "arguments": {
+      "scope": {
+        "label": {
+          "confidentiality": "public",
+          "endorsements": [],
+          "integrity": "untrusted",
+          "origins": [
+            "feed://github.com/example/cli/issues/4417"
+          ]
+        },
+        "value": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      }
+    },
+    "resource": "credential://npm/publish-token",
+    "subject": "spiffe://example.org/agent/release-agent"
+  }
+}

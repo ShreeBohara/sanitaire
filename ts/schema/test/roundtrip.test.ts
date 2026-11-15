@@ -17,6 +17,9 @@ const definitions: Record<string, string> = {
   log_entry: "LogEntry",
   checkpoint: "Checkpoint",
   receipt: "Receipt",
+  kernel_config: "KernelConfig",
+  api_request: "ApiRequest",
+  api_response: "ApiResponse",
 };
 
 const ajv = new Ajv2020({ strict: true, allErrors: true, allowUnionTypes: true });

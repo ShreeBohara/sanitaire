@@ -1,0 +1,12 @@
+{
+  "clock": {
+    "start_ms": 1794000000000,
+    "step_ms": 1,
+    "type": "manual"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "kernel": "spiffe://example.org/sanitaire/kernel",
+  "key_seed": "0000000000000000000000000000000000000000000000000000000000000000",
+  "policies": "",
+  "trusted_kernels": []
+}
