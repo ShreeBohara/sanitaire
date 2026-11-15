@@ -1,0 +1,116 @@
+{
+  "files_scanned": 4,
+  "findings": [
+    {
+      "location": {
+        "column": 13,
+        "file": ".claude/settings.local.json",
+        "line": 5
+      },
+      "message": "password in a command (PGPA********) in plaintext, probably saved by \"don't ask again\".",
+      "name": "secret-in-agent-config",
+      "rule": "SAN202",
+      "severity": "critical"
+    },
+    {
+      "location": {
+        "column": 49,
+        "file": ".mcp.json",
+        "line": 6
+      },
+      "message": "GitHub token (ghp_********) in plaintext.",
+      "name": "secret-in-agent-config",
+      "rule": "SAN202",
+      "severity": "critical"
+    },
+    {
+      "location": {
+        "column": 54,
+        "file": ".mcp.json",
+        "line": 10
+      },
+      "message": "database URL with a password (post********) in plaintext.",
+      "name": "secret-in-agent-config",
+      "rule": "SAN202",
+      "severity": "critical"
+    },
+    {
+      "location": {
+        "column": 21,
+        "file": ".claude/settings.json",
+        "line": 3
+      },
+      "message": "`defaultMode` is `bypassPermissions`: Claude Code runs every tool call without asking.",
+      "name": "permission-bypass",
+      "rule": "SAN203",
+      "severity": "medium"
+    },
+    {
+      "location": {
+        "column": 1,
+        "file": ".claude/settings.local.json",
+        "line": 1
+      },
+      "message": "Claude Code's personal settings file is under version control; every command approved with \"don't ask again\" lands in it verbatim.",
+      "name": "claude-local-settings-committed",
+      "rule": "SAN201",
+      "severity": "medium"
+    },
+    {
+      "location": {
+        "column": 7,
+        "file": ".claude/settings.local.json",
+        "line": 6
+      },
+      "message": "`Bash(*)` is always allowed: Claude Code may run any shell command without asking.",
+      "name": "permission-bypass",
+      "rule": "SAN203",
+      "severity": "medium"
+    },
+    {
+      "location": {
+        "column": 5,
+        "file": "package.json",
+        "line": 6
+      },
+      "message": "Script `agent` runs an agent with `--dangerously-skip-permissions`.",
+      "name": "permission-bypass",
+      "rule": "SAN203",
+      "severity": "medium"
+    },
+    {
+      "location": {
+        "column": 5,
+        "file": ".mcp.json",
+        "line": 3
+      },
+      "message": "MCP server `github` runs `@modelcontextprotocol/server-github` without a pinned version.",
+      "name": "unpinned-mcp-server",
+      "rule": "SAN204",
+      "severity": "low"
+    },
+    {
+      "location": {
+        "column": 5,
+        "file": ".mcp.json",
+        "line": 8
+      },
+      "message": "MCP server `postgres` runs image `mcp/postgres` without a tag or digest.",
+      "name": "unpinned-mcp-server",
+      "rule": "SAN204",
+      "severity": "low"
+    }
+  ],
+  "graph": {
+    "edges": [],
+    "nodes": []
+  },
+  "summary": {
+    "critical": 3,
+    "high": 0,
+    "low": 2,
+    "medium": 4
+  },
+  "tool": "sanitaire",
+  "version": "0.0.0"
+}

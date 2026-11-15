@@ -1,0 +1,8 @@
+{
+  "name": "workspace-fixture",
+  "private": true,
+  "scripts": {
+    "test": "vitest run",
+    "agent": "claude -p \"fix the failing build\" --dangerously-skip-permissions"
+  }
+}

@@ -1,0 +1,184 @@
+//! A small YAML tree with source positions, so every finding can point at a line.
+//!
+//! Parsing uses `saphyr`, a YAML 1.2 parser, so GitHub's `on:` key stays the string `on` rather
+//! than turning into the boolean YAML 1.1 would make it.
+
+use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+
+/// A YAML node and where it starts (1-based line and column).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    /// The value.
+    pub value: Value,
+    /// 1-based line.
+    pub line: usize,
+    /// 1-based column.
+    pub column: usize,
+}
+
+/// A YAML value. Scalars other than null, booleans and strings are kept as their text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// `null` or an empty value.
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// A string, or any other scalar as written.
+    Str(String),
+    /// A sequence.
+    Seq(Vec<Node>),
+    /// A mapping, in document order.
+    Map(Vec<Entry>),
+}
+
+/// One key of a mapping, with the key's own position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// The key, rendered as a string.
+    pub key: String,
+    /// 1-based line of the key.
+    pub line: usize,
+    /// 1-based column of the key.
+    pub column: usize,
+    /// The value.
+    pub value: Node,
+}
+
+static EMPTY_MAP: &[Entry] = &[];
+static EMPTY_SEQ: &[Node] = &[];
+
+impl Node {
+    /// The value under `key`, if this is a mapping that has it.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Node> {
+        self.entries()
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| &entry.value)
+    }
+
+    /// The entries of a mapping (empty for anything else).
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        match &self.value {
+            Value::Map(entries) => entries,
+            _ => EMPTY_MAP,
+        }
+    }
+
+    /// The items of a sequence (empty for anything else).
+    #[must_use]
+    pub fn items(&self) -> &[Node] {
+        match &self.value {
+            Value::Seq(items) => items,
+            _ => EMPTY_SEQ,
+        }
+    }
+
+    /// The text of a scalar: strings as they are, booleans as `true`/`false`, null as nothing.
+    #[must_use]
+    pub fn text(&self) -> Option<String> {
+        match &self.value {
+            Value::Str(text) => Some(text.clone()),
+            Value::Bool(flag) => Some(flag.to_string()),
+            Value::Null | Value::Seq(_) | Value::Map(_) => None,
+        }
+    }
+
+    /// Every scalar string anywhere below this node, with its node.
+    pub fn strings(&self) -> Vec<(&str, &Node)> {
+        let mut found = Vec::new();
+        self.collect_strings(&mut found);
+        found
+    }
+
+    fn collect_strings<'a>(&'a self, found: &mut Vec<(&'a str, &'a Node)>) {
+        match &self.value {
+            Value::Str(text) => found.push((text, self)),
+            Value::Seq(items) => items.iter().for_each(|item| item.collect_strings(found)),
+            Value::Map(entries) => entries
+                .iter()
+                .for_each(|entry| entry.value.collect_strings(found)),
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
+}
+
+/// Parses the first document of `text`.
+///
+/// # Errors
+/// Returns the parser's message if the YAML is malformed.
+pub fn parse(text: &str) -> Result<Node, String> {
+    let documents = MarkedYaml::load_from_str(text).map_err(|error| error.to_string())?;
+    Ok(documents.first().map_or(
+        Node {
+            value: Value::Null,
+            line: 1,
+            column: 1,
+        },
+        convert,
+    ))
+}
+
+fn convert(node: &MarkedYaml<'_>) -> Node {
+    let value = match &node.data {
+        YamlData::Value(scalar) => match scalar {
+            Scalar::Null => Value::Null,
+            Scalar::Boolean(flag) => Value::Bool(*flag),
+            Scalar::Integer(number) => Value::Str(number.to_string()),
+            Scalar::FloatingPoint(number) => Value::Str(number.to_string()),
+            Scalar::String(text) => Value::Str(text.to_string()),
+        },
+        YamlData::Representation(text, _, _) => Value::Str(text.to_string()),
+        YamlData::Sequence(items) => Value::Seq(items.iter().map(convert).collect()),
+        YamlData::Mapping(entries) => Value::Map(
+            entries
+                .iter()
+                .map(|(key, value)| Entry {
+                    key: key_text(key),
+                    line: key.span.start.line(),
+                    column: key.span.start.col() + 1,
+                    value: convert(value),
+                })
+                .collect(),
+        ),
+        YamlData::Tagged(_, inner) => convert(inner).value,
+        YamlData::Alias(_) | YamlData::BadValue => Value::Null,
+    };
+    Node {
+        value,
+        line: node.span.start.line(),
+        column: node.span.start.col() + 1,
+    }
+}
+
+fn key_text(key: &MarkedYaml<'_>) -> String {
+    match convert(key).value {
+        Value::Str(text) => text,
+        Value::Bool(flag) => flag.to_string(),
+        Value::Null => String::new(),
+        Value::Seq(_) | Value::Map(_) => "<complex key>".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn keeps_on_as_a_string_key_and_records_positions() {
+        let node = parse("name: triage\non:\n  issues:\n    types: [opened]\n").unwrap();
+        let on = node.get("on").unwrap();
+        assert_eq!(on.line, 3);
+        let types = on.get("issues").unwrap().get("types").unwrap();
+        assert_eq!(types.items()[0].text().as_deref(), Some("opened"));
+        assert_eq!(types.items()[0].line, 4);
+    }
+
+    #[test]
+    fn malformed_yaml_is_an_error() {
+        assert!(parse("a: [unclosed\n").is_err());
+    }
+}

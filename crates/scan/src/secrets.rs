@@ -1,0 +1,107 @@
+//! High-confidence secret detectors for agent configuration files.
+//!
+//! These look for credentials where they should never be: in the settings and MCP configurations
+//! that coding agents read, and that infostealers now harvest. They are deliberately narrow; a
+//! general secret scanner such as gitleaks belongs in pre-commit and CI as well.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+struct Detector {
+    kind: &'static str,
+    pattern: Regex,
+}
+
+#[allow(clippy::expect_used)]
+static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
+    [
+        (
+            "GitHub token",
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,})\b",
+        ),
+        ("npm token", r"\bnpm_[A-Za-z0-9]{36}\b"),
+        ("AWS access key", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+        ("Slack token", r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+        ("Anthropic API key", r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+        (
+            "OpenAI API key",
+            r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
+        ),
+        ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        ("Stripe live key", r"\b[sr]k_live_[0-9A-Za-z]{20,}"),
+        (
+            "private key",
+            r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----",
+        ),
+        (
+            "database URL with a password",
+            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:/\s@]+:[^@\s]{3,}@",
+        ),
+        (
+            "password in a command",
+            r#"(?i)(?:\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ]|\s-p['"]?)[^\s'"$]{6,}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, pattern)| Detector {
+        kind,
+        pattern: Regex::new(pattern).expect("secret patterns are valid"),
+    })
+    .collect()
+});
+
+/// A secret found in some text, redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Secret {
+    /// What kind of secret it looks like.
+    pub kind: &'static str,
+    /// A redacted preview: the first four characters, then asterisks.
+    pub redacted: String,
+    /// Byte offset of the match in the text.
+    pub offset: usize,
+}
+
+/// Every secret in `text`, in order of appearance. Values that are references rather than
+/// literals (`${VAR}`, `$VAR`, `${{ secrets.X }}`, `env:` lookups) never match.
+#[must_use]
+pub fn find(text: &str) -> Vec<Secret> {
+    let mut found = DETECTORS
+        .iter()
+        .flat_map(|detector| {
+            detector.pattern.find_iter(text).map(|hit| Secret {
+                kind: detector.kind,
+                redacted: redact(hit.as_str()),
+                offset: hit.start(),
+            })
+        })
+        .collect::<Vec<_>>();
+    found.sort_by_key(|secret| secret.offset);
+    found.dedup_by_key(|secret| secret.offset);
+    found
+}
+
+fn redact(secret: &str) -> String {
+    let visible = secret.chars().take(4).collect::<String>();
+    format!("{visible}{}", "*".repeat(8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_literals_and_ignores_references() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        assert_eq!(find(&format!("token: {token}"))[0].kind, "GitHub token");
+        assert!(find("token: ${GITHUB_TOKEN}").is_empty());
+        assert!(find("password: ${{ secrets.DB_PASSWORD }}").is_empty());
+        let hits = find("Bash(PGPASSWORD=hunter2hunter psql -h db)");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].redacted, "PGPA********");
+        assert_eq!(
+            find("postgres://app:s3cretpass@db:5432/app")[0].kind,
+            "database URL with a password"
+        );
+    }
+}

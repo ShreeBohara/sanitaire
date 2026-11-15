@@ -1,7 +1,8 @@
 //! The `sanitaire` command-line interface.
 //!
-//! Phase 2 ships schema and conformance tooling. `scan`, `guard`, `gateway`, `serve`, `verify`
-//! and `replay` arrive in later phases (see `docs/roadmap.md`).
+//! `scan` finds attack paths for AI agents in a repository. Schema and conformance tooling serve
+//! code generation. `guard`, `gateway`, `serve`, `verify` and `replay` arrive in later phases (see
+//! `docs/roadmap.md`).
 
 use std::{
     fs,
@@ -25,12 +26,44 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Find attack paths for AI agents: CI workflows, agent settings and MCP configurations.
+    Scan(ScanArgs),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
     /// Conformance vectors shared by every binding.
     #[command(subcommand)]
     Conformance(ConformanceCommand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Format {
+    /// Human-readable text.
+    Text,
+    /// JSON, with the merged attack graph.
+    Json,
+    /// SARIF 2.1.0, for GitHub code scanning.
+    Sarif,
+}
+
+#[derive(Debug, clap::Args)]
+struct ScanArgs {
+    /// Repository to scan.
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    /// Write the report to this file instead of standard output.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Exit with status 1 if any finding is at least this severe: low, medium, high, critical or
+    /// none.
+    #[arg(long, default_value = "high")]
+    fail_on: String,
+    /// Path prefix to leave out, relative to the repository (repeatable).
+    #[arg(long)]
+    exclude: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -67,11 +100,45 @@ enum SchemaCommand {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Scan(args) => scan(&args),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),
         Command::Conformance(ConformanceCommand::Check { dir }) => check_vectors(&dir),
     }
+}
+
+fn scan(args: &ScanArgs) -> Result<()> {
+    let threshold = match args.fail_on.as_str() {
+        "none" => None,
+        level => Some(sanitaire_scan::Severity::parse(level).with_context(|| {
+            format!("--fail-on must be low, medium, high, critical or none, not {level}")
+        })?),
+    };
+    let options = sanitaire_scan::Options {
+        exclude: args.exclude.clone(),
+    };
+    let report = sanitaire_scan::scan(&args.path, &options)
+        .with_context(|| format!("scanning {}", args.path.display()))?;
+    let text = match args.format {
+        Format::Text => sanitaire_scan::text::render(&report),
+        Format::Json => sanitaire_schema::to_pretty_json(&serde_json::to_value(&report)?)?,
+        Format::Sarif => {
+            sanitaire_schema::to_pretty_json(&sanitaire_scan::sarif::to_sarif(&report))?
+        }
+    };
+    match &args.output {
+        Some(path) => {
+            fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        }
+        None => print!("{text}"),
+    }
+    if let (Some(threshold), Some(worst)) = (threshold, report.worst())
+        && worst >= threshold
+    {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn vector_paths(dir: &Path) -> Result<Vec<PathBuf>> {

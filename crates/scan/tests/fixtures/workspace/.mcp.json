@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_EXAMPLEexampleEXAMPLEexample00000000" }
+    },
+    "postgres": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "mcp/postgres", "postgresql://app:hunter2hunter@db.internal:5432/app"]
+    },
+    "git": { "command": "uvx", "args": ["mcp-server-git==0.6.2"] }
+  }
+}
