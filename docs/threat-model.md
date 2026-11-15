@@ -1,0 +1,150 @@
+---
+title: Threat model
+description: Assets, adversaries, trust boundaries, assumptions, STRIDE analysis and attack trees for Sanitaire.
+---
+
+**Status:** v0.1 (2026-11-14). It is reviewed at the end of every roadmap phase and whenever a trust
+boundary changes. Section references (§) point to [Semantics v0.1](../specs/semantics/semantics-v0.1.md).
+
+## 1. System under analysis
+
+```
+ principal ──► agents ──► tools / MCP servers ──► external systems
+                 │  ▲            │
+         adapters│  │provenance  │ results (labeled)
+                 ▼  │ tokens     ▼
+             ┌──────────────── kernel (in-process) ────────────────┐
+             │ labels · SEIQR · gate (Cedar) · Biscuit · evidence  │
+             └──────┬───────────────────┬──────────────────┬───────┘
+                    │ events (async)    │ issue / revoke   │ apply rung
+                    ▼                   ▼                  ▼
+              control plane      broker + secret      actuators
+              (containment,      backends             (sandboxes, egress,
+               receipts, UI)                           identity providers)
+```
+
+Components:
+- **Kernel:** in each agent process.
+- **Adapters:** framework hooks, the MCP gateway and launcher, and the A2A extension.
+- **Broker:** with its secret backends.
+- **Actuators.**
+- **Control plane:** the server and the Observatory UI.
+- **Sanitaire's own build and release pipeline.**
+
+## 2. Assets
+
+| # | Asset | Why it matters |
+|---|---|---|
+| A1 | Credentials and grants | The prize in nearly every 2026 agent incident (Clinejection, s1ngularity, Composio) |
+| A2 | Systems reachable through tools | Production deploys, payments, repositories, packages |
+| A3 | Confidential data | Must not reach exfiltration sinks |
+| A4 | Integrity of evidence | Receipts must prove what was contained and when |
+| A5 | Availability of the swarm | Containment must not become a denial-of-service lever |
+| A6 | The policy set | Weakening it silently would disable the gate |
+| A7 | Sanitaire's supply chain | Security tools are prime targets; the Trivy action and LiteLLM were both compromised in 2026 |
+
+## 3. Adversaries
+
+| # | Adversary | Capability |
+|---|---|---|
+| ADV1 | Content injector | Writes untrusted content agents will read: web pages, email, issues, pull requests, documents |
+| ADV2 | Malicious or compromised tool or MCP server | Poisoned descriptions, malicious results, rug-pulls |
+| ADV3 | Compromised agent | After exposure, fully controls the agent's reasoning and calls any visible tool with any arguments |
+| ADV4 | Malicious peer agent (A2A) | Sends crafted tasks and messages; may present a validly signed card |
+| ADV5 | Supply-chain attacker | Targets Sanitaire's dependencies, CI and release artifacts |
+| ADV6 | Taint forger / quarantine abuser | Tries to forge labels or flood signals to trigger mass quarantine |
+| ADV7 | Network attacker | Observes or alters traffic between components |
+
+Out of scope:
+- a malicious principal;
+- an attacker with code execution in the kernel's own process;
+- physical attacks;
+- denial of service against upstream providers.
+
+## 4. Trust boundaries
+
+| # | Boundary | Rule |
+|---|---|---|
+| TB1 | Model ↔ kernel | **The model is untrusted.** Nothing the model says changes a label, a compartment or a decision (G1, ADR-0006) |
+| TB2 | Kernel ↔ control plane | Authenticated, encrypted; the kernel keeps deciding if this link is down (ADR-0003) |
+| TB3 | MCP and A2A protocol boundaries | Provenance tokens are verified; missing or invalid means untrusted (§5.4) |
+| TB4 | Broker ↔ secret backends | Credentials are injected below the model and never enter model context (§6.4) |
+| TB5 | Agent runtime ↔ operating system | Hooks are cooperative; OS isolation is the enforcement backstop |
+| TB6 | Approval channel | Approvals are bound to a canonical hash of the resolved action (§5.3) |
+| TB7 | Source ↔ CI/CD ↔ registries | Pinned actions, least-privilege tokens, signed provenance on releases |
+
+## 5. Assumptions
+
+| # | Assumption | If it fails |
+|---|---|---|
+| AS1 | OS isolation (sandbox, Landlock, network policy) holds | A compromised agent can bypass the hook layer: e.g., a shell command writing a file that a `Write` matcher never sees. This is why actuators exist |
+| AS2 | The kernel process is intact | Out of scope |
+| AS3 | Ed25519, SHA-256 and Biscuit's cryptography hold | Evidence and tokens can be forged |
+| AS4 | Adapters intercept the declared seams | Observe-only seams (OpenAI `RunHooks`, provider-hosted tools) cannot enforce. Agents that can become exposed must not use them for high-sensitivity tools |
+| AS5 | Integrity declarations in first-party tool manifests are honest | A lying first-party tool could launder data. Third-party tools default to untrusted |
+| AS6 | Principals authenticate their channels | Spoofed principal input would be wrongly trusted |
+
+## 6. STRIDE by component
+
+| Component | Spoofing | Tampering | Repudiation | Information disclosure | Denial of service | Elevation of privilege |
+|---|---|---|---|---|---|---|
+| Kernel | Forged provenance tokens → co-signed third-party blocks, verified on receipt | Label stripping → append-only Biscuit | Unlogged decisions → every decision is an event | Secrets in context → injection below the model | Expensive policies → bounded evaluation, benchmarks | Model talks its way past the gate → TB1; gate is a pure function |
+| Adapters / MCP gateway | Spoofed MCP client identity → identity from `_meta` and auth, not self-report | Altered tool results → labeled by server manifest, untrusted by default | — | Credentials in stdio server env → launcher withholds at spawn | Gateway outage → kernel fails closed on high sinks | Hooks bypassed by shell → OS isolation (AS1) |
+| Broker | Impersonated requester → SPIFFE identity, mutual auth | Upstream credential overridden by client header (the ContextForge flaw) → never accept client-supplied upstream credentials | Unattributed issuance → issuance events with delegation chain | Broker breach leaks stored secrets (Composio) → short TTLs, minimal retention, dynamic secrets | Backend slow → cached deny for high sinks | Derived authority outliving its parent → derivation closure (§8.1) |
+| Actuators | Fake "succeeded" → outcomes recorded, revocations verified by probes | — | Unrecorded actions → `containment_action` events | Frozen state leaked → evidence store access control | Mass quarantine → cascade budget, quorum (§7.2) | Actuator credentials abused → least privilege per actuator |
+| Control plane / UI | Session theft → OAuth, short sessions | Log rewritten → hash chain plus signed checkpoints, optional Rekor anchoring | Disputed incident → receipts (§10.3) | Evidence leaks secrets → secrets never logged; labels only | Event floods → rate limits, backpressure | Policy widened silently → narrowing check plus principal approval (§6.6) |
+| CI/CD and releases | Compromised maintainer token → OIDC trusted publishing, no long-lived tokens | Poisoned cache or action → SHA-pinned actions, no PR cache writes, zizmor | Unsigned artifacts → Sigstore signatures, SLSA provenance | Secrets in logs → masked; no secrets in PR workflows | Runner abuse → concurrency limits | `pull_request_target` with untrusted checkout → forbidden |
+
+## 7. Attack trees
+
+**AT1: Exfiltrate a high-sensitivity credential (A1).**
+
+| Path | Mitigation |
+|---|---|
+| (a) Inject → ask the agent to request it | Fence and gate deny; the request itself confirms T2 (§4.3, §6.2) |
+| (b) Inject → get a healthy agent to request it on the attacker's behalf (confused deputy) | Delegation carries exposure (P3), so the healthy agent becomes exposed first |
+| (c) Inject → read a credential at rest (`.npmrc`, `settings.local.json`, workspace token) | Credential files are high-sensitivity sinks; `scan` finds secrets at rest (Phase 3); OS isolation (AS1) |
+| (d) Mint a derived credential while exposed | Delegation is a sensitive sink for the delegator (§6.4); model-checked (`Derive`) |
+| (e) Use a credential that should have been revoked | Verified revocation and derivation closure (§8) |
+
+**AT2: Evade containment by laundering provenance (A1, A2).**
+
+| Path | Mitigation |
+|---|---|
+| (a) Summarize untrusted content and pass it on as "own words" | P3: everything an exposed agent produces is untrusted |
+| (b) Write to memory, read it back later | P5: labels are stored with data at write time |
+| (c) Route through a trusted-looking tool that echoes input | Echoing tools must declare outputs untrusted; third-party tools default to untrusted |
+| (d) Fragment a request across turns (FragFuse) | Labels join across the context; refined mode applies only to authority-bearing arguments traced by deterministic data flow (P4) |
+
+**AT3: Turn containment into denial of service (A5).**
+
+| Path | Mitigation |
+|---|---|
+| (a) Forge taint on healthy agents | Labels are co-signed; forged tokens are rejected |
+| (b) Trigger many trifectas cheaply | Hard rungs need deterministic T2 evidence; cascade budget plus quorum |
+| (c) Exploit contagious blocking behavior (CORBA) | Containment is driven by recorded events, not by agent messages |
+
+**AT4: Tamper with evidence (A4).** Rewriting, deleting or reordering entries breaks the hash chain or
+a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromised control plane.
+
+**AT5: Compromise Sanitaire's own release (A7).**
+
+| Path | Mitigation |
+|---|---|
+| Poison a dependency | Lockfiles, Dependabot, cargo-deny/pip-audit, review |
+| Poison CI | SHA-pinned actions, zizmor, least privilege, no PR cache writes |
+| Steal a publish token | OIDC trusted publishing; no long-lived tokens exist |
+
+## 8. Residual risks
+
+| Risk | Status |
+|---|---|
+| Injected agents steering *within* allowed, low-sensitivity actions (COBRA-style branch steering) | Bounded by sink sensitivity, not prevented |
+| Side channels through timing or error messages | Not addressed in v0.1 |
+| Over-tainting reduces utility | Measured against topology and mitigated by refined mode, endorsement and epidemiological targeting (Phase 9) |
+| Hooks that silently fail open in some frameworks | Each adapter documents whether it can enforce; observe-only seams are flagged |
+| Approval fatigue | Approvals are rare and hash-bound, but humans still approve the wrong thing |
+
+## 9. Change log
+
+- v0.1 (2026-11-14): initial model.

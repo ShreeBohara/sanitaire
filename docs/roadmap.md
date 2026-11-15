@@ -1,0 +1,40 @@
+---
+title: Roadmap
+description: The ten phases from foundations to v2.0, with what each one ships.
+---
+
+Every phase ends with something you can run or read, and each phase keeps the previous one working.
+
+| # | Phase | Ships | Status |
+|---|---|---|---|
+| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | **In progress** |
+| 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Planned |
+| 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | Planned (first public release) |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | Planned |
+| 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
+| 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
+| 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
+| 8 | **Observatory** | Real-time WebGL UI and a zero-cost in-browser playground | Planned (v1.0) |
+| 9 | **Arena and research** | Open containment benchmark, adaptive attackers, epidemiology and composition results, preprint | Planned |
+| 10 | **Radar, hardening, ecosystem** | Learned triage that can only tighten (ADR-0006), SLSA L3, a containment conformance suite | Planned (v2.0) |
+
+## Phase 1 exit criteria
+
+- [x] Semantics v0.1 published
+- [x] TLA+ model checks its invariants and liveness, with non-vacuity witnesses
+- [x] Schema single source of truth with round-trip tests in Rust, Python and TypeScript
+- [x] Threat model and control crosswalk published
+- [x] ADR-0001 to ADR-0010
+- [ ] CI green on Linux, macOS and Windows (needs the public repository)
+- [ ] Docs site live (needs a Cloudflare account)
+
+## How we measure progress
+
+The scoreboard is containment, not attack-success rates alone:
+- time-to-containment;
+- collateral quarantine rate;
+- revocation completeness;
+- recovery fidelity;
+- utility under attack, measured by topology.
+
+These are defined in the Arena (Phase 9).
