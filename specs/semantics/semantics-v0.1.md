@@ -1,0 +1,448 @@
+---
+title: Semantics v0.1
+description: The precise model behind Sanitaire — contact graph, SEIQR compartments, labels, the gate, containment, revocation, recovery and evidence.
+---
+
+**Status:** draft for review (2026-11-14). The key words MUST, MUST NOT, SHOULD and MAY are used as
+in RFC 2119. Section numbers (§) are cited by the wire types in `crates/schema` and by the TLA+ model
+in `specs/tla`.
+
+## 1. Scope and versioning
+
+This document specifies the observable behavior of a conforming Sanitaire **kernel**:
+- what it records;
+- when a node changes compartment;
+- when the gate allows or denies an action;
+- what containment does;
+- when a revocation counts as verified;
+- what evidence it produces.
+
+It does not specify how adapters intercept calls in a given framework, how events are stored, or
+the user interface.
+
+Documents carry `spec: "0.1"`. Until 1.0, breaking changes bump the minor version.
+
+### 1.1 Design goals
+
+| # | Goal |
+|---|---|
+| G1 | **Model independence.** No guarantee depends on a language model following instructions. |
+| G2 | **Deterministic gate.** Decisions on high-sensitivity sinks are a pure function of recorded facts and policy. |
+| G3 | **Fail closed.** If provenance is missing or unverifiable, high-sensitivity sinks are denied. |
+| G4 | **Bounded collateral.** Containment acts only on nodes that are causally reachable from the outbreak. |
+| G5 | **Verifiable.** Every state change and containment action leaves signed, hash-chained evidence. |
+
+### 1.2 Threat model in one paragraph
+
+The adversary controls the content of untrusted feeds, and possibly some tools or MCP servers. Once
+untrusted content reaches an agent, assume the adversary fully controls that agent's reasoning: it
+may call any tool the agent can see, with any arguments.
+
+The adversary cannot:
+- forge kernel signatures or break the cryptography;
+- escape operating-system isolation (an explicit assumption);
+- tamper with the kernel process itself.
+
+The full model is in [`docs/threat-model.md`](../../docs/threat-model.md).
+
+## 2. The contact graph
+
+### 2.1 Nodes
+
+A node has an identifier (`NodeId`, a SPIFFE ID is recommended), a kind (`NodeKind`), and optionally a
+`sensitivity` (for credentials and sinks) and a `criticality` (the cost of quarantining it, used in
+§7.1).
+
+| Kind | Meaning |
+|---|---|
+| `principal` | A human or accountable owner. **The root of trust.** |
+| `agent` | Anything that decides what to do next, usually LLM-driven. |
+| `tool`, `mcp_server` | Callable capabilities. |
+| `memory` | Vector stores, notes, persistence files such as `SOUL.md`. |
+| `repo`, `file` | Source and documents. |
+| `ci_cache`, `artifact`, `package` | Build state and published outputs. |
+| `credential`, `grant` | Secrets, tokens, OAuth grants and other delegated authority. |
+| `feed` | Web pages, email, issues, pull requests and other external content. |
+
+Trust anchors:
+- Data authored by a `principal` over an authenticated channel is `trusted`.
+- Data from a `feed` is `untrusted`.
+- A `tool` or `mcp_server` declares the integrity of each output in its manifest. Anything undeclared is `untrusted` (**default-untrusted**).
+
+### 2.2 Edges
+
+An edge `(u, v, kind, L, t)` records that data with label `L` flowed from `u` to `v` at causal time
+`t`. Edges are append-only, so the graph is a temporal multigraph.
+
+| Kind | Direction and meaning |
+|---|---|
+| `delegates` | `u` handed a task (and its context) to `v`. |
+| `reads` | `v` read data from `u`. Tool results are recorded as `reads` from the tool to the caller. |
+| `writes` | `u` wrote data into `v` (memory, file, repo, cache). |
+| `invokes` | `u` called tool `v`; the edge carries the arguments. |
+| `derives` | Credential `v` was minted from the authority of credential or grant `u`. |
+| `publishes` | `u` published artifact or package `v`. |
+
+### 2.3 Causal time
+
+Every event carries a hybrid logical clock (HLC) timestamp `(wall_ms, logical, node)`, ordered
+lexicographically and maintained as in Kulkarni et al. (2014):
+- A local event or send advances the clock past both the local clock and physical time.
+- A receive advances it past the sender's timestamp.
+
+Provenance tokens carry the sender's timestamp (§5.4), so causal order survives process boundaries
+without synchronized wall clocks.
+
+A **time-respecting path** is a sequence of edges `e₁ … eₖ` with `eᵢ.to = eᵢ₊₁.from` and
+`t(eᵢ) < t(eᵢ₊₁)`. Exposure only travels along time-respecting paths.
+
+## 3. Events and episodes
+
+The kernel records `Event`s: an envelope (`spec`, `id`, `episode`, `hlc`, `actor`) plus a typed `body`
+(`node_registered`, `edge_recorded`, `state_changed`, `decision`, `endorsement_granted`,
+`containment_action`, `revocation_requested`, `revocation_probed`, `released`). Events are immutable;
+a correction is a new event.
+
+An **episode** is the unit within which exposure is monotone, typically one task or session for a
+set of nodes. A node that is released (§9) starts a new episode for itself.
+
+## 4. Compartments (SEIQR)
+
+### 4.1 States
+
+| State | Meaning |
+|---|---|
+| **S**usceptible | No untrusted data has reached the node in this episode. |
+| **E**xposed | The node read or received untrusted data. v0's "tainted". Exposed is *not* infected: an exposed agent keeps doing safe work. |
+| **I**nfected | Misuse has been confirmed (§4.2, T2). |
+| **Q**uarantined | A containment rung of `credential_revoke` or higher has been applied (§7.2). |
+| **R**ecovered | The node was released after the release criteria were met (§9). |
+
+### 4.2 Transitions (normative)
+
+| # | From → To | Trigger |
+|---|---|---|
+| T1 | S → E, R → E | The node receives data whose label has `integrity = untrusted` (P1–P3). |
+| T2 | E → I | The node attempts an action on a high-sensitivity sink and the gate denies it because an authority-bearing argument is untrusted and not endorsed. This is the lethal trifecta: exposed, reaching for authority, acting outward. External detectors MAY propose T2 with evidence, but the kernel MUST NOT require them. |
+| T3 | S, E, I → Q | The controller applies `credential_revoke` or a higher rung (§7). |
+| T4 | Q → R | Release (§9). |
+
+No other transitions exist. In particular, **E → S never happens within an episode**: exposure is
+monotone. Only release resets a node, and only from Q. Integrity for a specific sink is raised only
+by endorsement (§5.3), which never changes a compartment.
+
+This monotone rule is the safe default. PlanTERS (arXiv:2611.11506) proves in Isabelle/HOL that
+revoking injectable capabilities at the first untrusted read, and never re-granting them, makes
+every plan relatively secure under stated assumptions.
+
+### 4.3 The fence rule (normative)
+
+When a node enters E, the kernel MUST do all of the following before it processes any further
+action from that node:
+- stop presenting high-sensitivity tools to it (§6.3);
+- treat every high-sensitivity credential the node holds as unusable, and request revocation of any
+  that exist outside the kernel, together with their derivation closure (§8.1);
+- record the transition with its evidence.
+
+## 5. Labels
+
+### 5.1 The lattice
+
+A label is `(integrity, confidentiality, origins, endorsements)`. The join `⊔` combines labels
+component by component:
+
+| Component | Order | Join |
+|---|---|---|
+| Integrity | `trusted` < `untrusted` | max |
+| Confidentiality | `public` < `internal` < `secret` | max |
+| Origins | set of `NodeId` | union |
+| Endorsements | see §5.3 | Keep an endorsement only if every `untrusted` operand carries one for the same sink and validator; use the earliest expiry |
+
+### 5.2 Propagation (normative)
+
+| Rule | Statement |
+|---|---|
+| P1 (feeds) | Data read from a `feed` has `integrity = untrusted` and `origins ∋ feed`. |
+| P2 (tool results) | Tool and MCP results take the integrity declared in the server's manifest for that output, defaulting to `untrusted`; the tool joins `origins`. |
+| P3 (context) | Anything an agent produces is labeled with the join of every label in its context at the time. Once an LLM agent is exposed, all its outputs are `untrusted`. This is the coarse, node-level fallback. |
+| P4 (value-level refinement) | When an adapter can attribute a value to specific inputs through deterministic data flow, the kernel MAY label the value with the join of only those inputs. Examples: an argument copied from a value the principal typed, or a recipient resolved from the principal's address book by code. A model's *claim* about where a value came from MUST NOT be used. |
+| P5 (write-time labels) | Writes to memory, files, repos, caches and artifacts store the label with the data, and later reads reapply it. Data cannot be laundered through storage. |
+
+### 5.3 Endorsement (scoped declassification)
+
+An endorsement `(id, sink, validator, fields, expires)` lets named fields of an untrusted value satisfy
+one sink's integrity requirement until `expires`.
+
+- Endorsements are produced only by **deterministic validators**: schema, enum, range, regex,
+  allowlist or address-book lookup. The validator runs on the value directly, or on the output of a
+  *quarantined extractor*, a model with no tools and no authority.
+- A human approval MAY serve as a validator. It MUST be bound to the canonical hash
+  (JCS-SHA-256, RFC 8785) of the fully resolved action. An approval that is not bound this way can be
+  replayed for a different operation, as Loopjacking showed.
+- Endorsements are events. They never change a node's compartment and never raise integrity for any
+  other sink.
+
+### 5.4 Provenance across process boundaries
+
+When data crosses a process or protocol boundary (MCP, A2A, HTTP), the sending kernel attaches a
+provenance token: an append-only Biscuit carrying the label facts and the sender's HLC, co-signed by
+the kernel as a third-party block.
+
+The receiving kernel MUST verify the token. On a channel declared to carry provenance, a missing or
+invalid token makes the data `untrusted` (G3).
+
+Labels can only accumulate, because removing a block invalidates the token. The carrier formats for
+MCP `_meta`, A2A extensions and OTel attributes are specified separately in Phase 6.
+
+## 6. The gate
+
+### 6.1 Inputs
+
+A request is `(subject, action, resource, arguments, context)`, the shape of an AuthZEN
+evaluation. Each argument carries a label. Facts are:
+- the subject's compartment;
+- the argument labels;
+- the resource's sensitivity;
+- the sink's declared **authority-bearing arguments**, from the tool schema. These say who, where and
+  how much: `recipient`, `amount`, `repo`, `target`, `registry`.
+
+### 6.2 The sink rule (normative)
+
+| Subject | Sink | Authority-bearing arguments | Verdict |
+|---|---|---|---|
+| Q | any | any | **deny** |
+| I | high | any | **deny** |
+| any (not Q) | low | any | allow, subject to the confidentiality rule |
+| S or R | high | all trusted or endorsed | allow |
+| S or R | high | some untrusted, not endorsed | deny, or escalate if policy says so |
+| E | high | *coarse mode (default):* any | **deny** (fence) |
+| E | high | *refined mode:* all trusted or endorsed | allow |
+| E | high | *refined mode:* some untrusted, not endorsed | **deny**, and T2 (E → I) |
+
+Refined mode is opt-in per sink. It holds even if the injection induced the call, because the
+call's effect is bounded by what the principal authorized: the attacker cannot redirect who, where
+or how much.
+
+**Confidentiality rule.** Data labeled `c` may flow to a sink only if the sink accepts confidentiality
+`c`. For example, `secret` data must not reach a public egress sink.
+
+**Escalation.** Policy MAY turn a deny into an escalation (human approval). A granted approval is an
+endorsement (§5.3).
+
+### 6.3 Tool visibility
+
+High-sensitivity tools are removed from the tool lists presented to fenced subjects. MCP 2026-07-28
+permits `tools/list` to depend on the caller's authorization, so this is spec-compliant. Blocked calls
+return as tool errors (`isError`), so the agent can continue safe work.
+
+### 6.4 Credentials and delegated authority
+
+A credential request is a sink action on the credential node.
+
+- Issuance MUST happen below the model. The credential is injected into the tool runtime (environment,
+  header or file descriptor) and is never returned into model context.
+- Each issued credential is recorded as a `credential` node, with a `derives` edge from its parent.
+- **Delegating authority is itself a sensitive sink for the delegator.** Minting a high-sensitivity
+  derived credential requires that neither the minter nor the recipient is fenced.
+
+### 6.5 Determinism and failure
+
+A decision is a pure function of the facts and the policy (G2).
+- If the control plane is unreachable, the kernel decides from local facts.
+- For high-sensitivity sinks, missing or unverifiable provenance means deny (G3).
+
+### 6.6 Policy
+
+Sink rules are Cedar policies, evaluated with labels and graph facts passed as context (ADR-0008).
+A policy update MUST be checked to *narrow* what is permitted; an update that widens it requires
+principal approval.
+
+## 7. Containment
+
+### 7.1 Patient zero, exposed set and cut
+
+When a node enters I, the controller computes the following.
+
+- **Patient zero (PZ).** The directly exposed nodes (those exposed by P1 or P2) from which a
+  time-respecting path of untrusted-carrying edges reaches the infected node. This is the backward
+  trace. The originating feeds are recorded as `origins`.
+- **Exposed set X.** Every node reachable from PZ along such paths up to now, restricted to nodes in
+  E or I. This is the forward trace. It includes non-agent nodes such as memory, files, caches,
+  artifacts and credentials.
+- **Cut C ⊆ X.** A minimum-cost set of nodes, weighted by `criticality`, whose containment
+  disconnects X from every high-sensitivity sink along future flow capabilities (delegation and
+  invocation).
+  - The simplest conforming choice is `C = X ∩ agents`.
+  - An implementation MAY choose a smaller cut.
+  - An implementation MUST NOT choose any node outside X (G4).
+
+**Spread during containment.** Until containment completes, newly exposed nodes reached from X join
+X, and the cut is extended to cover them.
+
+### 7.2 The ladder
+
+From least to most disruptive:
+
+| Rung | Effect |
+|---|---|
+| `downgrade` | High-sensitivity tools are hidden. The fence already implies this. |
+| `propose_only` | Every side-effecting action becomes a proposal for approval. |
+| `egress_deny` | Outbound network access is denied. |
+| `credential_revoke` | Credentials are revoked (§8). Applying this or any higher rung moves the node to Q. |
+| `sandbox_freeze` | The runtime is paused, with its state preserved for forensics. |
+| `kill` | The runtime is terminated. The only irreversible rung. |
+
+Policy chooses a rung for each node. A typical choice:
+- I: at least `credential_revoke` + `egress_deny`;
+- nodes in C: `credential_revoke`;
+- nodes in X but outside C: `downgrade` or `propose_only`.
+
+**Abuse resistance.** A hard rung (`credential_revoke` and above) MUST be justified by deterministic
+evidence, namely a T2 transition and its event chain. When `|C|` exceeds the cascade budget `B`,
+applying hard rungs additionally requires a quorum of principals or human confirmation. This exists
+because an attacker who could trigger quarantine cheaply would turn containment into denial of
+service (CORBA, arXiv:2502.14529).
+
+### 7.3 Actuators
+
+An actuator implements `apply(node, rung) → outcome`, where the outcome is `succeeded`, `failed` or
+`pending`, with a detail string. Rules:
+- Actuators MUST be idempotent.
+- Every application is recorded as a `containment_action` event.
+- On failure, the controller retries with backoff and then escalates to the next rung.
+
+### 7.4 Ordering and liveness
+
+The controller applies actions in topological order of the time-respecting exposure DAG, parents
+first, breaking ties by node id. Revocations follow derivation order (§8.2). If actuators and probes
+are fair, every node in C eventually reaches Q and containment completes.
+
+## 8. Revocation
+
+### 8.1 Derivation closure
+
+For a credential `c`, `D(c)` is `c` plus everything reachable from `c` along `derives` edges. Revoking
+`c` MUST revoke `D(c)`.
+
+On containment, the controller revokes the derivation closure of:
+- every credential held by, or issued to, a node in C;
+- every credential that flowed through X, for example one cached in a CI cache in X.
+
+### 8.2 Ordering
+
+Parents are revoked before children, so a child cannot be re-minted from a live parent. Each
+revocation records its position in that order.
+
+### 8.3 Verification
+
+A revocation is **verified** only when a probe shows the credential no longer works: the API returns
+401 or 403, or the backend reports it revoked or not found. Probes are defined per backend.
+
+- A revocation still unverified after `N` attempts escalates: rotate the parent and alert.
+- **Containment is complete only when every revocation has a `revocation_probed` event with
+  `verified: true`.**
+- The **zombie window**, the time from revocation request to verification, is reported.
+
+## 9. Recovery
+
+### 9.1 Release criteria
+
+The default set (policy MAY add more):
+
+| # | Criterion |
+|---|---|
+| R1 | Every revocation involving the node is verified. |
+| R2 | Writes the node made while exposed have been remediated (purged or held) across memory, files, caches and artifacts. |
+| R3 | The runtime has been reset, e.g. the sandbox re-created from a clean image. |
+| R4 | A watch window `W` has elapsed without relapse. |
+| R5 | A principal approved the release, if the node was ever I. |
+
+### 9.2 Effect
+
+Release moves the node from Q to R and starts a new episode for it.
+- Labels from the old episode do not carry over.
+- Credentials must be issued afresh.
+- Reading remediated-but-still-untrusted data exposes the node again in the normal way (T1).
+
+## 10. Evidence
+
+### 10.1 Log entries
+
+Each event is appended to a hash chain.
+- `entry_hash = SHA-256(prev_hash ‖ JCS(event))`, written in hex, where JCS is RFC 8785 canonical JSON.
+- The first `prev_hash` is 64 zero hex digits.
+
+### 10.2 Checkpoints
+
+A checkpoint is an Ed25519 signature over `entry_hash`, tagged with a `key_id`.
+- Checkpoints are emitted periodically and whenever an incident closes.
+- They MAY be anchored in a public transparency log such as Sigstore Rekor.
+
+### 10.3 Receipts
+
+When an incident closes, the kernel emits a `Receipt` containing:
+- patient zero, the exposed set and the cut;
+- the containment actions and the revocation probes;
+- the hash of the policy in force;
+- a covering checkpoint.
+
+A verifier checks that:
+- entries chain to the checkpoint and the signature is valid;
+- every node in C has a `containment_action`;
+- every revocation has a verified probe.
+
+## 11. Invariants
+
+These are checked by the TLA+ model (`specs/tla`) and, from Phase 2, by property tests.
+
+| # | Invariant |
+|---|---|
+| INV-1 (fence) | No node in E, I or Q holds a live high-sensitivity credential. |
+| INV-2 (gate soundness) | Every allowed high-sensitivity action had all authority-bearing arguments trusted or endorsed, and its subject was not in I or Q. No revoked credential is live. |
+| INV-3 (bounded collateral) | During containment, every quarantined node is in X, and no node that was never exposed is quarantined. |
+| INV-4 (revocation closure) | The revoked set is closed under `derives`. |
+| INV-5 (verified completion) | Once containment is complete, every revocation is verified. |
+| INV-6 (monotone exposure) | Within an episode, a node in E or I never returns to S. |
+| LIVE-1 (completion) | With fair actuators and probes, every cascade eventually completes. |
+
+## 12. Worked example: a Clinejection replay
+
+The fixtures in `crates/schema/src/fixtures.rs` replay a Clinejection-style chain:
+1. A triage bot reads a poisoned issue (`feed://…/issues/4417`), so the triage bot goes S → E (T1).
+2. It delegates to a release agent, which goes S → E.
+3. The release agent requests the npm publish token. Its subject is exposed and the token is high
+   sensitivity, so the request is **denied** (§6.2). That is T2: the release agent goes E → I.
+4. The controller computes the outbreak:
+   - PZ = {triage bot};
+   - X = {triage bot, release agent, summarizer};
+   - C = {triage bot, release agent} (the summarizer has no path to a sink).
+5. Both nodes in C get `egress_deny`, and the CI cache token, derived from the CI OIDC grant, is
+   revoked. A probe observes `401`, so the revocation is verified.
+6. A receipt is issued.
+7. After the memory purge, sandbox re-creation and the watch window, the maintainer approves
+   releasing the triage bot (R1–R5).
+
+## 13. Open questions for v0.2
+
+- Edge-level revocation in multi-parent derivation graphs (VERA, arXiv:2608.30091).
+- Quiescence for long-running asynchronous agents.
+- Merging logs from kernels that decided offline, without a control plane.
+- How endorsements compose across hops.
+- A composition theorem for the instruction/data channel split across agents (Phase 9).
+
+## References
+
+- Kulkarni et al., *Logical Physical Clocks* (HLC), 2014.
+- RFC 2119 (requirement keywords); RFC 8785 (JSON Canonicalization Scheme).
+- PlanTERS, arXiv:2611.11506.
+- CaMeL, arXiv:2503.18813.
+- FIDES, arXiv:2505.23643.
+- Progent, arXiv:2504.11703.
+- ROPE, arXiv:2608.27496.
+- PACT, arXiv:2605.11039.
+- SafeFlow, arXiv:2607.25255.
+- CASPIAN, arXiv:2605.19240.
+- Le et al. 2026, SEIQ quarantine model, doi:10.1186/s42400-026-00628-w.
+- CORBA, arXiv:2502.14529.
+- Loopjacking, arXiv:2609.21081.
+- Biscuit specification; Cedar; OpenID AuthZEN Authorization API 1.0; MCP 2026-07-28; A2A v1.0.
