@@ -1,0 +1,909 @@
+//! The kernel: state, operations, and the JSON API every binding exposes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ed25519_dalek::SigningKey;
+use sanitaire_schema::{
+    ApiRequest, ApiResponse, Argument, Checkpoint, Confidentiality, EdgeKind, Endorsement,
+    ErrorCode, Event, EventBody, EventId, ExposedNode, GateAction, GateRequest, Hlc, Integrity,
+    KernelConfig, KernelInfo, Label, LogEntry, NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity,
+    SinkProfile, SpecVersion, TokenFacts, Verdict,
+};
+
+use crate::{
+    KernelError,
+    clock::HybridClock,
+    evidence::{self, EvidenceLog},
+    gate::{self, Facts, PolicyEngine, SinkType},
+    graph::{Graph, Ix},
+    label::{self, Endorsements, Standing},
+    token,
+};
+
+/// Backend recorded on revocations the kernel requests before a broker is attached (Phase 4).
+const UNASSIGNED_BACKEND: &str = "unassigned";
+
+/// The gate's decision on one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ruling {
+    /// The verdict.
+    pub verdict: Verdict,
+    /// Policies that determined it.
+    pub policy: String,
+    /// Reason codes.
+    pub reasons: Vec<String>,
+    /// The decision event and any state change it caused.
+    pub events: Vec<Event>,
+}
+
+/// A provenance kernel. See the [crate documentation](crate).
+///
+/// Every mutating operation validates its input before changing anything, so a failed operation
+/// leaves the kernel exactly as it was. Every change is recorded as an event in the evidence log.
+#[derive(Debug)]
+pub struct Kernel {
+    kernel: NodeId,
+    episode: String,
+    clock: HybridClock,
+    checkpoint_key: SigningKey,
+    token_key: biscuit_auth::KeyPair,
+    trusted_kernels: Vec<biscuit_auth::PublicKey>,
+    graph: Graph,
+    sinks: BTreeMap<NodeId, SinkProfile>,
+    policy: PolicyEngine,
+    endorsements: Endorsements,
+    /// Credentials each node obtained through an allowed `request_credential`.
+    holdings: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    /// Credentials whose revocation the kernel has requested.
+    revoked: BTreeSet<NodeId>,
+    log: EvidenceLog,
+}
+
+impl Kernel {
+    /// A kernel configured by `config`.
+    ///
+    /// # Errors
+    /// Fails if the identity or episode is empty, the key seed or a trusted key is malformed, or
+    /// the extra policies do not validate.
+    pub fn new(config: KernelConfig) -> Result<Self, KernelError> {
+        if config.kernel.0.is_empty() || config.episode.is_empty() {
+            return Err(KernelError::InvalidRequest(
+                "kernel and episode must not be empty".to_owned(),
+            ));
+        }
+        let master: [u8; 32] = match &config.key_seed {
+            Some(seed) => hex::decode(seed)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    KernelError::Crypto("key_seed must be 32 bytes of hex".to_owned())
+                })?,
+            None => {
+                let mut seed = [0; 32];
+                getrandom::getrandom(&mut seed)
+                    .map_err(|error| KernelError::Crypto(error.to_string()))?;
+                seed
+            }
+        };
+        let trusted_kernels = config
+            .trusted_kernels
+            .iter()
+            .map(|key| token::parse_public_key(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            clock: HybridClock::new(config.kernel.0.clone(), &config.clock),
+            checkpoint_key: SigningKey::from_bytes(&evidence::derive_seed(&master, "checkpoint")),
+            token_key: token::keypair_from_seed(&evidence::derive_seed(&master, "token"))?,
+            trusted_kernels,
+            graph: Graph::new(),
+            sinks: BTreeMap::new(),
+            policy: PolicyEngine::new(&config.policies)?,
+            endorsements: Endorsements::default(),
+            holdings: BTreeMap::new(),
+            revoked: BTreeSet::new(),
+            log: EvidenceLog::default(),
+            kernel: config.kernel,
+            episode: config.episode,
+        })
+    }
+
+    /// A kernel configured by a JSON [`KernelConfig`].
+    ///
+    /// # Errors
+    /// Fails if the JSON is malformed or [`Kernel::new`] fails.
+    pub fn from_json(config: &str) -> Result<Self, KernelError> {
+        Self::new(serde_json::from_str(config)?)
+    }
+
+    /// Handles a request. Never panics: failures come back as [`ApiResponse::Error`].
+    pub fn handle(&mut self, request: ApiRequest) -> ApiResponse {
+        self.dispatch(request).unwrap_or_else(ApiResponse::from)
+    }
+
+    /// Handles a JSON request and returns a JSON response, the whole binding surface.
+    pub fn handle_json(&mut self, request: &str) -> String {
+        let response = match serde_json::from_str::<ApiRequest>(request) {
+            Ok(request) => self.handle(request),
+            Err(error) => ApiResponse::Error {
+                code: ErrorCode::InvalidRequest,
+                message: error.to_string(),
+            },
+        };
+        serde_json::to_string(&response).unwrap_or_else(|_| {
+            r#"{"result":"error","code":"invalid_request","message":"unserializable response"}"#
+                .to_owned()
+        })
+    }
+
+    fn dispatch(&mut self, request: ApiRequest) -> Result<ApiResponse, KernelError> {
+        let events = |events| ApiResponse::Events { events };
+        Ok(match request {
+            ApiRequest::RegisterNode {
+                node,
+                kind,
+                sensitivity,
+                criticality,
+            } => events(self.register_node(node, kind, sensitivity, criticality)?),
+            ApiRequest::RegisterSink { profile } => ApiResponse::PolicyHash {
+                policy_hash: self.register_sink(profile)?,
+            },
+            ApiRequest::RecordEdge {
+                from,
+                to,
+                kind,
+                label,
+            } => events(self.record_edge(&from, &to, kind, label)?),
+            ApiRequest::Decide { request } => {
+                let Ruling {
+                    verdict,
+                    policy,
+                    reasons,
+                    events,
+                } = self.decide(&request)?;
+                ApiResponse::Decision {
+                    verdict,
+                    policy,
+                    reasons,
+                    events,
+                }
+            }
+            ApiRequest::Endorse {
+                value,
+                endorsement,
+                approved_by,
+            } => events(self.endorse(value, endorsement, approved_by)?),
+            ApiRequest::Contain {
+                target,
+                rung,
+                actuator,
+                outcome,
+                detail,
+            } => events(self.contain(&target, rung, actuator, outcome, detail)?),
+            ApiRequest::Release {
+                node,
+                criteria,
+                approved_by,
+            } => events(self.release(&node, criteria, approved_by)?),
+            ApiRequest::Compartment { node } => ApiResponse::Compartment {
+                compartment: self.compartment(&node)?,
+                node,
+            },
+            ApiRequest::Exposure => ApiResponse::Exposure {
+                exposed: self.exposure(),
+            },
+            ApiRequest::VisibleTools { subject, tools } => ApiResponse::Tools {
+                visible: self.visible_tools(&subject, &tools)?,
+            },
+            ApiRequest::DerivationClosure { credential } => ApiResponse::Closure {
+                credentials: self.derivation_closure(&credential)?,
+            },
+            ApiRequest::Checkpoint => ApiResponse::Checkpoint {
+                checkpoint: self.checkpoint()?,
+            },
+            ApiRequest::Log { after } => ApiResponse::Log {
+                entries: self
+                    .log
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.seq > after)
+                    .cloned()
+                    .collect(),
+            },
+            ApiRequest::VerifyLog {
+                entries,
+                checkpoint,
+                public_key,
+            } => {
+                let problems =
+                    self.verify_log(&entries, checkpoint.as_ref(), public_key.as_deref())?;
+                ApiResponse::Verification {
+                    valid: problems.is_empty(),
+                    problems,
+                }
+            }
+            ApiRequest::CheckPolicies { policies } => {
+                let widened = self.check_policies(&policies)?;
+                ApiResponse::Narrowing {
+                    narrows: widened.is_empty(),
+                    widened,
+                }
+            }
+            ApiRequest::MintToken { subject, label } => ApiResponse::Token {
+                token: self.mint_token(&subject, &label)?,
+            },
+            ApiRequest::VerifyToken { token } => ApiResponse::TokenFacts {
+                facts: self.verify_token(&token)?,
+            },
+            ApiRequest::Info => ApiResponse::Info { info: self.info()? },
+        })
+    }
+
+    // ----- Mutations --------------------------------------------------------------------------
+
+    /// Adds a node to the contact graph (§2.1).
+    ///
+    /// # Errors
+    /// Fails if the node is already registered.
+    pub fn register_node(
+        &mut self,
+        node: NodeId,
+        kind: NodeKind,
+        sensitivity: Option<Sensitivity>,
+        criticality: Option<u32>,
+    ) -> Result<Vec<Event>, KernelError> {
+        self.graph
+            .add_node(node.clone(), kind, sensitivity, criticality)?;
+        Ok(vec![self.emit(EventBody::NodeRegistered {
+            node,
+            kind,
+            sensitivity,
+            criticality,
+        })?])
+    }
+
+    /// Declares or replaces a sink's profile and returns the new policy hash.
+    ///
+    /// # Errors
+    /// Fails if the sink is not a registered tool, MCP server, credential or grant.
+    pub fn register_sink(&mut self, profile: SinkProfile) -> Result<String, KernelError> {
+        let ix = self.graph.require(&profile.sink)?;
+        if sink_type(self.graph.node(ix).kind).is_none() {
+            return Err(KernelError::InvalidRequest(format!(
+                "{} is not a tool, MCP server, credential or grant",
+                profile.sink.0
+            )));
+        }
+        self.sinks.insert(profile.sink.clone(), profile);
+        self.policy_hash()
+    }
+
+    /// Records that data with `label` flowed from `from` to `to` (§2.2), and applies T1 and the
+    /// fence to every node the flow newly exposed (§4.2, §4.3).
+    ///
+    /// # Errors
+    /// Fails if either node is unknown.
+    pub fn record_edge(
+        &mut self,
+        from: &NodeId,
+        to: &NodeId,
+        kind: EdgeKind,
+        label: Label,
+    ) -> Result<Vec<Event>, KernelError> {
+        let (from_ix, to_ix) = (self.graph.require(from)?, self.graph.require(to)?);
+        let untrusted = label.integrity == Integrity::Untrusted;
+        let edge = self.emit(EventBody::EdgeRecorded {
+            from: from.clone(),
+            to: to.clone(),
+            kind,
+            label,
+        })?;
+        let newly = self.graph.insert_edge(
+            from_ix,
+            to_ix,
+            kind,
+            untrusted,
+            edge.hlc.clone(),
+            edge.id.clone(),
+        );
+        let mut events = vec![edge];
+        for exposure in newly {
+            let compartment = self.graph.node(exposure.node).compartment;
+            if matches!(compartment, Seiqr::Susceptible | Seiqr::Recovered) {
+                events.push(self.transition(
+                    exposure.node,
+                    Seiqr::Exposed,
+                    "received untrusted data (T1)".to_owned(),
+                    vec![exposure.via],
+                )?);
+                events.extend(self.fence(exposure.node)?);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Decides whether an action may proceed (§6).
+    ///
+    /// # Errors
+    /// Fails if the subject (or a minting recipient) is unknown, the resource's kind does not fit
+    /// the action, or a policy errors. Callers must treat an error as a denial.
+    pub fn decide(&mut self, request: &GateRequest) -> Result<Ruling, KernelError> {
+        let subject = self.graph.require(&request.subject)?;
+        let resource = self.graph.index_of(&request.resource);
+        let expected = match request.action {
+            GateAction::CallTool => SinkType::Tool,
+            GateAction::RequestCredential | GateAction::MintCredential => SinkType::Credential,
+        };
+        if let Some(resource) = resource
+            && sink_type(self.graph.node(resource).kind) != Some(expected)
+        {
+            return Err(KernelError::InvalidRequest(format!(
+                "{} cannot be the resource of {:?}",
+                request.resource.0, request.action
+            )));
+        }
+        let subject_compartment = self.graph.node(subject).compartment;
+        let compartment = match request.action {
+            GateAction::MintCredential => {
+                let recipient = request.recipient.as_ref().ok_or_else(|| {
+                    KernelError::InvalidRequest("mint_credential needs a recipient".to_owned())
+                })?;
+                let recipient = self.graph.require(recipient)?;
+                worst(subject_compartment, self.graph.node(recipient).compartment)
+            }
+            GateAction::CallTool | GateAction::RequestCredential => subject_compartment,
+        };
+
+        let profile = self.profile(&request.resource, resource);
+        let now = self.clock.tick();
+        let names: Vec<&String> = match &profile.authority_args {
+            Some(names) => names.iter().collect(),
+            None => request.arguments.keys().collect(),
+        };
+        let mut authority = Standing::Trusted;
+        let mut untrusted_names = Vec::new();
+        let mut endorsed_names = Vec::new();
+        for name in names {
+            let Some(Argument { value, label }) = request.arguments.get(name) else {
+                continue;
+            };
+            let standing =
+                self.endorsements
+                    .standing(&request.resource, name, value.as_deref(), label, &now);
+            match standing {
+                Standing::Untrusted => untrusted_names.push(name.clone()),
+                Standing::Endorsed => endorsed_names.push(name.clone()),
+                Standing::Trusted => {}
+            }
+            authority = authority.max(standing);
+        }
+        let facts = Facts {
+            compartment,
+            sensitivity: profile.sensitivity,
+            // Refined mode never applies to credentials: holding authority while exposed is
+            // exactly what the fence forbids (§4.3, INV-1).
+            refined: profile.refined && request.action == GateAction::CallTool,
+            authority,
+            confidentiality_ok: request
+                .arguments
+                .values()
+                .all(|argument| argument.label.confidentiality <= profile.accepts),
+            escalate: profile.escalate,
+        };
+        let ruling =
+            self.policy
+                .evaluate(&request.subject, request.action, &request.resource, &facts)?;
+        let mut reasons = ruling
+            .policies
+            .iter()
+            .map(|policy| match policy.as_str() {
+                "untrusted-authority" | "untrusted-authority-escalate" => {
+                    format!("untrusted_authority:{}", untrusted_names.join(","))
+                }
+                "low-sink" | "high-sink" => "permitted".to_owned(),
+                other => other.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        if ruling.verdict != Verdict::Deny && !endorsed_names.is_empty() {
+            reasons.push(format!("endorsed:{}", endorsed_names.join(",")));
+        }
+        reasons.sort();
+        reasons.dedup();
+
+        let decision = self.emit_at(
+            now,
+            EventBody::Decision {
+                subject: request.subject.clone(),
+                action: action_name(request.action).to_owned(),
+                resource: Some(request.resource.clone()),
+                verdict: ruling.verdict,
+                policy: ruling.policies.join(","),
+                reasons: reasons.clone(),
+                argument_labels: request
+                    .arguments
+                    .iter()
+                    .map(|(name, argument)| (name.clone(), argument.label.clone()))
+                    .collect(),
+            },
+        )?;
+        let mut events = vec![decision];
+        if ruling.verdict == Verdict::Deny
+            && subject_compartment == Seiqr::Exposed
+            && facts.is_trifecta()
+        {
+            let evidence = vec![events[0].id.clone()];
+            events.push(self.transition(
+                subject,
+                Seiqr::Infected,
+                "denied a high-sensitivity action while exposed (T2)".to_owned(),
+                evidence,
+            )?);
+            events.extend(self.fence(subject)?);
+        }
+        if ruling.verdict == Verdict::Allow && request.action == GateAction::RequestCredential {
+            self.holdings
+                .entry(request.subject.clone())
+                .or_default()
+                .insert(request.resource.clone());
+        }
+        Ok(Ruling {
+            verdict: ruling.verdict,
+            policy: ruling.policies.join(","),
+            reasons,
+            events,
+        })
+    }
+
+    /// Records an endorsement (§5.3).
+    ///
+    /// # Errors
+    /// Fails if the approver is not a registered principal, or the endorsement covers no
+    /// arguments.
+    pub fn endorse(
+        &mut self,
+        value: String,
+        endorsement: Endorsement,
+        approved_by: Option<NodeId>,
+    ) -> Result<Vec<Event>, KernelError> {
+        if endorsement.fields.is_empty() {
+            return Err(KernelError::InvalidRequest(
+                "an endorsement must cover at least one argument".to_owned(),
+            ));
+        }
+        if let Some(approver) = &approved_by {
+            let ix = self.graph.require(approver)?;
+            if self.graph.node(ix).kind != NodeKind::Principal {
+                return Err(KernelError::InvalidRequest(format!(
+                    "{} is not a principal",
+                    approver.0
+                )));
+            }
+        }
+        self.endorsements.record(&value, &endorsement);
+        Ok(vec![self.emit(EventBody::EndorsementGranted {
+            value,
+            endorsement,
+            approved_by,
+        })?])
+    }
+
+    /// Records a containment action. A successful `credential_revoke` or higher quarantines the
+    /// target (T3, §4.2).
+    ///
+    /// # Errors
+    /// Fails if the target is unknown.
+    pub fn contain(
+        &mut self,
+        target: &NodeId,
+        rung: Rung,
+        actuator: String,
+        outcome: Outcome,
+        detail: Option<String>,
+    ) -> Result<Vec<Event>, KernelError> {
+        let ix = self.graph.require(target)?;
+        let action = self.emit(EventBody::ContainmentAction {
+            target: target.clone(),
+            rung,
+            actuator: actuator.clone(),
+            outcome,
+            detail,
+        })?;
+        let mut events = vec![action];
+        let compartment = self.graph.node(ix).compartment;
+        if outcome == Outcome::Succeeded
+            && rung >= Rung::CredentialRevoke
+            && matches!(
+                compartment,
+                Seiqr::Susceptible | Seiqr::Exposed | Seiqr::Infected
+            )
+        {
+            let evidence = vec![events[0].id.clone()];
+            events.push(self.transition(
+                ix,
+                Seiqr::Quarantined,
+                format!("{rung:?} applied by {actuator} (T3)"),
+                evidence,
+            )?);
+            events.extend(self.fence(ix)?);
+        }
+        Ok(events)
+    }
+
+    /// Releases a quarantined node into a fresh epoch (T4, §9).
+    ///
+    /// # Errors
+    /// Fails if the node is unknown or not quarantined, or the approver is not a principal.
+    pub fn release(
+        &mut self,
+        node: &NodeId,
+        criteria: Vec<String>,
+        approved_by: Option<NodeId>,
+    ) -> Result<Vec<Event>, KernelError> {
+        let ix = self.graph.require(node)?;
+        if self.graph.node(ix).compartment != Seiqr::Quarantined {
+            return Err(KernelError::InvalidTransition(format!(
+                "{} is not quarantined",
+                node.0
+            )));
+        }
+        if let Some(approver) = &approved_by {
+            let approver = self.graph.require(approver)?;
+            if self.graph.node(approver).kind != NodeKind::Principal {
+                return Err(KernelError::InvalidRequest(
+                    "approver must be a principal".to_owned(),
+                ));
+            }
+        }
+        let released = self.emit(EventBody::Released {
+            node: node.clone(),
+            criteria,
+            approved_by,
+        })?;
+        self.graph.start_epoch(ix, released.hlc.clone())?;
+        self.holdings.remove(node);
+        let evidence = vec![released.id.clone()];
+        let changed =
+            self.transition(ix, Seiqr::Recovered, "released (T4)".to_owned(), evidence)?;
+        Ok(vec![released, changed])
+    }
+
+    // ----- Queries ----------------------------------------------------------------------------
+
+    /// A node's compartment.
+    ///
+    /// # Errors
+    /// Fails if the node is unknown.
+    pub fn compartment(&self, node: &NodeId) -> Result<Seiqr, KernelError> {
+        Ok(self.graph.node(self.graph.require(node)?).compartment)
+    }
+
+    /// Every exposed node, in order of exposure.
+    #[must_use]
+    pub fn exposure(&self) -> Vec<ExposedNode> {
+        self.graph
+            .exposed()
+            .into_iter()
+            .map(|(ix, since, _)| {
+                let node = self.graph.node(ix);
+                ExposedNode {
+                    node: node.id.clone(),
+                    since,
+                    compartment: node.compartment,
+                }
+            })
+            .collect()
+    }
+
+    /// The tools a subject may see (§6.3): those a well-formed call could be allowed or escalated
+    /// on, given the subject's compartment and the policies in force.
+    ///
+    /// # Errors
+    /// Fails if the subject is unknown or a policy errors.
+    pub fn visible_tools(
+        &self,
+        subject: &NodeId,
+        tools: &[NodeId],
+    ) -> Result<Vec<NodeId>, KernelError> {
+        let compartment = self.graph.node(self.graph.require(subject)?).compartment;
+        let mut visible = Vec::new();
+        for tool in tools {
+            let profile = self.profile(tool, self.graph.index_of(tool));
+            let facts = Facts {
+                compartment,
+                sensitivity: profile.sensitivity,
+                refined: profile.refined,
+                authority: Standing::Trusted,
+                confidentiality_ok: true,
+                escalate: profile.escalate,
+            };
+            if self
+                .policy
+                .evaluate(subject, GateAction::CallTool, tool, &facts)?
+                .verdict
+                != Verdict::Deny
+            {
+                visible.push(tool.clone());
+            }
+        }
+        Ok(visible)
+    }
+
+    /// A credential and everything derived from it, parents first (§8.1).
+    ///
+    /// # Errors
+    /// Fails if the credential is unknown.
+    pub fn derivation_closure(&self, credential: &NodeId) -> Result<Vec<NodeId>, KernelError> {
+        let ix = self.graph.require(credential)?;
+        Ok(self
+            .graph
+            .derivation_closure(ix)
+            .into_iter()
+            .map(|ix| self.graph.node(ix).id.clone())
+            .collect())
+    }
+
+    /// Signs a checkpoint over the log so far (§10.2).
+    ///
+    /// # Errors
+    /// Fails if the log is empty.
+    pub fn checkpoint(&mut self) -> Result<Checkpoint, KernelError> {
+        // Check before ticking: a failed operation must not even advance the clock.
+        let Some(head) = self.log.head().cloned() else {
+            return Err(KernelError::InvalidRequest("the log is empty".to_owned()));
+        };
+        let hlc = self.clock.tick();
+        evidence::sign_checkpoint(&self.checkpoint_key, &head, hlc)
+    }
+
+    /// The evidence log.
+    #[must_use]
+    pub fn log(&self) -> &[LogEntry] {
+        self.log.entries()
+    }
+
+    /// Verifies a chain and, optionally, a checkpoint over it (§10). Returns what is wrong.
+    ///
+    /// # Errors
+    /// Fails if `public_key` is malformed.
+    pub fn verify_log(
+        &self,
+        entries: &[LogEntry],
+        checkpoint: Option<&Checkpoint>,
+        public_key: Option<&str>,
+    ) -> Result<Vec<String>, KernelError> {
+        let mut problems = evidence::verify_chain(entries);
+        if let Some(checkpoint) = checkpoint {
+            let key = match public_key {
+                Some(text) => evidence::parse_public_key(text)?,
+                None => self.checkpoint_key.verifying_key(),
+            };
+            problems.extend(evidence::verify_checkpoint(checkpoint, entries, &key));
+        }
+        Ok(problems)
+    }
+
+    /// Requests that `policies` would newly permit (§6.6); empty if they only narrow.
+    ///
+    /// # Errors
+    /// Fails if the policies do not validate.
+    pub fn check_policies(&self, policies: &str) -> Result<Vec<String>, KernelError> {
+        let known = self
+            .graph
+            .nodes()
+            .map(|(_, node)| (node.id.clone(), sink_type(node.kind)))
+            .collect::<Vec<_>>();
+        self.policy.check_narrowing(policies, &known)
+    }
+
+    /// Mints a provenance token for data leaving this kernel from `subject` (§5.4). Data from an
+    /// exposed node is untrusted whatever its label says (P3).
+    ///
+    /// # Errors
+    /// Fails if the subject is unknown.
+    pub fn mint_token(&mut self, subject: &NodeId, label: &Label) -> Result<String, KernelError> {
+        let ix = self.graph.require(subject)?;
+        let mut label = label.clone();
+        if self.graph.node(ix).exposed_since().is_some() {
+            label = label::join(
+                &label,
+                &Label {
+                    integrity: Integrity::Untrusted,
+                    ..label::bottom()
+                },
+            );
+        }
+        let hlc = self.clock.tick();
+        token::mint(&self.token_key, subject, &label, &hlc)
+    }
+
+    /// Verifies a token minted by this kernel or a trusted one, and merges its timestamp into the
+    /// local clock (a receive, §2.3).
+    ///
+    /// # Errors
+    /// Fails if the token does not verify or its timestamp is too far in the future.
+    pub fn verify_token(&mut self, token: &str) -> Result<TokenFacts, KernelError> {
+        let mut roots = vec![self.token_key.public()];
+        roots.extend(self.trusted_kernels.iter().copied());
+        let facts = token::verify(token, &roots, &roots)?;
+        self.clock.observe(&facts.hlc)?;
+        Ok(facts)
+    }
+
+    /// Static facts about this kernel.
+    ///
+    /// # Errors
+    /// Fails if the policy hash cannot be computed.
+    pub fn info(&self) -> Result<KernelInfo, KernelError> {
+        let checkpoint_key = self.checkpoint_key.verifying_key();
+        Ok(KernelInfo {
+            kernel: self.kernel.clone(),
+            episode: self.episode.clone(),
+            spec: SpecVersion::V0_1,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            policy_hash: self.policy_hash()?,
+            checkpoint_key_id: evidence::key_id(&checkpoint_key),
+            checkpoint_key: hex::encode(checkpoint_key.as_bytes()),
+            token_key: self.token_key.public().to_bytes_hex(),
+        })
+    }
+
+    /// Hash of the policy in force: the baseline, the extra policies and every sink profile.
+    ///
+    /// # Errors
+    /// Fails if the policy cannot be serialized.
+    pub fn policy_hash(&self) -> Result<String, KernelError> {
+        let policy = serde_json::json!({
+            "baseline": gate::BASELINE_POLICIES,
+            "extra": self.policy.extra(),
+            "sinks": self.sinks.values().collect::<Vec<_>>(),
+        });
+        Ok(format!(
+            "sha256:{}",
+            evidence::sha256_hex(evidence::canonical_json(&policy)?.as_bytes())
+        ))
+    }
+
+    /// Credentials each node holds, for invariant checks.
+    #[must_use]
+    pub fn holdings(&self) -> &BTreeMap<NodeId, BTreeSet<NodeId>> {
+        &self.holdings
+    }
+
+    /// Credentials whose revocation has been requested.
+    #[must_use]
+    pub fn revoked(&self) -> &BTreeSet<NodeId> {
+        &self.revoked
+    }
+
+    /// The contact graph.
+    #[must_use]
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    // ----- Internals --------------------------------------------------------------------------
+
+    fn emit(&mut self, body: EventBody) -> Result<Event, KernelError> {
+        let hlc = self.clock.tick();
+        self.emit_at(hlc, body)
+    }
+
+    fn emit_at(&mut self, hlc: Hlc, body: EventBody) -> Result<Event, KernelError> {
+        let seq = self.log.entries().len() + 1;
+        let event = Event {
+            spec: SpecVersion::V0_1,
+            id: EventId(format!("{seq}@{}", self.kernel.0)),
+            episode: self.episode.clone(),
+            hlc,
+            actor: self.kernel.clone(),
+            body,
+        };
+        self.log.append(event.clone())?;
+        Ok(event)
+    }
+
+    fn transition(
+        &mut self,
+        ix: Ix,
+        to: Seiqr,
+        reason: String,
+        evidence: Vec<EventId>,
+    ) -> Result<Event, KernelError> {
+        let node = self.graph.node(ix);
+        let (id, from) = (node.id.clone(), node.compartment);
+        self.graph.set_compartment(ix, to);
+        self.emit(EventBody::StateChanged {
+            node: id,
+            from,
+            to,
+            reason,
+            evidence,
+        })
+    }
+
+    /// The fence (§4.3): request revocation of every high-sensitivity credential the node holds,
+    /// with its derivation closure, parents first.
+    fn fence(&mut self, ix: Ix) -> Result<Vec<Event>, KernelError> {
+        let holder = self.graph.node(ix).id.clone();
+        let held = self.holdings.get(&holder).cloned().unwrap_or_default();
+        let mut events = Vec::new();
+        let mut order = 0;
+        for credential in held {
+            let Some(root) = self.graph.index_of(&credential) else {
+                continue;
+            };
+            if self.profile(&credential, Some(root)).sensitivity != Sensitivity::High {
+                continue;
+            }
+            let closure = self.graph.derivation_closure(root);
+            let members = closure.iter().copied().collect::<BTreeSet<_>>();
+            for member in closure {
+                let id = self.graph.node(member).id.clone();
+                if !self.revoked.insert(id.clone()) {
+                    continue;
+                }
+                let derived_from = (member != root)
+                    .then(|| {
+                        self.graph
+                            .sources(member, EdgeKind::Derives)
+                            .into_iter()
+                            .find(|parent| members.contains(parent))
+                            .map(|parent| self.graph.node(parent).id.clone())
+                    })
+                    .flatten();
+                events.push(self.emit(EventBody::RevocationRequested {
+                    credential: id,
+                    derived_from,
+                    order,
+                    backend: UNASSIGNED_BACKEND.to_owned(),
+                })?);
+                order += 1;
+            }
+        }
+        Ok(events)
+    }
+
+    /// The registered profile of a sink, or the most restrictive default (§6.5): high sensitivity
+    /// unless the node says otherwise, every argument authority-bearing, public data only.
+    fn profile(&self, sink: &NodeId, ix: Option<Ix>) -> SinkProfile {
+        self.sinks
+            .get(sink)
+            .cloned()
+            .unwrap_or_else(|| SinkProfile {
+                sink: sink.clone(),
+                sensitivity: ix
+                    .and_then(|ix| self.graph.node(ix).sensitivity)
+                    .unwrap_or(Sensitivity::High),
+                authority_args: None,
+                refined: false,
+                accepts: Confidentiality::Public,
+                escalate: false,
+            })
+    }
+}
+
+fn sink_type(kind: NodeKind) -> Option<SinkType> {
+    match kind {
+        NodeKind::Tool | NodeKind::McpServer => Some(SinkType::Tool),
+        NodeKind::Credential | NodeKind::Grant => Some(SinkType::Credential),
+        _ => None,
+    }
+}
+
+fn action_name(action: GateAction) -> &'static str {
+    match action {
+        GateAction::CallTool => "call_tool",
+        GateAction::RequestCredential => "request_credential",
+        GateAction::MintCredential => "mint_credential",
+    }
+}
+
+/// The more restricted of two compartments, for decisions that involve two nodes (§6.4).
+fn worst(a: Seiqr, b: Seiqr) -> Seiqr {
+    let severity = |compartment| match compartment {
+        Seiqr::Susceptible | Seiqr::Recovered => 0,
+        Seiqr::Exposed => 1,
+        Seiqr::Infected => 2,
+        Seiqr::Quarantined => 3,
+    };
+    if severity(b) > severity(a) { b } else { a }
+}

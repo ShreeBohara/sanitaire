@@ -1,0 +1,33 @@
+[package]
+name = "sanitaire-kernel"
+description = "The Sanitaire provenance kernel: contact graph, labels, gate, evidence log and provenance tokens."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
+cedar-policy = { version = "4.14.1", default-features = false }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std", "zeroize"] }
+getrandom = "0.2.16"
+hex = "0.4.3"
+sanitaire-schema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_json_canonicalizer = "0.4.1"
+sha2 = "0.10.9"
+thiserror = "2.0.17"
+
+[dev-dependencies]
+ascent = "0.8.1"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.12.0"
+
+[[bench]]
+name = "kernel"
+harness = false
+
+[lints]
+workspace = true
