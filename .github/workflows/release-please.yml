@@ -1,0 +1,29 @@
+# Opens and maintains a release PR from Conventional Commits on main; merging it tags the
+# release and creates the GitHub release. Nothing is published to package registries yet.
+# Configuration: release-please-config.json and .release-please-manifest.json.
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the release branch, create tags and GitHub releases
+      pull-requests: write # open, update and label the release PR
+    steps:
+      - name: Run release-please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

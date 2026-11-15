@@ -1,0 +1,47 @@
+# OpenSSF Scorecard supply-chain analysis: https://github.com/ossf/scorecard-action
+#
+# With `publish_results: true` the Scorecard API rejects results unless this workflow keeps to
+# its restrictions: no top-level env or defaults, no workflow-level write permissions, a single
+# `ubuntu-latest`-style runner label, and only actions/checkout, actions/upload-artifact,
+# github/codeql-action/upload-sarif, ossf/scorecard-action and step-security/harden-runner in
+# the job below (no `run:` steps).
+name: Scorecard
+
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: "41 4 * * 2" # Tuesdays 04:41 UTC
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      security-events: write # upload SARIF to code scanning
+      id-token: write # OIDC token used to publish results to the OpenSSF API
+      contents: read # read the repository (needed while it is private)
+      actions: read # read workflow runs (needed while it is private)
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Scorecard
+        uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - name: Upload to code scanning
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: results.sarif
