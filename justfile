@@ -127,9 +127,13 @@ tla-witnesses: tla-setup
         fi
     done
 
+# Scan this repository with sanitaire scan (the fixtures exist to be found, so they are excluded)
+scan:
+    cargo run --quiet --locked -p sanitaire-cli -- scan . --exclude crates/scan/tests/fixtures
+
 # Build the documentation site
 docs:
     pnpm --filter @sanitaire/docs --fail-if-no-match run build
 
 # Everything CI runs, locally
-ci: lint test codegen-check tla tla-witnesses lint-actions docs
+ci: lint test codegen-check tla tla-witnesses lint-actions scan docs

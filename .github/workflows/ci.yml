@@ -258,11 +258,44 @@ jobs:
           advanced-security: false
           annotations: true
 
+  scan:
+    name: Scan this repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository
+      security-events: write # upload the SARIF report to code scanning
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: sanitaire scan (SARIF)
+        run: >-
+          cargo run --locked -p sanitaire-cli -- scan .
+          --exclude crates/scan/tests/fixtures
+          --format sarif --output sanitaire.sarif --fail-on none
+      - name: Upload to code scanning
+        # Pull requests from forks get a read-only token and cannot upload.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: sanitaire.sarif
+          category: sanitaire-scan
+      - name: Fail on high or critical findings
+        run: cargo run --locked -p sanitaire-cli -- scan . --exclude crates/scan/tests/fixtures --fail-on high
+
   # Single status to require in branch protection instead of every matrix leg.
   ci-ok:
     name: CI OK
     if: always()
-    needs: [rust, python, typescript, codegen, tla, docs, actions-lint]
+    needs: [rust, python, typescript, codegen, tla, docs, actions-lint, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
