@@ -8,8 +8,8 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | # | Phase | Ships | Status |
 |---|---|---|---|
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
-| 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | **In progress** |
-| 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | Planned (first public release) |
+| 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
+| 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
 | 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | Planned |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
@@ -42,6 +42,20 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [ ] Invariants checked over one million generated cases in CI (`just proptest-deep`, weekly)
 - [ ] Pre-release wheels and npm packages published (needs the package names reserved)
 - [ ] Kani harness on the gate (stretch)
+
+## Phase 3 progress
+
+- [x] `sanitaire scan` for CI attack paths (SAN101–SAN107) and agent configurations
+  (SAN201–SAN204), with text, JSON and SARIF output ([guide](/docs/scan))
+- [x] Fixtures reproducing the Clinejection, Google ADK and Apiiro patterns; SARIF validated against
+  the 2.1.0 schema
+- [x] The repository scans itself in CI and uploads the results to code scanning
+- [ ] GitHub Action and pre-commit hook (need release binaries)
+- [ ] `sanitaire guard`: Claude Code hooks that fail closed, with approvals bound to the action's hash
+- [ ] Terminal UI (`sanitaire tui`)
+- [ ] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP
+- [ ] Evaluation harness v0 on an AgentDojo slice, with a nightly regression run
+- [ ] One-command install through Homebrew, cargo, npm and pip
 
 ## How we measure progress
 
