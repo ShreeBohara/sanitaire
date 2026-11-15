@@ -1,6 +1,8 @@
 //! Attack paths through GitHub Actions: rules SAN101 to SAN107 and SAN203 for CI.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
+
+use regex::Regex;
 
 use crate::{
     agents::Shell,
@@ -10,6 +12,61 @@ use crate::{
         is_model_secret,
     },
 };
+
+/// Author associations GitHub gives to people with write access.
+const TRUSTED_ASSOCIATIONS: &[&str] = &["OWNER", "MEMBER", "COLLABORATOR"];
+
+#[allow(clippy::expect_used)]
+static ASSOCIATION_LIST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)contains\(\s*fromjson\(\s*'(\[[^\]]*\])'\s*\)\s*,\s*github\.event\.[a-z_]+\.author_association\s*\)",
+    )
+    .expect("valid pattern")
+});
+
+#[allow(clippy::expect_used)]
+static ASSOCIATION_EQUALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)github\.event\.[a-z_]+\.author_association\s*==\s*'([a-z_]+)'",
+        r"|'([a-z_]+)'\s*==\s*github\.event\.[a-z_]+\.author_association",
+    ))
+    .expect("valid pattern")
+});
+
+/// Whether an `if:` condition admits only accounts with write access. It must compare
+/// `author_association` with an allowlist drawn from OWNER, MEMBER and COLLABORATOR, every mention
+/// of `author_association` must be such a comparison, and it must contain no `||` (which could
+/// admit anyone) and no negation. A looser condition makes the job count as exposed: for a
+/// scanner, a false alarm is cheaper than a missed path.
+fn trusted_only(condition: &str) -> bool {
+    if condition.contains("||") || condition.contains('!') {
+        return false;
+    }
+    let trusted = |role: &str| TRUSTED_ASSOCIATIONS.contains(&role.to_ascii_uppercase().as_str());
+    let mut accepted = 0;
+    for captures in ASSOCIATION_LIST.captures_iter(condition) {
+        let roles = serde_json::from_str::<Vec<String>>(&captures[1]).unwrap_or_default();
+        if roles.is_empty() || !roles.iter().all(|role| trusted(role)) {
+            return false;
+        }
+        accepted += 1;
+    }
+    for captures in ASSOCIATION_EQUALS.captures_iter(condition) {
+        let role = captures
+            .get(1)
+            .or_else(|| captures.get(2))
+            .map_or("", |role| role.as_str());
+        if !trusted(role) {
+            return false;
+        }
+        accepted += 1;
+    }
+    let mentions = condition
+        .to_ascii_lowercase()
+        .matches("author_association")
+        .count();
+    accepted > 0 && accepted == mentions
+}
 
 /// An agent step that untrusted input reaches through its trigger.
 struct Exposed<'a> {
@@ -142,7 +199,7 @@ pub fn analyze(workflows: &[Workflow]) -> Vec<Finding> {
                 let gated = [job.condition.as_deref(), step.condition.as_deref()]
                     .into_iter()
                     .flatten()
-                    .any(|condition| condition.contains("author_association"));
+                    .any(trusted_only);
                 match untrusted.first().filter(|_| !gated) {
                     Some(trigger) => exposed.push(Exposed {
                         workflow,
@@ -484,5 +541,36 @@ fn long_lived_publish_tokens(workflow: &Workflow, job: &Job, findings: &mut Vec<
             location(workflow, step.at),
             Vec::new(),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trusted_only;
+
+    #[test]
+    fn only_strict_allowlists_count_as_trusted_only() {
+        assert!(trusted_only(
+            "contains(github.event.comment.body, '@bot') && \
+             contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)"
+        ));
+        assert!(trusted_only(
+            "github.event.comment.author_association == 'member'"
+        ));
+        assert!(trusted_only(
+            "'OWNER' == github.event.comment.author_association"
+        ));
+
+        for loose in [
+            "github.event.comment.author_association != 'NONE'",
+            "github.event.comment.author_association == 'OWNER' || true",
+            "contains(fromJSON('[\"OWNER\",\"CONTRIBUTOR\"]'), github.event.comment.author_association)",
+            "!contains(fromJSON('[\"OWNER\"]'), github.event.comment.author_association)",
+            "github.event.comment.author_association",
+            "github.event.comment.author_association == 'OWNER' && github.event.review.author_association",
+            "contains(github.event.comment.body, '@bot')",
+        ] {
+            assert!(!trusted_only(loose), "{loose}");
+        }
     }
 }
