@@ -11,7 +11,7 @@
         "version"
       ],
       "id": "end-0001",
-      "sink": "tool:npm_publish.version",
+      "sink": "tool://npm/publish",
       "validator": "semver"
     },
     "type": "endorsement_granted",

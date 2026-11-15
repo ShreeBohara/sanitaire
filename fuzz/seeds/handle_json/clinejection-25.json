@@ -1,0 +1,1 @@
+{"op":"release","node":"spiffe://example.org/agent/triage-bot","criteria":["memory purged"]}

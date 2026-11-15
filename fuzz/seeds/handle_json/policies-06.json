@@ -1,0 +1,1 @@
+{"op":"decide","request":{"subject":"spiffe://example.org/agent/bob","action":"call_tool","resource":"tool://mail/send","arguments":{"body":{"label":{"integrity":"trusted","confidentiality":"public","origins":[],"endorsements":[]}}}}}

@@ -1,0 +1,1 @@
+{"op":"decide","request":{"subject":"spiffe://example.org/agent/release-agent","action":"request_credential","resource":"credential://npm/publish-token","arguments":{}}}

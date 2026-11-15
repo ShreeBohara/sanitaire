@@ -1,0 +1,1 @@
+{"op":"visible_tools","subject":"spiffe://example.org/agent/alice","tools":["tool://ci/deploy","tool://mail/send"]}

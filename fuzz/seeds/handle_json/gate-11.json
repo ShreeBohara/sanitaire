@@ -1,0 +1,1 @@
+{"op":"record_edge","from":"feed://web/page","to":"spiffe://example.org/agent/alice","kind":"reads","label":{"integrity":"untrusted","confidentiality":"public","origins":["feed://web/page"],"endorsements":[]}}

@@ -1,0 +1,1 @@
+{"op":"decide","request":{"subject":"spiffe://example.org/agent/nobody","action":"call_tool","resource":"tool://t","arguments":{}}}

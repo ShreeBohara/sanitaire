@@ -1,0 +1,1 @@
+{"op":"register_node","node":"spiffe://example.org/agent/triage-bot","kind":"agent","criticality":2}

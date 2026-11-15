@@ -7,8 +7,8 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 
 | # | Phase | Ships | Status |
 |---|---|---|---|
-| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | **In progress** |
-| 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Planned |
+| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
+| 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | **In progress** |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | Planned (first public release) |
 | 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | Planned |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
@@ -27,6 +27,21 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] ADR-0001 to ADR-0010
 - [ ] CI green on Linux, macOS and Windows (needs the public repository)
 - [ ] Docs site live (needs a Cloudflare account)
+
+## Phase 2 exit criteria
+
+- [x] Kernel: HLC clock, contact graph with incremental time-respecting exposure, SEIQR transitions,
+  the fence, labels and endorsements ([kernel guide](/docs/kernel))
+- [x] Cedar sink policies with an exhaustive equivalence test and a complete narrowing check
+- [x] Biscuit provenance tokens with trusted third-party hops; hash-chained log with signed checkpoints
+- [x] Property tests with non-vacuity witnesses, a Datalog oracle, and four fuzz targets
+- [x] p99 decision latency < 100 µs (48 µs) and exposure over 100k nodes < 50 ms (10.5 ms)
+- [x] Python binding passing the conformance vectors
+- [x] Node binding passing the conformance vectors
+- [ ] WebAssembly build (blocked on `biscuit-auth` 7 for WASI; see the [kernel guide](/docs/kernel))
+- [ ] Invariants checked over one million generated cases in CI (`just proptest-deep`, weekly)
+- [ ] Pre-release wheels and npm packages published (needs the package names reserved)
+- [ ] Kani harness on the gate (stretch)
 
 ## How we measure progress
 

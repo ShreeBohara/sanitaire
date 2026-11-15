@@ -1,14 +1,20 @@
 """Sanitaire Python SDK (pre-alpha).
 
-Phase 1 ships only the generated wire types in :mod:`sanitaire.schema`. Framework adapters and the
-kernel bindings arrive in later phases (see ``docs/roadmap.md``).
+- :class:`sanitaire.Kernel` runs the Rust provenance kernel in-process.
+- :mod:`sanitaire.schema` holds the wire types, generated from the Rust definitions.
+
+Framework adapters arrive in later phases (see ``docs/roadmap.md``).
 """
 
+from sanitaire.kernel import Kernel, KernelError
 from sanitaire.schema import (
+    ApiRequest,
+    ApiResponse,
     Checkpoint,
     Endorsement,
     Event,
     Hlc,
+    KernelConfig,
     Label,
     LogEntry,
     Receipt,
@@ -17,10 +23,15 @@ from sanitaire.schema import (
 )
 
 __all__ = [
+    "ApiRequest",
+    "ApiResponse",
     "Checkpoint",
     "Endorsement",
     "Event",
     "Hlc",
+    "Kernel",
+    "KernelConfig",
+    "KernelError",
     "Label",
     "LogEntry",
     "Receipt",

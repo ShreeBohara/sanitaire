@@ -8,9 +8,295 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class ReleaseOp(BaseModel):
+    """
+    Release a quarantined node (§9).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approved_by: str | None = None
+    """
+    Principal who approved the release.
+    """
+    criteria: list[str]
+    """
+    Release criteria that were met.
+    """
+    node: str
+    """
+    The node.
+    """
+    op: Literal["release"]
+
+
+class CompartmentOp(BaseModel):
+    """
+    A node's compartment (§4).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    node: str
+    """
+    The node.
+    """
+    op: Literal["compartment"]
+
+
+class ExposureOp(BaseModel):
+    """
+    Every exposed node, in order of exposure.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["exposure"]
+
+
+class VisibleToolsOp(BaseModel):
+    """
+    The subset of `tools` the subject may see (§6.3).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["visible_tools"]
+    subject: str
+    """
+    The subject.
+    """
+    tools: list[str]
+    """
+    Candidate tools.
+    """
+
+
+class DerivationClosureOp(BaseModel):
+    """
+    A credential and everything derived from it, parents first (§8.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    credential: str
+    """
+    The credential or grant.
+    """
+    op: Literal["derivation_closure"]
+
+
+class CheckpointOp(BaseModel):
+    """
+    Sign a checkpoint over the log so far (§10.2).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["checkpoint"]
+
+
+class LogOp(BaseModel):
+    """
+    Log entries with a sequence number greater than `after` (§10.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    after: Annotated[int | None, Field(ge=0)] = 0
+    """
+    Return entries after this sequence number; 0 returns the whole log.
+    """
+    op: Literal["log"]
+
+
+class CheckPoliciesOp(BaseModel):
+    """
+    Check whether replacing the extra policies with `policies` would only narrow what is
+    permitted (§6.6).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["check_policies"]
+    policies: str
+    """
+    Proposed extra Cedar policies.
+    """
+
+
+class VerifyTokenOp(BaseModel):
+    """
+    Verify a provenance token and return the facts it carries (§5.4).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["verify_token"]
+    token: str
+    """
+    The token, as base64url.
+    """
+
+
+class InfoOp(BaseModel):
+    """
+    Static facts about this kernel.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["info"]
+
+
+class PolicyHashResult(BaseModel):
+    """
+    The hash of the policy now in force.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    policy_hash: str
+    """
+    The hash, in hex.
+    """
+    result: Literal["policy_hash"]
+
+
+class ToolsResult(BaseModel):
+    """
+    Tools the subject may see.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    result: Literal["tools"]
+    visible: list[str]
+    """
+    The visible tools, in the order given.
+    """
+
+
+class ClosureResult(BaseModel):
+    """
+    A derivation closure, parents first.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    credentials: list[str]
+    """
+    The credentials.
+    """
+    result: Literal["closure"]
+
+
+class VerificationResult(BaseModel):
+    """
+    The outcome of verifying a log.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    problems: list[str]
+    """
+    What failed, if anything.
+    """
+    result: Literal["verification"]
+    valid: bool
+    """
+    Whether the chain, and the checkpoint if given, are valid.
+    """
+
+
+class NarrowingResult(BaseModel):
+    """
+    The outcome of a narrowing check.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    narrows: bool
+    """
+    Whether the proposed policies permit nothing the current ones forbid.
+    """
+    result: Literal["narrowing"]
+    widened: list[str]
+    """
+    Examples of requests the proposed policies would newly permit.
+    """
+
+
+class TokenResult(BaseModel):
+    """
+    A minted provenance token.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    result: Literal["token"]
+    token: str
+    """
+    The token, as base64url.
+    """
+
+
+class SystemClock(BaseModel):
+    """
+    The operating system's wall clock.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["system"]
+
+
+class ManualClock(BaseModel):
+    """
+    A deterministic clock for tests and replays.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    start_ms: Annotated[int, Field(ge=0)]
+    """
+    The first reading, in milliseconds since the Unix epoch.
+    """
+    step_ms: Annotated[int, Field(ge=0)]
+    """
+    How far each later reading advances.
+    """
+    type: Literal["manual"]
+
+
+type ClockConfig = SystemClock | ManualClock
+"""
+Where a kernel reads physical time for its hybrid logical clock (§2.3).
+"""
+
+
 class Confidentiality(StrEnum):
     """
-    Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`.
+    Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`; join is
+    `max`.
     """
 
     public = "public"
@@ -30,6 +316,18 @@ class EdgeKind(StrEnum):
     invokes = "invokes"
     derives = "derives"
     publishes = "publishes"
+
+
+class ErrorCode(StrEnum):
+    """
+    Machine-readable category of an API error.
+    """
+
+    invalid_request = "invalid_request"
+    unknown_node = "unknown_node"
+    invalid_transition = "invalid_transition"
+    policy = "policy"
+    crypto = "crypto"
 
 
 class RevocationRequested(BaseModel):
@@ -109,10 +407,22 @@ class Released(BaseModel):
     type: Literal["released"]
 
 
+class GateAction(StrEnum):
+    """
+    Action a gate request asks about (§6): `call_tool`, `request_credential`, or
+    `mint_credential` (delegating authority by minting a derived credential, §6.4).
+    """
+
+    call_tool = "call_tool"
+    request_credential = "request_credential"
+    mint_credential = "mint_credential"
+
+
 class Hlc(BaseModel):
     """
     Hybrid logical clock timestamp (§2.3), ordered by `(wall_ms, logical, node)`. It respects
-    causality across processes even when wall clocks drift.
+    causality across processes even when wall clocks drift. The derived order compares the fields
+    in declaration order, which is exactly that lexicographic order.
     """
 
     model_config = ConfigDict(
@@ -135,11 +445,47 @@ class Hlc(BaseModel):
 class Integrity(StrEnum):
     """
     Integrity component of a label (§5.1): `trusted` (from a principal or the system itself) or
-    `untrusted`. `untrusted` dominates under join.
+    `untrusted`. Ordered `trusted` < `untrusted`, so join is `max`.
     """
 
     trusted = "trusted"
     untrusted = "untrusted"
+
+
+class KernelConfig(BaseModel):
+    """
+    Configuration of a kernel instance.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    clock: Annotated[ClockConfig | None, Field(validate_default=True)] = {"type": "system"}
+    """
+    Physical time source.
+    """
+    episode: str
+    """
+    Episode of the events it emits (§3).
+    """
+    kernel: str
+    """
+    Identity of this kernel: the actor of every event it emits and its clock's node.
+    """
+    key_seed: str | None = None
+    """
+    A 32-byte seed, in hex, from which the checkpoint and token signing keys are derived.
+    When absent, fresh random keys are generated. Treat a seed as a secret.
+    """
+    policies: str | None = ""
+    """
+    Extra Cedar policies. They are evaluated together with the baseline sink rule, whose `forbid`
+    policies always win, so extra policies can only narrow what the baseline permits (§6.6).
+    """
+    trusted_kernels: list[str] | None = []
+    """
+    Token public keys, in hex, of other kernels whose provenance tokens this kernel trusts (§5.4).
+    """
 
 
 class NodeKind(StrEnum):
@@ -212,6 +558,43 @@ class Sensitivity(StrEnum):
     high = "high"
 
 
+class SinkProfile(BaseModel):
+    """
+    What the gate needs to know about a sink: a tool, MCP server or credential (§6.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    accepts: Confidentiality
+    """
+    Highest confidentiality of data the sink may receive (§6.2).
+    """
+    authority_args: list[str] | None = None
+    """
+    Names of the authority-bearing arguments: who, where and how much (§6.1). When absent,
+    every argument is treated as authority-bearing.
+    """
+    escalate: bool | None = False
+    """
+    For susceptible or recovered subjects, escalate to a human instead of denying when an
+    authority-bearing argument is untrusted and not endorsed (§6.2).
+    """
+    refined: bool | None = False
+    """
+    Refined mode (§6.2): an exposed subject may use the sink when every authority-bearing
+    argument is trusted or endorsed.
+    """
+    sensitivity: Sensitivity
+    """
+    Sensitivity (§6.2).
+    """
+    sink: str
+    """
+    The sink's node.
+    """
+
+
 class SpecVersion(StrEnum):
     """
     Version of the semantics a document conforms to (§1).
@@ -230,6 +613,117 @@ class Verdict(StrEnum):
     deny = "deny"
     escalate = "escalate"
     transform = "transform"
+
+
+class RegisterNodeOp(BaseModel):
+    """
+    Add a node to the contact graph (§2.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    criticality: Annotated[int | None, Field(ge=0)] = None
+    """
+    Relative cost of quarantining the node (§7.1).
+    """
+    kind: NodeKind
+    """
+    Its kind.
+    """
+    node: str
+    """
+    The node.
+    """
+    op: Literal["register_node"]
+    sensitivity: Sensitivity | None = None
+    """
+    Sensitivity, for credentials and sinks.
+    """
+
+
+class RegisterSinkOp(BaseModel):
+    """
+    Declare or replace a sink's profile (§6.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["register_sink"]
+    profile: SinkProfile
+    """
+    The profile.
+    """
+
+
+class ContainOp(BaseModel):
+    """
+    Record a containment action reported by an actuator (§7).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    actuator: str
+    """
+    Actuator that applied it.
+    """
+    detail: str | None = None
+    """
+    Actuator-specific detail.
+    """
+    op: Literal["contain"]
+    outcome: Outcome
+    """
+    Reported outcome.
+    """
+    rung: Rung
+    """
+    Rung applied.
+    """
+    target: str
+    """
+    Node contained.
+    """
+
+
+class CompartmentResult(BaseModel):
+    """
+    A node's compartment.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    compartment: Seiqr
+    """
+    Its compartment.
+    """
+    node: str
+    """
+    The node.
+    """
+    result: Literal["compartment"]
+
+
+class ErrorResult(BaseModel):
+    """
+    The request failed; the kernel's state is unchanged.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: ErrorCode
+    """
+    Category of the error.
+    """
+    message: str
+    """
+    Human-readable detail.
+    """
+    result: Literal["error"]
 
 
 class Checkpoint(BaseModel):
@@ -277,7 +771,7 @@ class Endorsement(BaseModel):
     """
     fields: list[str]
     """
-    Fields of the value covered by the endorsement.
+    Arguments of the sink the endorsement covers, e.g. `version`.
     """
     id: str
     """
@@ -285,7 +779,7 @@ class Endorsement(BaseModel):
     """
     sink: str
     """
-    Sink the endorsement applies to, e.g. `tool:npm_publish.version`.
+    Node of the sink the endorsement applies to, e.g. `tool://npm/publish`.
     """
     validator: str
     """
@@ -405,6 +899,70 @@ class ContainmentAction(BaseModel):
     type: Literal["containment_action"]
 
 
+class ExposedNode(BaseModel):
+    """
+    An exposed node and when exposure first reached it in its current episode.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    compartment: Seiqr
+    """
+    Current compartment.
+    """
+    node: str
+    """
+    The node.
+    """
+    since: Hlc
+    """
+    Causal time of the earliest exposure.
+    """
+
+
+class KernelInfo(BaseModel):
+    """
+    Static facts about a kernel.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    checkpoint_key: str
+    """
+    Checkpoint public key, in hex.
+    """
+    checkpoint_key_id: str
+    """
+    Identifier of the checkpoint signing key.
+    """
+    episode: str
+    """
+    Episode of the events it emits.
+    """
+    kernel: str
+    """
+    The kernel's identity.
+    """
+    policy_hash: str
+    """
+    Hash of the policy in force: the Cedar policies and every sink profile (§10.3).
+    """
+    spec: SpecVersion
+    """
+    Semantics version it implements.
+    """
+    token_key: str
+    """
+    Token public key, in hex.
+    """
+    version: str
+    """
+    Version of the kernel library.
+    """
+
+
 class Label(BaseModel):
     """
     Value-level provenance label (§5): integrity × confidentiality, the set of contributing
@@ -474,6 +1032,184 @@ class Receipt(BaseModel):
     """
 
 
+class TokenFacts(BaseModel):
+    """
+    Facts a provenance token carries, after verification (§5.4).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    hlc: Hlc
+    """
+    The issuer's causal time when it minted the token.
+    """
+    issuer: str
+    """
+    Token public key, in hex, of the kernel that minted the token.
+    """
+    label: Label
+    """
+    The label: restrictive facts from every block, endorsements only from trusted kernels.
+    """
+    revocation_ids: list[str]
+    """
+    Revocation identifiers, one per block, in hex.
+    """
+    subject: str
+    """
+    Node the labeled data came from.
+    """
+
+
+class RecordEdgeOp(BaseModel):
+    """
+    Record that labeled data flowed along an edge (§2.2).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    from_: Annotated[str, Field(alias="from")]
+    """
+    Source node.
+    """
+    kind: EdgeKind
+    """
+    Kind of flow.
+    """
+    label: Label
+    """
+    Label of the data.
+    """
+    op: Literal["record_edge"]
+    to: str
+    """
+    Destination node.
+    """
+
+
+class EndorseOp(BaseModel):
+    """
+    Record an endorsement produced by a deterministic validator or a bound approval (§5.3).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approved_by: str | None = None
+    """
+    Principal who approved it, when a human was involved.
+    """
+    endorsement: Endorsement
+    """
+    The endorsement.
+    """
+    op: Literal["endorse"]
+    value: str
+    """
+    Reference to the endorsed value.
+    """
+
+
+class MintTokenOp(BaseModel):
+    """
+    Mint a provenance token for data leaving this kernel (§5.4).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    label: Label
+    """
+    Label of the data.
+    """
+    op: Literal["mint_token"]
+    subject: str
+    """
+    Node the data comes from.
+    """
+
+
+class ExposureResult(BaseModel):
+    """
+    Exposed nodes, in order of exposure.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exposed: list[ExposedNode]
+    """
+    The nodes.
+    """
+    result: Literal["exposure"]
+
+
+class CheckpointResult(BaseModel):
+    """
+    A signed checkpoint.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    checkpoint: Checkpoint
+    """
+    The checkpoint.
+    """
+    result: Literal["checkpoint"]
+
+
+class TokenFactsResult(BaseModel):
+    """
+    The facts a verified token carries.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    facts: TokenFacts
+    """
+    The facts.
+    """
+    result: Literal["token_facts"]
+
+
+class InfoResult(BaseModel):
+    """
+    Static facts about the kernel.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    info: KernelInfo
+    """
+    The facts.
+    """
+    result: Literal["info"]
+
+
+class Argument(BaseModel):
+    """
+    One argument of a gated action, with its label (§6.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    label: Label
+    """
+    Label of the value.
+    """
+    value: str | None = None
+    """
+    Reference to the argument's value, such as `sha256:…` over its canonical form.
+    Endorsements bind to this reference (§5.3).
+    """
+
+
 class EdgeRecorded(BaseModel):
     """
     Data flowed along an edge, carrying a label (§2.2).
@@ -540,6 +1276,67 @@ class Decision(BaseModel):
     """
 
 
+type EventBody = (
+    NodeRegistered
+    | EdgeRecorded
+    | StateChanged
+    | Decision
+    | EndorsementGranted
+    | ContainmentAction
+    | RevocationRequested
+    | RevocationProbed
+    | Released
+)
+"""
+Payload of an event (§3). The `type` field selects the variant.
+"""
+
+
+class GateRequest(BaseModel):
+    """
+    A request to the gate, shaped like an AuthZEN evaluation (§6.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    action: GateAction
+    """
+    The action.
+    """
+    arguments: Annotated[dict[str, Argument] | None, Field(validate_default=True)] = {}
+    """
+    Arguments, keyed by name.
+    """
+    recipient: str | None = None
+    """
+    For `mint_credential`: the node that receives the derived credential (§6.4).
+    """
+    resource: str
+    """
+    The sink acted on.
+    """
+    subject: str
+    """
+    Node attempting the action.
+    """
+
+
+class DecideOp(BaseModel):
+    """
+    Ask the gate whether an action may proceed (§6).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["decide"]
+    request: GateRequest
+    """
+    The request.
+    """
+
+
 class Event(BaseModel):
     """
     An event in an episode (§3).
@@ -552,17 +1349,7 @@ class Event(BaseModel):
     """
     Node that emitted the event: an agent, an adapter, or the control plane.
     """
-    body: (
-        NodeRegistered
-        | EdgeRecorded
-        | StateChanged
-        | Decision
-        | EndorsementGranted
-        | ContainmentAction
-        | RevocationRequested
-        | RevocationProbed
-        | Released
-    )
+    body: EventBody
     """
     Payload.
     """
@@ -610,6 +1397,133 @@ class LogEntry(BaseModel):
     """
 
 
+class VerifyLogOp(BaseModel):
+    """
+    Verify a hash chain and, optionally, a checkpoint over it (§10).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    checkpoint: Checkpoint | None = None
+    """
+    Checkpoint to verify against the entries.
+    """
+    entries: list[LogEntry]
+    """
+    Entries, in order, starting at sequence number 1.
+    """
+    op: Literal["verify_log"]
+    public_key: str | None = None
+    """
+    Checkpoint public key, in hex. Defaults to this kernel's own key.
+    """
+
+
+type ApiRequest = (
+    RegisterNodeOp
+    | RegisterSinkOp
+    | RecordEdgeOp
+    | DecideOp
+    | EndorseOp
+    | ContainOp
+    | ReleaseOp
+    | CompartmentOp
+    | ExposureOp
+    | VisibleToolsOp
+    | DerivationClosureOp
+    | CheckpointOp
+    | LogOp
+    | VerifyLogOp
+    | CheckPoliciesOp
+    | MintTokenOp
+    | VerifyTokenOp
+    | InfoOp
+)
+"""
+A request to the kernel. The `op` field selects the operation.
+"""
+
+
+class EventsResult(BaseModel):
+    """
+    Events the operation emitted, in order.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    events: list[Event]
+    """
+    The events.
+    """
+    result: Literal["events"]
+
+
+class DecisionResult(BaseModel):
+    """
+    The gate's decision, with the events it emitted.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    events: list[Event]
+    """
+    The decision event and any state change it caused.
+    """
+    policy: str
+    """
+    Identifiers of the policies that determined the verdict.
+    """
+    reasons: list[str]
+    """
+    Reason codes, such as `fence` or `untrusted_authority:recipient`.
+    """
+    result: Literal["decision"]
+    verdict: Verdict
+    """
+    The verdict.
+    """
+
+
+class LogResult(BaseModel):
+    """
+    Log entries.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    entries: list[LogEntry]
+    """
+    The entries, in order.
+    """
+    result: Literal["log"]
+
+
+type ApiResponse = (
+    EventsResult
+    | DecisionResult
+    | PolicyHashResult
+    | CompartmentResult
+    | ExposureResult
+    | ToolsResult
+    | ClosureResult
+    | CheckpointResult
+    | LogResult
+    | VerificationResult
+    | NarrowingResult
+    | TokenResult
+    | TokenFactsResult
+    | InfoResult
+    | ErrorResult
+)
+"""
+A response from the kernel. The `result` field says which kind it is.
+"""
+
+
 class SchemaBundle(BaseModel):
     """
     Anchor for code generation: references every top-level wire type once. Never sent on the wire.
@@ -622,6 +1536,10 @@ class SchemaBundle(BaseModel):
     """
     A signed checkpoint.
     """
+    config: KernelConfig
+    """
+    Kernel configuration.
+    """
     event: Event
     """
     An event.
@@ -633,4 +1551,12 @@ class SchemaBundle(BaseModel):
     receipt: Receipt
     """
     A containment receipt.
+    """
+    request: ApiRequest
+    """
+    A kernel API request.
+    """
+    response: ApiResponse
+    """
+    A kernel API response.
     """

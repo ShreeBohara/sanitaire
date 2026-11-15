@@ -1,0 +1,268 @@
+{
+  "config": {
+    "clock": {
+      "start_ms": 1794000000000,
+      "step_ms": 1,
+      "type": "manual"
+    },
+    "episode": "conformance",
+    "kernel": "spiffe://example.org/sanitaire/kernel",
+    "key_seed": "0404040404040404040404040404040404040404040404040404040404040404",
+    "policies": "",
+    "trusted_kernels": []
+  },
+  "description": "Requests the kernel must refuse without changing state: duplicates, unknown nodes, kind mismatches, forbidden transitions, malformed endorsements and tokens.",
+  "name": "errors",
+  "steps": [
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/a",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000000
+            },
+            "id": "1@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/a",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: node spiffe://example.org/agent/a is already registered",
+        "result": "error"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/a",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "code": "unknown_node",
+        "message": "unknown node: spiffe://example.org/agent/nobody",
+        "result": "error"
+      },
+      "request": {
+        "from": "spiffe://example.org/agent/a",
+        "kind": "delegates",
+        "label": {
+          "confidentiality": "public",
+          "endorsements": [],
+          "integrity": "trusted",
+          "origins": []
+        },
+        "op": "record_edge",
+        "to": "spiffe://example.org/agent/nobody"
+      }
+    },
+    {
+      "expect": {
+        "code": "unknown_node",
+        "message": "unknown node: spiffe://example.org/agent/nobody",
+        "result": "error"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {},
+          "resource": "tool://t",
+          "subject": "spiffe://example.org/agent/nobody"
+        }
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: mint_credential needs a recipient",
+        "result": "error"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "mint_credential",
+          "arguments": {},
+          "resource": "credential://c",
+          "subject": "spiffe://example.org/agent/a"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://t",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000001
+            },
+            "id": "2@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://t",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: tool://t cannot be the resource of RequestCredential",
+        "result": "error"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "request_credential",
+          "arguments": {},
+          "resource": "tool://t",
+          "subject": "spiffe://example.org/agent/a"
+        }
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_transition",
+        "message": "invalid transition: spiffe://example.org/agent/a is not quarantined",
+        "result": "error"
+      },
+      "request": {
+        "criteria": [],
+        "node": "spiffe://example.org/agent/a",
+        "op": "release"
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: an endorsement must cover at least one argument",
+        "result": "error"
+      },
+      "request": {
+        "endorsement": {
+          "expires": {
+            "logical": 0,
+            "node": "spiffe://example.org/sanitaire/kernel",
+            "wall_ms": 1794086400000
+          },
+          "fields": [],
+          "id": "e",
+          "sink": "tool://t",
+          "validator": "x"
+        },
+        "op": "endorse",
+        "value": "v"
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: spiffe://example.org/agent/a is not a tool, MCP server, credential or grant",
+        "result": "error"
+      },
+      "request": {
+        "op": "register_sink",
+        "profile": {
+          "accepts": "public",
+          "escalate": false,
+          "refined": false,
+          "sensitivity": "low",
+          "sink": "spiffe://example.org/agent/a"
+        }
+      }
+    },
+    {
+      "expect": {
+        "code": "crypto",
+        "message": "crypto error: Cannot decode base64 token: Invalid last symbol 110, offset 10.",
+        "result": "error"
+      },
+      "request": {
+        "op": "verify_token",
+        "token": "not-a-token"
+      }
+    },
+    {
+      "expect": {
+        "entries": [
+          {
+            "entry_hash": "97f941b9b12653bc0f774caaf646c268624041d1dc766fc183fa64b345c17ed8",
+            "event": {
+              "actor": "spiffe://example.org/sanitaire/kernel",
+              "body": {
+                "kind": "agent",
+                "node": "spiffe://example.org/agent/a",
+                "type": "node_registered"
+              },
+              "episode": "conformance",
+              "hlc": {
+                "logical": 0,
+                "node": "spiffe://example.org/sanitaire/kernel",
+                "wall_ms": 1794000000000
+              },
+              "id": "1@spiffe://example.org/sanitaire/kernel",
+              "spec": "0.1"
+            },
+            "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "seq": 1
+          },
+          {
+            "entry_hash": "3278c6efd4012f9513ed519bb0c16e0c46dfb470211713acce1317add07a65bb",
+            "event": {
+              "actor": "spiffe://example.org/sanitaire/kernel",
+              "body": {
+                "kind": "tool",
+                "node": "tool://t",
+                "type": "node_registered"
+              },
+              "episode": "conformance",
+              "hlc": {
+                "logical": 0,
+                "node": "spiffe://example.org/sanitaire/kernel",
+                "wall_ms": 1794000000001
+              },
+              "id": "2@spiffe://example.org/sanitaire/kernel",
+              "spec": "0.1"
+            },
+            "prev_hash": "97f941b9b12653bc0f774caaf646c268624041d1dc766fc183fa64b345c17ed8",
+            "seq": 2
+          }
+        ],
+        "result": "log"
+      },
+      "request": {
+        "after": 0,
+        "op": "log"
+      }
+    }
+  ]
+}

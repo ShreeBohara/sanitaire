@@ -5,7 +5,8 @@
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use sanitaire_schema::{
-    Checkpoint, Event, LogEntry, Receipt, SCHEMA_FILE, bundle_schema, fixtures, to_pretty_json,
+    ApiRequest, ApiResponse, Checkpoint, Event, KernelConfig, LogEntry, Receipt, SCHEMA_FILE,
+    bundle_schema, fixtures, to_pretty_json,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +22,9 @@ fn definition_for(fixture: &str) -> &'static str {
         Some("log_entry") => "LogEntry",
         Some("checkpoint") => "Checkpoint",
         Some("receipt") => "Receipt",
+        Some("kernel_config") => "KernelConfig",
+        Some("api_request") => "ApiRequest",
+        Some("api_response") => "ApiResponse",
         other => panic!("no definition for fixture prefix {other:?}"),
     }
 }
@@ -32,6 +36,13 @@ fn round_trip(definition: &str, value: &Value) -> Value {
         "LogEntry" => serde_json::to_value(serde_json::from_value::<LogEntry>(value).unwrap()),
         "Checkpoint" => serde_json::to_value(serde_json::from_value::<Checkpoint>(value).unwrap()),
         "Receipt" => serde_json::to_value(serde_json::from_value::<Receipt>(value).unwrap()),
+        "KernelConfig" => {
+            serde_json::to_value(serde_json::from_value::<KernelConfig>(value).unwrap())
+        }
+        "ApiRequest" => serde_json::to_value(serde_json::from_value::<ApiRequest>(value).unwrap()),
+        "ApiResponse" => {
+            serde_json::to_value(serde_json::from_value::<ApiResponse>(value).unwrap())
+        }
         other => panic!("unknown definition {other}"),
     }
     .unwrap()

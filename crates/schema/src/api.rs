@@ -1,0 +1,445 @@
+//! The kernel API: configuration, requests and responses that cross the language boundary.
+//!
+//! Every binding (Python, Node, WebAssembly) exposes the same two calls: construct a kernel from a
+//! [`KernelConfig`], then `handle` an [`ApiRequest`] and get an [`ApiResponse`], both as JSON. A
+//! narrow, data-only boundary keeps the bindings thin (there is little foreign-function code to get
+//! wrong) and lets one conformance suite drive every runtime with the same documents.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, Hlc, Label, LogEntry, NodeId,
+    NodeKind, Outcome, Rung, Seiqr, Sensitivity, SpecVersion, Verdict,
+};
+
+/// Where a kernel reads physical time for its hybrid logical clock (§2.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClockConfig {
+    /// The operating system's wall clock.
+    #[default]
+    #[schemars(title = "SystemClock")]
+    System,
+    /// A deterministic clock for tests and replays.
+    #[schemars(title = "ManualClock")]
+    Manual {
+        /// The first reading, in milliseconds since the Unix epoch.
+        start_ms: u64,
+        /// How far each later reading advances.
+        step_ms: u64,
+    },
+}
+
+/// Configuration of a kernel instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelConfig {
+    /// Identity of this kernel: the actor of every event it emits and its clock's node.
+    pub kernel: NodeId,
+    /// Episode of the events it emits (§3).
+    pub episode: String,
+    /// Physical time source.
+    #[serde(default)]
+    pub clock: ClockConfig,
+    /// A 32-byte seed, in hex, from which the checkpoint and token signing keys are derived.
+    /// When absent, fresh random keys are generated. Treat a seed as a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_seed: Option<String>,
+    /// Extra Cedar policies. They are evaluated together with the baseline sink rule, whose `forbid`
+    /// policies always win, so extra policies can only narrow what the baseline permits (§6.6).
+    #[serde(default)]
+    pub policies: String,
+    /// Token public keys, in hex, of other kernels whose provenance tokens this kernel trusts (§5.4).
+    #[serde(default)]
+    pub trusted_kernels: Vec<String>,
+}
+
+/// What the gate needs to know about a sink: a tool, MCP server or credential (§6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SinkProfile {
+    /// The sink's node.
+    pub sink: NodeId,
+    /// Sensitivity (§6.2).
+    pub sensitivity: Sensitivity,
+    /// Names of the authority-bearing arguments: who, where and how much (§6.1). When absent,
+    /// every argument is treated as authority-bearing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_args: Option<Vec<String>>,
+    /// Refined mode (§6.2): an exposed subject may use the sink when every authority-bearing
+    /// argument is trusted or endorsed.
+    #[serde(default)]
+    pub refined: bool,
+    /// Highest confidentiality of data the sink may receive (§6.2).
+    pub accepts: Confidentiality,
+    /// For susceptible or recovered subjects, escalate to a human instead of denying when an
+    /// authority-bearing argument is untrusted and not endorsed (§6.2).
+    #[serde(default)]
+    pub escalate: bool,
+}
+
+/// Action a gate request asks about (§6): `call_tool`, `request_credential`, or
+/// `mint_credential` (delegating authority by minting a derived credential, §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum GateAction {
+    CallTool,
+    RequestCredential,
+    MintCredential,
+}
+
+/// One argument of a gated action, with its label (§6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Argument {
+    /// Reference to the argument's value, such as `sha256:…` over its canonical form.
+    /// Endorsements bind to this reference (§5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Label of the value.
+    pub label: Label,
+}
+
+/// A request to the gate, shaped like an AuthZEN evaluation (§6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateRequest {
+    /// Node attempting the action.
+    pub subject: NodeId,
+    /// The action.
+    pub action: GateAction,
+    /// The sink acted on.
+    pub resource: NodeId,
+    /// Arguments, keyed by name.
+    #[serde(default)]
+    pub arguments: BTreeMap<String, Argument>,
+    /// For `mint_credential`: the node that receives the derived credential (§6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<NodeId>,
+}
+
+/// An exposed node and when exposure first reached it in its current episode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExposedNode {
+    /// The node.
+    pub node: NodeId,
+    /// Causal time of the earliest exposure.
+    pub since: Hlc,
+    /// Current compartment.
+    pub compartment: Seiqr,
+}
+
+/// Facts a provenance token carries, after verification (§5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenFacts {
+    /// Token public key, in hex, of the kernel that minted the token.
+    pub issuer: String,
+    /// Node the labeled data came from.
+    pub subject: NodeId,
+    /// The issuer's causal time when it minted the token.
+    pub hlc: Hlc,
+    /// The label: restrictive facts from every block, endorsements only from trusted kernels.
+    pub label: Label,
+    /// Revocation identifiers, one per block, in hex.
+    pub revocation_ids: Vec<String>,
+}
+
+/// Static facts about a kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelInfo {
+    /// The kernel's identity.
+    pub kernel: NodeId,
+    /// Episode of the events it emits.
+    pub episode: String,
+    /// Semantics version it implements.
+    pub spec: SpecVersion,
+    /// Version of the kernel library.
+    pub version: String,
+    /// Hash of the policy in force: the Cedar policies and every sink profile (§10.3).
+    pub policy_hash: String,
+    /// Identifier of the checkpoint signing key.
+    pub checkpoint_key_id: String,
+    /// Checkpoint public key, in hex.
+    pub checkpoint_key: String,
+    /// Token public key, in hex.
+    pub token_key: String,
+}
+
+/// Machine-readable category of an API error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum ErrorCode {
+    InvalidRequest,
+    UnknownNode,
+    InvalidTransition,
+    Policy,
+    Crypto,
+}
+
+/// A request to the kernel. The `op` field selects the operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApiRequest {
+    /// Add a node to the contact graph (§2.1).
+    #[schemars(title = "RegisterNodeOp")]
+    RegisterNode {
+        /// The node.
+        node: NodeId,
+        /// Its kind.
+        kind: NodeKind,
+        /// Sensitivity, for credentials and sinks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sensitivity: Option<Sensitivity>,
+        /// Relative cost of quarantining the node (§7.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        criticality: Option<u32>,
+    },
+    /// Declare or replace a sink's profile (§6.1).
+    #[schemars(title = "RegisterSinkOp")]
+    RegisterSink {
+        /// The profile.
+        profile: SinkProfile,
+    },
+    /// Record that labeled data flowed along an edge (§2.2).
+    #[schemars(title = "RecordEdgeOp")]
+    RecordEdge {
+        /// Source node.
+        from: NodeId,
+        /// Destination node.
+        to: NodeId,
+        /// Kind of flow.
+        kind: EdgeKind,
+        /// Label of the data.
+        label: Label,
+    },
+    /// Ask the gate whether an action may proceed (§6).
+    #[schemars(title = "DecideOp")]
+    Decide {
+        /// The request.
+        request: GateRequest,
+    },
+    /// Record an endorsement produced by a deterministic validator or a bound approval (§5.3).
+    #[schemars(title = "EndorseOp")]
+    Endorse {
+        /// Reference to the endorsed value.
+        value: String,
+        /// The endorsement.
+        endorsement: Endorsement,
+        /// Principal who approved it, when a human was involved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_by: Option<NodeId>,
+    },
+    /// Record a containment action reported by an actuator (§7).
+    #[schemars(title = "ContainOp")]
+    Contain {
+        /// Node contained.
+        target: NodeId,
+        /// Rung applied.
+        rung: Rung,
+        /// Actuator that applied it.
+        actuator: String,
+        /// Reported outcome.
+        outcome: Outcome,
+        /// Actuator-specific detail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Release a quarantined node (§9).
+    #[schemars(title = "ReleaseOp")]
+    Release {
+        /// The node.
+        node: NodeId,
+        /// Release criteria that were met.
+        criteria: Vec<String>,
+        /// Principal who approved the release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_by: Option<NodeId>,
+    },
+    /// A node's compartment (§4).
+    #[schemars(title = "CompartmentOp")]
+    Compartment {
+        /// The node.
+        node: NodeId,
+    },
+    /// Every exposed node, in order of exposure.
+    #[schemars(title = "ExposureOp")]
+    Exposure,
+    /// The subset of `tools` the subject may see (§6.3).
+    #[schemars(title = "VisibleToolsOp")]
+    VisibleTools {
+        /// The subject.
+        subject: NodeId,
+        /// Candidate tools.
+        tools: Vec<NodeId>,
+    },
+    /// A credential and everything derived from it, parents first (§8.1).
+    #[schemars(title = "DerivationClosureOp")]
+    DerivationClosure {
+        /// The credential or grant.
+        credential: NodeId,
+    },
+    /// Sign a checkpoint over the log so far (§10.2).
+    #[schemars(title = "CheckpointOp")]
+    Checkpoint,
+    /// Log entries with a sequence number greater than `after` (§10.1).
+    #[schemars(title = "LogOp")]
+    Log {
+        /// Return entries after this sequence number; 0 returns the whole log.
+        #[serde(default)]
+        after: u64,
+    },
+    /// Verify a hash chain and, optionally, a checkpoint over it (§10).
+    #[schemars(title = "VerifyLogOp")]
+    VerifyLog {
+        /// Entries, in order, starting at sequence number 1.
+        entries: Vec<LogEntry>,
+        /// Checkpoint to verify against the entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<Checkpoint>,
+        /// Checkpoint public key, in hex. Defaults to this kernel's own key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_key: Option<String>,
+    },
+    /// Check whether replacing the extra policies with `policies` would only narrow what is
+    /// permitted (§6.6).
+    #[schemars(title = "CheckPoliciesOp")]
+    CheckPolicies {
+        /// Proposed extra Cedar policies.
+        policies: String,
+    },
+    /// Mint a provenance token for data leaving this kernel (§5.4).
+    #[schemars(title = "MintTokenOp")]
+    MintToken {
+        /// Node the data comes from.
+        subject: NodeId,
+        /// Label of the data.
+        label: Label,
+    },
+    /// Verify a provenance token and return the facts it carries (§5.4).
+    #[schemars(title = "VerifyTokenOp")]
+    VerifyToken {
+        /// The token, as base64url.
+        token: String,
+    },
+    /// Static facts about this kernel.
+    #[schemars(title = "InfoOp")]
+    Info,
+}
+
+/// A response from the kernel. The `result` field says which kind it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApiResponse {
+    /// Events the operation emitted, in order.
+    #[schemars(title = "EventsResult")]
+    Events {
+        /// The events.
+        events: Vec<Event>,
+    },
+    /// The gate's decision, with the events it emitted.
+    #[schemars(title = "DecisionResult")]
+    Decision {
+        /// The verdict.
+        verdict: Verdict,
+        /// Identifiers of the policies that determined the verdict.
+        policy: String,
+        /// Reason codes, such as `fence` or `untrusted_authority:recipient`.
+        reasons: Vec<String>,
+        /// The decision event and any state change it caused.
+        events: Vec<Event>,
+    },
+    /// The hash of the policy now in force.
+    #[schemars(title = "PolicyHashResult")]
+    PolicyHash {
+        /// The hash, in hex.
+        policy_hash: String,
+    },
+    /// A node's compartment.
+    #[schemars(title = "CompartmentResult")]
+    Compartment {
+        /// The node.
+        node: NodeId,
+        /// Its compartment.
+        compartment: Seiqr,
+    },
+    /// Exposed nodes, in order of exposure.
+    #[schemars(title = "ExposureResult")]
+    Exposure {
+        /// The nodes.
+        exposed: Vec<ExposedNode>,
+    },
+    /// Tools the subject may see.
+    #[schemars(title = "ToolsResult")]
+    Tools {
+        /// The visible tools, in the order given.
+        visible: Vec<NodeId>,
+    },
+    /// A derivation closure, parents first.
+    #[schemars(title = "ClosureResult")]
+    Closure {
+        /// The credentials.
+        credentials: Vec<NodeId>,
+    },
+    /// A signed checkpoint.
+    #[schemars(title = "CheckpointResult")]
+    Checkpoint {
+        /// The checkpoint.
+        checkpoint: Checkpoint,
+    },
+    /// Log entries.
+    #[schemars(title = "LogResult")]
+    Log {
+        /// The entries, in order.
+        entries: Vec<LogEntry>,
+    },
+    /// The outcome of verifying a log.
+    #[schemars(title = "VerificationResult")]
+    Verification {
+        /// Whether the chain, and the checkpoint if given, are valid.
+        valid: bool,
+        /// What failed, if anything.
+        problems: Vec<String>,
+    },
+    /// The outcome of a narrowing check.
+    #[schemars(title = "NarrowingResult")]
+    Narrowing {
+        /// Whether the proposed policies permit nothing the current ones forbid.
+        narrows: bool,
+        /// Examples of requests the proposed policies would newly permit.
+        widened: Vec<String>,
+    },
+    /// A minted provenance token.
+    #[schemars(title = "TokenResult")]
+    Token {
+        /// The token, as base64url.
+        token: String,
+    },
+    /// The facts a verified token carries.
+    #[schemars(title = "TokenFactsResult")]
+    TokenFacts {
+        /// The facts.
+        facts: TokenFacts,
+    },
+    /// Static facts about the kernel.
+    #[schemars(title = "InfoResult")]
+    Info {
+        /// The facts.
+        info: KernelInfo,
+    },
+    /// The request failed; the kernel's state is unchanged.
+    #[schemars(title = "ErrorResult")]
+    Error {
+        /// Category of the error.
+        code: ErrorCode,
+        /// Human-readable detail.
+        message: String,
+    },
+}

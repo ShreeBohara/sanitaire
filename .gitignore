@@ -1,8 +1,15 @@
 # Rust
 /target/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
 
 # Python
 .venv/
+# The kernel extension maturin builds into the source tree
+*.so
+*.pyd
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -1,0 +1,1 @@
+{"op":"register_sink","profile":{"sink":"credential://npm/publish-token","sensitivity":"high","authority_args":[],"refined":false,"accepts":"secret","escalate":false}}

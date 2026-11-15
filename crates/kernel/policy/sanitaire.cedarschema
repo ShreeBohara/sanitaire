@@ -1,0 +1,29 @@
+// Cedar schema for the Sanitaire gate (§6 of specs/semantics/semantics-v0.1.md).
+//
+// Entities carry no attributes and no hierarchy: every fact the gate decides on is computed by the
+// kernel and passed in `context`. That keeps decisions a pure function of the facts, and it makes
+// the narrowing check complete (see `PolicyEngine::check_narrowing`).
+namespace Sanitaire {
+  entity Agent;
+  entity Tool;
+  entity Credential;
+
+  type Facts = {
+    // Subject's compartment: susceptible, exposed, infected, quarantined or recovered.
+    compartment: String,
+    // Sink sensitivity: low or high.
+    sensitivity: String,
+    // Whether the sink uses refined mode.
+    refined: Bool,
+    // Weakest standing of any authority-bearing argument: trusted, endorsed or untrusted.
+    authority: String,
+    // Whether every argument's confidentiality is accepted by the sink.
+    confidentiality_ok: Bool,
+    // Whether the sink escalates untrusted authority for clean subjects.
+    escalate: Bool
+  };
+
+  action call_tool appliesTo { principal: [Agent], resource: [Tool], context: Facts };
+  action request_credential appliesTo { principal: [Agent], resource: [Credential], context: Facts };
+  action mint_credential appliesTo { principal: [Agent], resource: [Credential], context: Facts };
+}

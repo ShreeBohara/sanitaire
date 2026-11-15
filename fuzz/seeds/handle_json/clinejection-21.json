@@ -1,0 +1,1 @@
+{"op":"visible_tools","subject":"spiffe://example.org/agent/summarizer","tools":["tool://npm/publish","tool://slack/post"]}

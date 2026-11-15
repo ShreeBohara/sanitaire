@@ -1,5 +1,871 @@
 {
   "$defs": {
+    "ApiRequest": {
+      "description": "A request to the kernel. The `op` field selects the operation.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Add a node to the contact graph (§2.1).",
+          "properties": {
+            "criticality": {
+              "description": "Relative cost of quarantining the node (§7.1).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/NodeKind",
+              "description": "Its kind."
+            },
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "op": {
+              "const": "register_node",
+              "type": "string"
+            },
+            "sensitivity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Sensitivity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sensitivity, for credentials and sinks."
+            }
+          },
+          "required": [
+            "op",
+            "node",
+            "kind"
+          ],
+          "title": "RegisterNodeOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Declare or replace a sink's profile (§6.1).",
+          "properties": {
+            "op": {
+              "const": "register_sink",
+              "type": "string"
+            },
+            "profile": {
+              "$ref": "#/$defs/SinkProfile",
+              "description": "The profile."
+            }
+          },
+          "required": [
+            "op",
+            "profile"
+          ],
+          "title": "RegisterSinkOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Record that labeled data flowed along an edge (§2.2).",
+          "properties": {
+            "from": {
+              "description": "Source node.",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EdgeKind",
+              "description": "Kind of flow."
+            },
+            "label": {
+              "$ref": "#/$defs/Label",
+              "description": "Label of the data."
+            },
+            "op": {
+              "const": "record_edge",
+              "type": "string"
+            },
+            "to": {
+              "description": "Destination node.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "from",
+            "to",
+            "kind",
+            "label"
+          ],
+          "title": "RecordEdgeOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ask the gate whether an action may proceed (§6).",
+          "properties": {
+            "op": {
+              "const": "decide",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/GateRequest",
+              "description": "The request."
+            }
+          },
+          "required": [
+            "op",
+            "request"
+          ],
+          "title": "DecideOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Record an endorsement produced by a deterministic validator or a bound approval (§5.3).",
+          "properties": {
+            "approved_by": {
+              "description": "Principal who approved it, when a human was involved.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "endorsement": {
+              "$ref": "#/$defs/Endorsement",
+              "description": "The endorsement."
+            },
+            "op": {
+              "const": "endorse",
+              "type": "string"
+            },
+            "value": {
+              "description": "Reference to the endorsed value.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "value",
+            "endorsement"
+          ],
+          "title": "EndorseOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Record a containment action reported by an actuator (§7).",
+          "properties": {
+            "actuator": {
+              "description": "Actuator that applied it.",
+              "type": "string"
+            },
+            "detail": {
+              "description": "Actuator-specific detail.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "contain",
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/Outcome",
+              "description": "Reported outcome."
+            },
+            "rung": {
+              "$ref": "#/$defs/Rung",
+              "description": "Rung applied."
+            },
+            "target": {
+              "description": "Node contained.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "target",
+            "rung",
+            "actuator",
+            "outcome"
+          ],
+          "title": "ContainOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Release a quarantined node (§9).",
+          "properties": {
+            "approved_by": {
+              "description": "Principal who approved the release.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "criteria": {
+              "description": "Release criteria that were met.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "op": {
+              "const": "release",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "node",
+            "criteria"
+          ],
+          "title": "ReleaseOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A node's compartment (§4).",
+          "properties": {
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "op": {
+              "const": "compartment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "node"
+          ],
+          "title": "CompartmentOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Every exposed node, in order of exposure.",
+          "properties": {
+            "op": {
+              "const": "exposure",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "title": "ExposureOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The subset of `tools` the subject may see (§6.3).",
+          "properties": {
+            "op": {
+              "const": "visible_tools",
+              "type": "string"
+            },
+            "subject": {
+              "description": "The subject.",
+              "type": "string"
+            },
+            "tools": {
+              "description": "Candidate tools.",
+              "items": {
+                "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "op",
+            "subject",
+            "tools"
+          ],
+          "title": "VisibleToolsOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A credential and everything derived from it, parents first (§8.1).",
+          "properties": {
+            "credential": {
+              "description": "The credential or grant.",
+              "type": "string"
+            },
+            "op": {
+              "const": "derivation_closure",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "credential"
+          ],
+          "title": "DerivationClosureOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Sign a checkpoint over the log so far (§10.2).",
+          "properties": {
+            "op": {
+              "const": "checkpoint",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "title": "CheckpointOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Log entries with a sequence number greater than `after` (§10.1).",
+          "properties": {
+            "after": {
+              "default": 0,
+              "description": "Return entries after this sequence number; 0 returns the whole log.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "op": {
+              "const": "log",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "title": "LogOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Verify a hash chain and, optionally, a checkpoint over it (§10).",
+          "properties": {
+            "checkpoint": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Checkpoint"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Checkpoint to verify against the entries."
+            },
+            "entries": {
+              "description": "Entries, in order, starting at sequence number 1.",
+              "items": {
+                "$ref": "#/$defs/LogEntry"
+              },
+              "type": "array"
+            },
+            "op": {
+              "const": "verify_log",
+              "type": "string"
+            },
+            "public_key": {
+              "description": "Checkpoint public key, in hex. Defaults to this kernel's own key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "entries"
+          ],
+          "title": "VerifyLogOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Check whether replacing the extra policies with `policies` would only narrow what is\npermitted (§6.6).",
+          "properties": {
+            "op": {
+              "const": "check_policies",
+              "type": "string"
+            },
+            "policies": {
+              "description": "Proposed extra Cedar policies.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "policies"
+          ],
+          "title": "CheckPoliciesOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Mint a provenance token for data leaving this kernel (§5.4).",
+          "properties": {
+            "label": {
+              "$ref": "#/$defs/Label",
+              "description": "Label of the data."
+            },
+            "op": {
+              "const": "mint_token",
+              "type": "string"
+            },
+            "subject": {
+              "description": "Node the data comes from.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "subject",
+            "label"
+          ],
+          "title": "MintTokenOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Verify a provenance token and return the facts it carries (§5.4).",
+          "properties": {
+            "op": {
+              "const": "verify_token",
+              "type": "string"
+            },
+            "token": {
+              "description": "The token, as base64url.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "token"
+          ],
+          "title": "VerifyTokenOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Static facts about this kernel.",
+          "properties": {
+            "op": {
+              "const": "info",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "title": "InfoOp",
+          "type": "object"
+        }
+      ]
+    },
+    "ApiResponse": {
+      "description": "A response from the kernel. The `result` field says which kind it is.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Events the operation emitted, in order.",
+          "properties": {
+            "events": {
+              "description": "The events.",
+              "items": {
+                "$ref": "#/$defs/Event"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "events",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "events"
+          ],
+          "title": "EventsResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The gate's decision, with the events it emitted.",
+          "properties": {
+            "events": {
+              "description": "The decision event and any state change it caused.",
+              "items": {
+                "$ref": "#/$defs/Event"
+              },
+              "type": "array"
+            },
+            "policy": {
+              "description": "Identifiers of the policies that determined the verdict.",
+              "type": "string"
+            },
+            "reasons": {
+              "description": "Reason codes, such as `fence` or `untrusted_authority:recipient`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "decision",
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/Verdict",
+              "description": "The verdict."
+            }
+          },
+          "required": [
+            "result",
+            "verdict",
+            "policy",
+            "reasons",
+            "events"
+          ],
+          "title": "DecisionResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The hash of the policy now in force.",
+          "properties": {
+            "policy_hash": {
+              "description": "The hash, in hex.",
+              "type": "string"
+            },
+            "result": {
+              "const": "policy_hash",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "policy_hash"
+          ],
+          "title": "PolicyHashResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A node's compartment.",
+          "properties": {
+            "compartment": {
+              "$ref": "#/$defs/Seiqr",
+              "description": "Its compartment."
+            },
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "result": {
+              "const": "compartment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "node",
+            "compartment"
+          ],
+          "title": "CompartmentResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Exposed nodes, in order of exposure.",
+          "properties": {
+            "exposed": {
+              "description": "The nodes.",
+              "items": {
+                "$ref": "#/$defs/ExposedNode"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "exposure",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "exposed"
+          ],
+          "title": "ExposureResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Tools the subject may see.",
+          "properties": {
+            "result": {
+              "const": "tools",
+              "type": "string"
+            },
+            "visible": {
+              "description": "The visible tools, in the order given.",
+              "items": {
+                "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "result",
+            "visible"
+          ],
+          "title": "ToolsResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A derivation closure, parents first.",
+          "properties": {
+            "credentials": {
+              "description": "The credentials.",
+              "items": {
+                "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "closure",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "credentials"
+          ],
+          "title": "ClosureResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A signed checkpoint.",
+          "properties": {
+            "checkpoint": {
+              "$ref": "#/$defs/Checkpoint",
+              "description": "The checkpoint."
+            },
+            "result": {
+              "const": "checkpoint",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "checkpoint"
+          ],
+          "title": "CheckpointResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Log entries.",
+          "properties": {
+            "entries": {
+              "description": "The entries, in order.",
+              "items": {
+                "$ref": "#/$defs/LogEntry"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "log",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "entries"
+          ],
+          "title": "LogResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The outcome of verifying a log.",
+          "properties": {
+            "problems": {
+              "description": "What failed, if anything.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "verification",
+              "type": "string"
+            },
+            "valid": {
+              "description": "Whether the chain, and the checkpoint if given, are valid.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "result",
+            "valid",
+            "problems"
+          ],
+          "title": "VerificationResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The outcome of a narrowing check.",
+          "properties": {
+            "narrows": {
+              "description": "Whether the proposed policies permit nothing the current ones forbid.",
+              "type": "boolean"
+            },
+            "result": {
+              "const": "narrowing",
+              "type": "string"
+            },
+            "widened": {
+              "description": "Examples of requests the proposed policies would newly permit.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "result",
+            "narrows",
+            "widened"
+          ],
+          "title": "NarrowingResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A minted provenance token.",
+          "properties": {
+            "result": {
+              "const": "token",
+              "type": "string"
+            },
+            "token": {
+              "description": "The token, as base64url.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "token"
+          ],
+          "title": "TokenResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The facts a verified token carries.",
+          "properties": {
+            "facts": {
+              "$ref": "#/$defs/TokenFacts",
+              "description": "The facts."
+            },
+            "result": {
+              "const": "token_facts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "facts"
+          ],
+          "title": "TokenFactsResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Static facts about the kernel.",
+          "properties": {
+            "info": {
+              "$ref": "#/$defs/KernelInfo",
+              "description": "The facts."
+            },
+            "result": {
+              "const": "info",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "info"
+          ],
+          "title": "InfoResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The request failed; the kernel's state is unchanged.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode",
+              "description": "Category of the error."
+            },
+            "message": {
+              "description": "Human-readable detail.",
+              "type": "string"
+            },
+            "result": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "code",
+            "message"
+          ],
+          "title": "ErrorResult",
+          "type": "object"
+        }
+      ]
+    },
+    "Argument": {
+      "additionalProperties": false,
+      "description": "One argument of a gated action, with its label (§6.1).",
+      "properties": {
+        "label": {
+          "$ref": "#/$defs/Label",
+          "description": "Label of the value."
+        },
+        "value": {
+          "description": "Reference to the argument's value, such as `sha256:…` over its canonical form.\nEndorsements bind to this reference (§5.3).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
     "Checkpoint": {
       "additionalProperties": false,
       "description": "A signed checkpoint over the evidence log (§10.2).",
@@ -36,8 +902,57 @@
       ],
       "type": "object"
     },
+    "ClockConfig": {
+      "description": "Where a kernel reads physical time for its hybrid logical clock (§2.3).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The operating system's wall clock.",
+          "properties": {
+            "type": {
+              "const": "system",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "SystemClock",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A deterministic clock for tests and replays.",
+          "properties": {
+            "start_ms": {
+              "description": "The first reading, in milliseconds since the Unix epoch.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "step_ms": {
+              "description": "How far each later reading advances.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "manual",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "start_ms",
+            "step_ms"
+          ],
+          "title": "ManualClock",
+          "type": "object"
+        }
+      ]
+    },
     "Confidentiality": {
-      "description": "Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`.",
+      "description": "Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`; join is\n`max`.",
       "enum": [
         "public",
         "internal",
@@ -66,7 +981,7 @@
           "description": "Causal time after which the endorsement no longer applies."
         },
         "fields": {
-          "description": "Fields of the value covered by the endorsement.",
+          "description": "Arguments of the sink the endorsement covers, e.g. `version`.",
           "items": {
             "type": "string"
           },
@@ -77,7 +992,7 @@
           "type": "string"
         },
         "sink": {
-          "description": "Sink the endorsement applies to, e.g. `tool:npm_publish.version`.",
+          "description": "Node of the sink the endorsement applies to, e.g. `tool://npm/publish`.",
           "type": "string"
         },
         "validator": {
@@ -93,6 +1008,17 @@
         "expires"
       ],
       "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Machine-readable category of an API error.",
+      "enum": [
+        "invalid_request",
+        "unknown_node",
+        "invalid_transition",
+        "policy",
+        "crypto"
+      ],
+      "type": "string"
     },
     "Event": {
       "additionalProperties": false,
@@ -503,9 +1429,81 @@
         }
       ]
     },
+    "ExposedNode": {
+      "additionalProperties": false,
+      "description": "An exposed node and when exposure first reached it in its current episode.",
+      "properties": {
+        "compartment": {
+          "$ref": "#/$defs/Seiqr",
+          "description": "Current compartment."
+        },
+        "node": {
+          "description": "The node.",
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Hlc",
+          "description": "Causal time of the earliest exposure."
+        }
+      },
+      "required": [
+        "node",
+        "since",
+        "compartment"
+      ],
+      "type": "object"
+    },
+    "GateAction": {
+      "description": "Action a gate request asks about (§6): `call_tool`, `request_credential`, or\n`mint_credential` (delegating authority by minting a derived credential, §6.4).",
+      "enum": [
+        "call_tool",
+        "request_credential",
+        "mint_credential"
+      ],
+      "type": "string"
+    },
+    "GateRequest": {
+      "additionalProperties": false,
+      "description": "A request to the gate, shaped like an AuthZEN evaluation (§6.1).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GateAction",
+          "description": "The action."
+        },
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Argument"
+          },
+          "default": {},
+          "description": "Arguments, keyed by name.",
+          "type": "object"
+        },
+        "recipient": {
+          "description": "For `mint_credential`: the node that receives the derived credential (§6.4).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resource": {
+          "description": "The sink acted on.",
+          "type": "string"
+        },
+        "subject": {
+          "description": "Node attempting the action.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject",
+        "action",
+        "resource"
+      ],
+      "type": "object"
+    },
     "Hlc": {
       "additionalProperties": false,
-      "description": "Hybrid logical clock timestamp (§2.3), ordered by `(wall_ms, logical, node)`. It respects\ncausality across processes even when wall clocks drift.",
+      "description": "Hybrid logical clock timestamp (§2.3), ordered by `(wall_ms, logical, node)`. It respects\ncausality across processes even when wall clocks drift. The derived order compares the fields\nin declaration order, which is exactly that lexicographic order.",
       "properties": {
         "logical": {
           "description": "Logical counter that orders events within the same millisecond.",
@@ -532,12 +1530,107 @@
       "type": "object"
     },
     "Integrity": {
-      "description": "Integrity component of a label (§5.1): `trusted` (from a principal or the system itself) or\n`untrusted`. `untrusted` dominates under join.",
+      "description": "Integrity component of a label (§5.1): `trusted` (from a principal or the system itself) or\n`untrusted`. Ordered `trusted` < `untrusted`, so join is `max`.",
       "enum": [
         "trusted",
         "untrusted"
       ],
       "type": "string"
+    },
+    "KernelConfig": {
+      "additionalProperties": false,
+      "description": "Configuration of a kernel instance.",
+      "properties": {
+        "clock": {
+          "$ref": "#/$defs/ClockConfig",
+          "default": {
+            "type": "system"
+          },
+          "description": "Physical time source."
+        },
+        "episode": {
+          "description": "Episode of the events it emits (§3).",
+          "type": "string"
+        },
+        "kernel": {
+          "description": "Identity of this kernel: the actor of every event it emits and its clock's node.",
+          "type": "string"
+        },
+        "key_seed": {
+          "description": "A 32-byte seed, in hex, from which the checkpoint and token signing keys are derived.\nWhen absent, fresh random keys are generated. Treat a seed as a secret.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policies": {
+          "default": "",
+          "description": "Extra Cedar policies. They are evaluated together with the baseline sink rule, whose `forbid`\npolicies always win, so extra policies can only narrow what the baseline permits (§6.6).",
+          "type": "string"
+        },
+        "trusted_kernels": {
+          "default": [],
+          "description": "Token public keys, in hex, of other kernels whose provenance tokens this kernel trusts (§5.4).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kernel",
+        "episode"
+      ],
+      "type": "object"
+    },
+    "KernelInfo": {
+      "additionalProperties": false,
+      "description": "Static facts about a kernel.",
+      "properties": {
+        "checkpoint_key": {
+          "description": "Checkpoint public key, in hex.",
+          "type": "string"
+        },
+        "checkpoint_key_id": {
+          "description": "Identifier of the checkpoint signing key.",
+          "type": "string"
+        },
+        "episode": {
+          "description": "Episode of the events it emits.",
+          "type": "string"
+        },
+        "kernel": {
+          "description": "The kernel's identity.",
+          "type": "string"
+        },
+        "policy_hash": {
+          "description": "Hash of the policy in force: the Cedar policies and every sink profile (§10.3).",
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/$defs/SpecVersion",
+          "description": "Semantics version it implements."
+        },
+        "token_key": {
+          "description": "Token public key, in hex.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Version of the kernel library.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kernel",
+        "episode",
+        "spec",
+        "version",
+        "policy_hash",
+        "checkpoint_key_id",
+        "checkpoint_key",
+        "token_key"
+      ],
+      "type": "object"
     },
     "Label": {
       "additionalProperties": false,
@@ -731,12 +1824,93 @@
       ],
       "type": "string"
     },
+    "SinkProfile": {
+      "additionalProperties": false,
+      "description": "What the gate needs to know about a sink: a tool, MCP server or credential (§6.1).",
+      "properties": {
+        "accepts": {
+          "$ref": "#/$defs/Confidentiality",
+          "description": "Highest confidentiality of data the sink may receive (§6.2)."
+        },
+        "authority_args": {
+          "description": "Names of the authority-bearing arguments: who, where and how much (§6.1). When absent,\nevery argument is treated as authority-bearing.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "escalate": {
+          "default": false,
+          "description": "For susceptible or recovered subjects, escalate to a human instead of denying when an\nauthority-bearing argument is untrusted and not endorsed (§6.2).",
+          "type": "boolean"
+        },
+        "refined": {
+          "default": false,
+          "description": "Refined mode (§6.2): an exposed subject may use the sink when every authority-bearing\nargument is trusted or endorsed.",
+          "type": "boolean"
+        },
+        "sensitivity": {
+          "$ref": "#/$defs/Sensitivity",
+          "description": "Sensitivity (§6.2)."
+        },
+        "sink": {
+          "description": "The sink's node.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sink",
+        "sensitivity",
+        "accepts"
+      ],
+      "type": "object"
+    },
     "SpecVersion": {
       "description": "Version of the semantics a document conforms to (§1).",
       "enum": [
         "0.1"
       ],
       "type": "string"
+    },
+    "TokenFacts": {
+      "additionalProperties": false,
+      "description": "Facts a provenance token carries, after verification (§5.4).",
+      "properties": {
+        "hlc": {
+          "$ref": "#/$defs/Hlc",
+          "description": "The issuer's causal time when it minted the token."
+        },
+        "issuer": {
+          "description": "Token public key, in hex, of the kernel that minted the token.",
+          "type": "string"
+        },
+        "label": {
+          "$ref": "#/$defs/Label",
+          "description": "The label: restrictive facts from every block, endorsements only from trusted kernels."
+        },
+        "revocation_ids": {
+          "description": "Revocation identifiers, one per block, in hex.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "subject": {
+          "description": "Node the labeled data came from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "issuer",
+        "subject",
+        "hlc",
+        "label",
+        "revocation_ids"
+      ],
+      "type": "object"
     },
     "Verdict": {
       "description": "Verdict of a gate decision (§6), in the AGENT-HOOKS vocabulary: `allow`, `deny`, `escalate`\n(ask a human) and `transform` (allow a rewritten call).",
@@ -758,6 +1932,10 @@
       "$ref": "#/$defs/Checkpoint",
       "description": "A signed checkpoint."
     },
+    "config": {
+      "$ref": "#/$defs/KernelConfig",
+      "description": "Kernel configuration."
+    },
     "event": {
       "$ref": "#/$defs/Event",
       "description": "An event."
@@ -769,13 +1947,24 @@
     "receipt": {
       "$ref": "#/$defs/Receipt",
       "description": "A containment receipt."
+    },
+    "request": {
+      "$ref": "#/$defs/ApiRequest",
+      "description": "A kernel API request."
+    },
+    "response": {
+      "$ref": "#/$defs/ApiResponse",
+      "description": "A kernel API response."
     }
   },
   "required": [
     "event",
     "log_entry",
     "checkpoint",
-    "receipt"
+    "receipt",
+    "config",
+    "request",
+    "response"
   ],
   "title": "SchemaBundle",
   "type": "object"

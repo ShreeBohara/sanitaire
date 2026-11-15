@@ -1,0 +1,1 @@
+{"op":"register_node","node":"spiffe://example.org/agent/release-agent","kind":"agent","criticality":3}

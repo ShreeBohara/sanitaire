@@ -1,0 +1,163 @@
+---
+title: The provenance kernel
+description: How the Rust kernel decides, what it guarantees, how it is verified, and how fast it is.
+---
+
+The kernel (`crates/kernel`) is the part of Sanitaire that every other component calls. It runs
+in-process, next to the agent, and answers one question in microseconds: may this action proceed?
+It keeps the contact graph, each node's compartment, and a signed record of everything it decided.
+Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v0.1).
+
+## Modules
+
+| Module | Responsibility | Spec |
+|---|---|---|
+| `clock` | Hybrid logical clock; rejects remote timestamps more than 60 s ahead | §2.3 |
+| `graph` | Contact graph, incremental time-respecting exposure, epochs, derivation closure | §2, §5.2, §8.1 |
+| `label` | The label lattice and the endorsement check | §5 |
+| `gate` | Facts, the Cedar baseline, the reference sink rule, the narrowing check | §6 |
+| `evidence` | RFC 8785 hash chain and Ed25519 checkpoints | §10 |
+| `token` | Biscuit provenance tokens, with a 20 ms verification budget and a 900-fact cap per block | §5.4 |
+| `kernel` | Compartment transitions T1–T4, the fence, the JSON API | §4 |
+| `conformance` | Vectors that pin observable behavior across runtimes | — |
+
+## How a decision is made
+
+1. **Profile.** The sink's registered profile gives its sensitivity, authority-bearing arguments,
+   refined mode, accepted confidentiality and escalation. An unregistered sink gets the most
+   restrictive default: high sensitivity, every argument authority-bearing, public data only.
+2. **Standing.** Each authority-bearing argument is *trusted*, *endorsed* or *untrusted*. An
+   endorsement counts only if the kernel recorded it (labels are written by adapters, so an
+   endorsement merely claimed in a label proves nothing), it is bound to this exact value, it names
+   this sink and argument, and it has not expired.
+3. **Facts.** Compartment, sensitivity, refined mode, the weakest standing, whether every
+   argument's confidentiality is accepted, and escalation. Refined mode never applies to
+   credentials, because holding authority while exposed is exactly what the fence forbids.
+4. **Cedar.** The facts become the request context for the baseline policies plus any extra
+   policies. The verdict is allow, deny, or escalate when every policy behind a denial is annotated
+   `@escalate("true")`.
+5. **Record.** The decision is appended to the evidence log. If an exposed subject was denied a
+   high-sensitivity sink (the lethal trifecta), it moves to *infected* (T2) and the fence requests
+   revocation of every high-sensitivity credential it holds, with their derivation closure.
+
+A decision is a pure function of the facts and the policy, so replaying the same requests from the
+same configuration reproduces the log byte for byte. The property tests check exactly that.
+
+## Exposure
+
+Data on an edge is untrusted if its label says so, if it came from a feed, or if it left a node
+that was already exposed. Only flows of data carry exposure (`delegates`, `reads`, `writes`,
+`publishes`; not `invokes` or `derives`), and only nodes that hold data can become exposed (agents,
+memory, repos, files, caches, artifacts, packages; not principals, feeds, tools or credentials).
+
+Exposure travels only along time-respecting paths: an edge `u → v` at time `t` carries it only if
+`u` was exposed strictly before `t`. The kernel keeps each node's earliest exposure time and
+updates it incrementally. Inserting an edge relaxes earliest-arrival times forward from its
+destination, so edges may arrive in any order (as they will when logs from several kernels are
+merged) and the result is the same. A released node starts a new epoch, and exposure is tracked
+per epoch.
+
+Three implementations must agree on every random temporal graph, with edges inserted in random
+order: the incremental algorithm, a single pass over the edges in time order, and a two-rule
+Datalog program (written with `ascent`) that restates §5.2 directly. The Datalog program is the
+executable specification; the incremental algorithm is what runs (see
+[ADR-0012](/docs/adr/0012-verify-engines-against-executable-specifications)).
+
+## The gate as Cedar
+
+`crates/kernel/policy/baseline.cedar` encodes the sink rule of §6.2. Its `forbid` policies cover
+every case the rule denies, and in Cedar a matching `forbid` always beats a `permit`, so extra
+policies from the configuration can narrow the rule but never widen it.
+
+Two checks keep the policies honest:
+- **Exhaustive equivalence.** The gate's input space is finite: 5 compartments × 2 sensitivities
+  × 3 standings × 2 × 2 × 2 = 240 combinations. A test evaluates all of them and compares Cedar
+  with `reference_verdict`, the same rule written directly in Rust.
+- **Narrowing.** `check_policies` decides whether a policy update only narrows what is permitted.
+  It enumerates every entity the policies name, one fresh entity per type, every action and all
+  240 fact combinations. The check is **complete**, not sampled. Every context attribute ranges
+  over a finite set the kernel itself produces. Entities have no attributes or hierarchy, so a
+  policy can only distinguish entities it names, and one fresh entity stands for all the others.
+  If the schema ever gains entity attributes, the check must move to SMT-based analysis
+  (`cedar-policy-symcc`).
+
+## Evidence and tokens
+
+Every event is appended to a hash chain: `entry_hash = SHA-256(prev_hash ‖ JCS(event))`, with JCS
+per RFC 8785. A checkpoint signs `"sanitaire/v0.1/checkpoint\n" ‖ JCS({entry_hash, hlc, key_id,
+seq})`, so a signature cannot be replayed for another position, time, key or protocol. The
+checkpoint key and the token key are derived from one seed with domain separation, so they are
+independent.
+
+A provenance token is a Biscuit. The minting kernel writes the label into the authority block; a
+forwarding kernel appends its own facts as a third-party block signed with its key. Verification
+reads facts only from the authority block and from third-party blocks signed by trusted kernels.
+Anyone holding a token can append ordinary blocks, and those are ignored. That is safe: the facts
+that matter cannot be removed, and an appended block could otherwise forge an endorsement.
+
+## Bindings: one JSON boundary
+
+Every binding exposes the same two calls: construct a kernel from a JSON `KernelConfig`, and
+`handle` a JSON `ApiRequest` to get a JSON `ApiResponse` (see
+[ADR-0011](/docs/adr/0011-one-json-boundary-for-every-binding)). The typed APIs are thin layers
+over types generated from the same JSON Schema.
+
+```python
+from sanitaire import Kernel
+
+kernel = Kernel({"kernel": "spiffe://example.org/kernel", "episode": "demo"})
+kernel.call({"op": "register_node", "node": "spiffe://example.org/agent/a", "kind": "agent"})
+response = kernel.call({"op": "exposure"})
+```
+
+| Runtime | Package | Built with |
+|---|---|---|
+| Python ≥ 3.12 | `sanitaire` (`sanitaire._kernel`) | PyO3 0.30 and maturin; abi3; declared safe for free-threaded Python |
+| Node | `@sanitaire/kernel` | napi-rs 3 |
+| Browser and WASI | — | Blocked: see below |
+| Rust | `sanitaire-kernel` | — |
+
+## How it is verified
+
+| Check | What it establishes |
+|---|---|
+| Unit tests | Clock, lattice, graph, gate, evidence and token behavior, including tampering |
+| Exhaustive gate check | Cedar baseline = reference rule on all 240 inputs |
+| Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, the log verifies, replay is byte-identical |
+| Non-vacuity witnesses | Random operations really reach every transition, revocations, and allowed high-sensitivity actions, so the properties are not passing vacuously |
+| Conformance vectors | `conformance/vectors/*.json`: the Rust, Python and Node runtimes reproduce every response exactly |
+| Fuzzing | `fuzz/`: API requests, tokens, policies and log entries (`just fuzz <target>`), weekly in CI |
+| TLA+ | The cascade protocol itself (`specs/tla`) |
+
+## Performance
+
+Measured on an Apple M3 Pro with `just latency`. CI does not gate on these numbers.
+
+| Measure | Result | Phase 2 target |
+|---|---|---|
+| Cedar evaluation | p50 5.2 µs, p99 7.3 µs | — |
+| Full decision, including the evidence-log entry | p50 18.9 µs, p99 48 µs | p99 < 100 µs |
+| Exposure recompute, 100,000 nodes and 500,000 edges | 10.5 ms | < 50 ms |
+| Incremental edge insertion | 311 ns per edge | — |
+| Forensic trace from 100 feeds over the same graph (`cargo bench`) | 2.9 ms | — |
+| Exhaustive narrowing check for a one-line update (`cargo bench`) | 17.6 ms | — |
+
+## Known limits
+
+- The graph handles out-of-order edges, but the API has no way yet to ingest events from another
+  kernel. Merging logs arrives with the control plane (Phase 7).
+- Revocations are *requested* with backend `unassigned`; the broker that performs and verifies
+  them arrives in Phase 4. Only credentials obtained through `request_credential` count as held.
+- Provenance tokens are bearer tokens that grow with every hop. Proof-of-possession binding and
+  size limits are Phase 4 design work.
+- The narrowing check refuses updates that would need more than two million evaluations; such an
+  update has to be split.
+- The in-process evidence log grows without bound. Shipping it to the control plane and truncating
+  it after a checkpoint is Phase 7 work.
+- The Kani proof harness for the gate is not done.
+- **No WebAssembly build yet.** napi-rs 3 can build the same crate for `wasm32-wasip1-threads`, but
+  `biscuit-auth` 6.0 (the latest stable release) does not compile for WASI: on any `wasm32` target it
+  switches to a browser-only clock that needs `wasm-bindgen`. 7.0 narrows that switch to
+  `wasm32-unknown-unknown`. An experiment with that one-line change patched in passed every
+  conformance vector under WASI. It also showed the build needs `emnapi` 2.x, because Rust 1.100's
+  wasi-libc uses the wasi-sdk 34 futex ABI. The build is wired in once `biscuit-auth` 7 is stable.

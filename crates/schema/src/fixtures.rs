@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, EventBody, EventId, Hlc, Integrity,
+    ApiRequest, ApiResponse, Argument, Checkpoint, ClockConfig, Confidentiality, EdgeKind,
+    Endorsement, Event, EventBody, EventId, GateAction, GateRequest, Hlc, Integrity, KernelConfig,
     Label, LogEntry, NodeId, NodeKind, Outcome, Receipt, Rung, Seiqr, SpecVersion, Verdict,
 };
 
@@ -137,7 +138,7 @@ pub fn events() -> Vec<(&'static str, Event)> {
                     value: "issue#4417.body:version".to_owned(),
                     endorsement: Endorsement {
                         id: "end-0001".to_owned(),
-                        sink: "tool:npm_publish.version".to_owned(),
+                        sink: "tool://npm/publish".to_owned(),
                         validator: "semver".to_owned(),
                         fields: vec!["version".to_owned()],
                         expires: hlc(3_600_000, 0),
@@ -247,6 +248,52 @@ fn receipt() -> Receipt {
     }
 }
 
+fn kernel_config() -> KernelConfig {
+    KernelConfig {
+        kernel: node(KERNEL),
+        episode: EPISODE.to_owned(),
+        clock: ClockConfig::Manual {
+            start_ms: T0_MS,
+            step_ms: 1,
+        },
+        key_seed: Some("00".repeat(32)),
+        policies: String::new(),
+        trusted_kernels: Vec::new(),
+    }
+}
+
+fn decide_request() -> ApiRequest {
+    ApiRequest::Decide {
+        request: GateRequest {
+            subject: node(RELEASE_AGENT),
+            action: GateAction::RequestCredential,
+            resource: node(NPM_TOKEN),
+            arguments: BTreeMap::from([(
+                "scope".to_owned(),
+                Argument {
+                    value: Some(format!("sha256:{HASH_A}")),
+                    label: untrusted(&[POISONED_ISSUE]),
+                },
+            )]),
+            recipient: None,
+        },
+    }
+}
+
+fn decision_response() -> ApiResponse {
+    let events = events()
+        .into_iter()
+        .filter(|(name, _)| *name == "event.decision")
+        .map(|(_, event)| event)
+        .collect::<Vec<_>>();
+    ApiResponse::Decision {
+        verdict: Verdict::Deny,
+        policy: "exposed-coarse-fence".to_owned(),
+        reasons: vec!["fence".to_owned()],
+        events,
+    }
+}
+
 /// Every fixture as `(file stem, JSON value)`, in a stable order.
 ///
 /// # Errors
@@ -259,5 +306,14 @@ pub fn all() -> Result<Vec<(&'static str, serde_json::Value)>, serde_json::Error
     fixtures.push(("log_entry", serde_json::to_value(log_entry())?));
     fixtures.push(("checkpoint", serde_json::to_value(checkpoint())?));
     fixtures.push(("receipt", serde_json::to_value(receipt())?));
+    fixtures.push(("kernel_config", serde_json::to_value(kernel_config())?));
+    fixtures.push((
+        "api_request.decide",
+        serde_json::to_value(decide_request())?,
+    ));
+    fixtures.push((
+        "api_response.decision",
+        serde_json::to_value(decision_response())?,
+    ));
     Ok(fixtures)
 }

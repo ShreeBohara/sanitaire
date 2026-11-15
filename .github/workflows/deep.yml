@@ -1,0 +1,66 @@
+# Slow assurance jobs, run weekly and on demand: fuzzing every untrusted-input target, and the
+# kernel's property tests at a million cases each. Same hardening as ci.yml.
+name: Deep checks
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  JUST_VERSION: "1.59.0"
+  CARGO_FUZZ_VERSION: "0.13.2"
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the repository
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [handle_json, verify_token, policies, evidence]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install a nightly toolchain (libFuzzer needs it)
+        run: rustup toolchain install nightly --profile minimal
+      - name: Install just and cargo-fuzz (checksum-verified)
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        with:
+          tool: just@${{ env.JUST_VERSION }},cargo-fuzz@${{ env.CARGO_FUZZ_VERSION }}
+      - name: Fuzz for ten minutes
+        env:
+          TARGET: ${{ matrix.target }}
+        run: just fuzz "${TARGET}" 600
+
+  properties:
+    name: Property tests (1M cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install just (checksum-verified)
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        with:
+          tool: just@${{ env.JUST_VERSION }}
+      - name: Property tests
+        run: just proptest-deep

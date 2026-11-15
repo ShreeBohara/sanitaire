@@ -14,5 +14,25 @@ classifiers = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.9.0,<0.12"]
-build-backend = "uv_build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+# The extension module is the Rust kernel, built from the Cargo workspace.
+manifest-path = "../../crates/py/Cargo.toml"
+module-name = "sanitaire._kernel"
+python-source = "src"
+features = ["pyo3/extension-module"]
+profile = "release"
+
+[tool.uv]
+# Rebuild the extension whenever the Rust kernel changes.
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "../../Cargo.toml" },
+  { file = "../../Cargo.lock" },
+  { file = "../../crates/**/*.rs" },
+  { file = "../../crates/**/*.cedar" },
+  { file = "../../crates/**/*.cedarschema" },
+  { file = "../../crates/**/Cargo.toml" },
+]

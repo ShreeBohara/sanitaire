@@ -62,7 +62,7 @@ jobs:
   python:
     name: Python (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read # check out the repository
     strategy:
@@ -77,13 +77,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The SDK's extension module is the Rust kernel, built by maturin during `uv sync`.
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - name: uv sync
+      - name: uv sync (builds the kernel extension)
         run: uv sync --locked
       - name: ruff check
         run: uv run ruff check
@@ -95,7 +102,7 @@ jobs:
   typescript:
     name: TypeScript (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read # check out the repository
     strategy:
@@ -118,6 +125,13 @@ jobs:
           node-version-file: .nvmrc
           # setup-node can't restore-only, so leave it off rather than let PRs write caches.
           package-manager-cache: false
+      # @sanitaire/kernel builds the Rust kernel as a Node-API addon before its tests.
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: pnpm install
         run: pnpm install --frozen-lockfile
       - name: Typecheck

@@ -1,0 +1,1 @@
+{"op":"decide","request":{"subject":"spiffe://example.org/agent/summarizer","action":"call_tool","resource":"tool://slack/post","arguments":{"text":{"label":{"integrity":"trusted","confidentiality":"secret","origins":[],"endorsements":[]}}}}}

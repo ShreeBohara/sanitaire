@@ -1,0 +1,6 @@
+# Written by `pnpm run build` / `pnpm run build:wasm` (napi-rs): the native addon, the WebAssembly
+# module, and the loaders and type definitions generated next to them on every build. src/ types
+# the binding by hand, so nothing here is needed to typecheck. Never commit these.
+/native/
+*.node
+*.wasm

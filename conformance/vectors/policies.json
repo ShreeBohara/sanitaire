@@ -1,0 +1,385 @@
+{
+  "config": {
+    "clock": {
+      "start_ms": 1794000000000,
+      "step_ms": 1,
+      "type": "manual"
+    },
+    "episode": "conformance",
+    "kernel": "spiffe://example.org/sanitaire/kernel",
+    "key_seed": "0303030303030303030303030303030303030303030303030303030303030303",
+    "policies": "@id(\"no-email-for-bob\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action == Sanitaire::Action::\"call_tool\", resource == Sanitaire::Tool::\"tool://mail/send\");\n\n@id(\"review-deploys\")\n@escalate(\"true\")\nforbid (principal, action == Sanitaire::Action::\"call_tool\", resource == Sanitaire::Tool::\"tool://ci/deploy\")\nwhen { context.compartment == \"susceptible\" };\n",
+    "trusted_kernels": []
+  },
+  "description": "Extra Cedar policies (semantics §6.6): a forbid for one subject, an escalating forbid, and narrowing checks that accept a stricter update and reject a looser one.",
+  "name": "policies",
+  "steps": [
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/alice",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000000
+            },
+            "id": "1@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/alice",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/bob",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000001
+            },
+            "id": "2@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/bob",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://mail/send",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000002
+            },
+            "id": "3@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://mail/send",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://ci/deploy",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000003
+            },
+            "id": "4@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://ci/deploy",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "policy_hash": "sha256:96ea593cc134dbb490493aa1a5fa12d6379bb808913b3d677f37ab07b26431de",
+        "result": "policy_hash"
+      },
+      "request": {
+        "op": "register_sink",
+        "profile": {
+          "accepts": "internal",
+          "escalate": false,
+          "refined": false,
+          "sensitivity": "low",
+          "sink": "tool://mail/send"
+        }
+      }
+    },
+    {
+      "expect": {
+        "policy_hash": "sha256:f17f0583ec05d1f3d818cf61728e3c64103356d78dac4608ad6648abad0432f9",
+        "result": "policy_hash"
+      },
+      "request": {
+        "op": "register_sink",
+        "profile": {
+          "accepts": "internal",
+          "authority_args": [
+            "target"
+          ],
+          "escalate": false,
+          "refined": false,
+          "sensitivity": "high",
+          "sink": "tool://ci/deploy"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "body": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "trusted",
+                  "origins": []
+                }
+              },
+              "policy": "extra:no-email-for-bob",
+              "reasons": [
+                "extra:no-email-for-bob"
+              ],
+              "resource": "tool://mail/send",
+              "subject": "spiffe://example.org/agent/bob",
+              "type": "decision",
+              "verdict": "deny"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000004
+            },
+            "id": "5@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "extra:no-email-for-bob",
+        "reasons": [
+          "extra:no-email-for-bob"
+        ],
+        "result": "decision",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "body": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              }
+            }
+          },
+          "resource": "tool://mail/send",
+          "subject": "spiffe://example.org/agent/bob"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "body": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "trusted",
+                  "origins": []
+                }
+              },
+              "policy": "low-sink",
+              "reasons": [
+                "permitted"
+              ],
+              "resource": "tool://mail/send",
+              "subject": "spiffe://example.org/agent/alice",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000005
+            },
+            "id": "6@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "low-sink",
+        "reasons": [
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "body": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              }
+            }
+          },
+          "resource": "tool://mail/send",
+          "subject": "spiffe://example.org/agent/alice"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "target": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "trusted",
+                  "origins": []
+                }
+              },
+              "policy": "extra:review-deploys",
+              "reasons": [
+                "extra:review-deploys"
+              ],
+              "resource": "tool://ci/deploy",
+              "subject": "spiffe://example.org/agent/alice",
+              "type": "decision",
+              "verdict": "escalate"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000006
+            },
+            "id": "7@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "extra:review-deploys",
+        "reasons": [
+          "extra:review-deploys"
+        ],
+        "result": "decision",
+        "verdict": "escalate"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "target": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              },
+              "value": "sha256:prod"
+            }
+          },
+          "resource": "tool://ci/deploy",
+          "subject": "spiffe://example.org/agent/alice"
+        }
+      }
+    },
+    {
+      "expect": {
+        "narrows": true,
+        "result": "narrowing",
+        "widened": []
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "@id(\"no-email-for-bob\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action == Sanitaire::Action::\"call_tool\", resource == Sanitaire::Tool::\"tool://mail/send\");\n\n@id(\"review-deploys\")\n@escalate(\"true\")\nforbid (principal, action == Sanitaire::Action::\"call_tool\", resource == Sanitaire::Tool::\"tool://ci/deploy\")\nwhen { context.compartment == \"susceptible\" };\n\n@id(\"no-email-for-alice\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/alice\", action, resource == Sanitaire::Tool::\"tool://mail/send\");\n"
+      }
+    },
+    {
+      "expect": {
+        "narrows": false,
+        "result": "narrowing",
+        "widened": [
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Trusted, confidentiality_ok: true, escalate: false }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Trusted, confidentiality_ok: true, escalate: true }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: true, authority: Trusted, confidentiality_ok: true, escalate: false }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: true, authority: Trusted, confidentiality_ok: true, escalate: true }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Endorsed, confidentiality_ok: true, escalate: false }: Escalate -> Allow"
+        ]
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": ""
+      }
+    },
+    {
+      "expect": {
+        "code": "policy",
+        "message": "policy error: policies failed validation: for policy `extra:policy0`, attribute `surprise` in context for Sanitaire::Action::\"call_tool\" not found; for policy `extra:policy0`, attribute `surprise` in context for Sanitaire::Action::\"mint_credential\" not found; for policy `extra:policy0`, attribute `surprise` in context for Sanitaire::Action::\"request_credential\" not found;",
+        "result": "error"
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "permit (principal, action, resource) when { context.surprise };"
+      }
+    }
+  ]
+}

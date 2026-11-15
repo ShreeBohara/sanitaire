@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod api;
 pub mod fixtures;
+
+pub use api::*;
 
 /// Stable identifier of the generated JSON Schema document.
 pub const SCHEMA_ID: &str = "urn:sanitaire:schema:v0.1";
@@ -44,8 +47,11 @@ pub struct NodeId(pub String);
 pub struct EventId(pub String);
 
 /// Hybrid logical clock timestamp (§2.3), ordered by `(wall_ms, logical, node)`. It respects
-/// causality across processes even when wall clocks drift.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// causality across processes even when wall clocks drift. The derived order compares the fields
+/// in declaration order, which is exactly that lexicographic order.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Hlc {
     /// Physical component: milliseconds since the Unix epoch.
@@ -60,7 +66,7 @@ pub struct Hlc {
 /// of trust), `agent`, `tool`, `mcp_server`, `memory` (vector stores, notes, persistence files),
 /// `repo`, `file`, `ci_cache`, `artifact`, `package`, `credential`, `grant` (OAuth grants and other
 /// delegated authority) and `feed` (web pages, email, issues and other external content).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum NodeKind {
@@ -81,7 +87,7 @@ pub enum NodeKind {
 
 /// Kind of edge (§2.2): `delegates` (a task or authority handed to another node), `reads`,
 /// `writes`, `invokes` (a tool or server call), `derives` (credential lineage) and `publishes`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum EdgeKind {
@@ -95,7 +101,7 @@ pub enum EdgeKind {
 
 /// Node-level compartment (§4): `susceptible`, `exposed` (has read or received untrusted data),
 /// `infected` (confirmed misuse), `quarantined`, and `recovered` (released after verification).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Seiqr {
@@ -107,8 +113,10 @@ pub enum Seiqr {
 }
 
 /// Integrity component of a label (§5.1): `trusted` (from a principal or the system itself) or
-/// `untrusted`. `untrusted` dominates under join.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// `untrusted`. Ordered `trusted` < `untrusted`, so join is `max`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Integrity {
@@ -116,8 +124,11 @@ pub enum Integrity {
     Untrusted,
 }
 
-/// Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`; join is
+/// `max`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Confidentiality {
@@ -128,7 +139,9 @@ pub enum Confidentiality {
 
 /// Sensitivity of a sink or credential (§6): `low` or `high`. High-sensitivity sinks are gated
 /// by the fence rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Sensitivity {
@@ -138,7 +151,7 @@ pub enum Sensitivity {
 
 /// Verdict of a gate decision (§6), in the AGENT-HOOKS vocabulary: `allow`, `deny`, `escalate`
 /// (ask a human) and `transform` (allow a rewritten call).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Verdict {
@@ -150,7 +163,9 @@ pub enum Verdict {
 
 /// Rung of the containment ladder (§7.2), from least to most disruptive: `downgrade`,
 /// `propose_only`, `egress_deny`, `credential_revoke`, `sandbox_freeze`, `kill`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Rung {
@@ -163,7 +178,7 @@ pub enum Rung {
 }
 
 /// Outcome reported by an actuator (§7.3): `succeeded`, `failed` or `pending`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum Outcome {
@@ -179,11 +194,11 @@ pub enum Outcome {
 pub struct Endorsement {
     /// Unique identifier of this endorsement.
     pub id: String,
-    /// Sink the endorsement applies to, e.g. `tool:npm_publish.version`.
+    /// Node of the sink the endorsement applies to, e.g. `tool://npm/publish`.
     pub sink: String,
     /// Deterministic validator that accepted the value, e.g. `semver`.
     pub validator: String,
-    /// Fields of the value covered by the endorsement.
+    /// Arguments of the sink the endorsement covers, e.g. `version`.
     pub fields: Vec<String>,
     /// Causal time after which the endorsement no longer applies.
     pub expires: Hlc,
@@ -413,6 +428,12 @@ pub struct SchemaBundle {
     pub checkpoint: Checkpoint,
     /// A containment receipt.
     pub receipt: Receipt,
+    /// Kernel configuration.
+    pub config: KernelConfig,
+    /// A kernel API request.
+    pub request: ApiRequest,
+    /// A kernel API response.
+    pub response: ApiResponse,
 }
 
 /// The JSON Schema (draft 2020-12) for [`SchemaBundle`] and every type it references.
@@ -428,10 +449,32 @@ pub fn bundle_schema() -> serde_json::Value {
 /// Serializes a JSON value the way every generated file is written: two-space indentation,
 /// sorted keys, and a trailing newline.
 ///
+/// Keys are sorted explicitly rather than relying on `serde_json`'s default map: a dependency
+/// elsewhere in the build can switch on `serde_json/preserve_order` through feature unification,
+/// and generated files must not depend on which crates happen to be compiled together.
+///
 /// # Errors
 /// Returns an error if the value cannot be serialized.
 pub fn to_pretty_json(value: &serde_json::Value) -> Result<String, serde_json::Error> {
-    let mut text = serde_json::to_string_pretty(value)?;
+    fn sorted(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries = map.iter().collect::<Vec<_>>();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                serde_json::Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key.clone(), sorted(value)))
+                        .collect(),
+                )
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sorted).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    let mut text = serde_json::to_string_pretty(&sorted(value))?;
     text.push('\n');
     Ok(text)
 }

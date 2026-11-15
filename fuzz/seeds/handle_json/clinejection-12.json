@@ -1,0 +1,1 @@
+{"op":"record_edge","from":"grant://github/oidc-ci","to":"credential://github/actions-cache-token","kind":"derives","label":{"integrity":"trusted","confidentiality":"public","origins":[],"endorsements":[]}}

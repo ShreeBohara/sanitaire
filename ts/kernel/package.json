@@ -1,0 +1,30 @@
+{
+  "name": "@sanitaire/kernel",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Sanitaire provenance kernel for Node.js: a napi-rs binding of the Rust kernel with typed wrappers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "napi": {
+    "binaryName": "sanitaire-kernel"
+  },
+  "scripts": {
+    "build": "napi build --manifest-path ../../crates/node/Cargo.toml --platform --release --output-dir native --js index.cjs --dts index.d.cts",
+    "typecheck": "tsc --noEmit",
+    "pretest": "pnpm run build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@sanitaire/schema": "workspace:*"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.10.12",
+    "@types/node": "^26.6.6",
+    "ajv": "^8.20.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}

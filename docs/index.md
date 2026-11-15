@@ -11,8 +11,9 @@ sensitive tools) from anything exposed to untrusted input. When a prompt injecti
 it revokes the derived authority everywhere the exposure spread, verifies the revocation took
 effect, and recovers the swarm, leaving signed containment receipts.
 
-**Status: pre-alpha, Phase 1 of 10 (foundations).** The semantics, threat model and roadmap are
-published first so the design can be reviewed before the kernel lands.
+**Status: pre-alpha, Phase 2 of 10 (the provenance kernel).** The semantics, TLA+ model and threat
+model came first so the design could be reviewed before code; the Rust kernel and its Python and
+Node bindings now implement them.
 
 ## Start here
 
@@ -20,6 +21,7 @@ published first so the design can be reviewed before the kernel lands.
 |---|---|
 | [Semantics v0.1](/docs/specs/semantics/semantics-v0.1) | The precise model: SEIQR compartments, labels, gates, cascade, revocation, recovery |
 | [TLA+ model](/docs/specs/tla) | The cascade-and-revocation protocol, model-checked with TLC |
+| [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is |
 | [Threat model](/docs/threat-model) | Assets, adversaries, trust boundaries, STRIDE, attack trees |
 | [Control crosswalk](/docs/control-crosswalk) | Mapping to OWASP Agentic Top 10 2026, MITRE ATLAS, NIST and more |
 | [Architecture decisions](/docs/adr) | Why Rust, why local decisions, why Biscuit, Cedar and HLC |

@@ -11,7 +11,7 @@ Open an issue with the section you are questioning.
 
 ## Setup
 
-You need rustup, [uv](https://docs.astral.sh/uv/), Node 20.19+ with pnpm, [just](https://just.systems)
+You need rustup, [uv](https://docs.astral.sh/uv/), Node 22.12+ with pnpm, [just](https://just.systems)
 and Java 11+.
 
 ```bash
