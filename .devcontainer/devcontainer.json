@@ -1,0 +1,26 @@
+// Sanitaire dev container: Rust, Node.js + pnpm, Python + uv, Java (for TLC) and just.
+// Versions follow rust-toolchain.toml, .nvmrc, .python-version, package.json and CI.
+{
+  "name": "Sanitaire",
+  "image": "mcr.microsoft.com/devcontainers/base:3-ubuntu24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/rust:1": {
+      "version": "1.100.0"
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "24",
+      "pnpmVersion": "10.15.0"
+    },
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12",
+      "installTools": false
+    },
+    "ghcr.io/devcontainers/features/java:1": {
+      "version": "21",
+      "jdkDistro": "tem"
+    }
+  },
+  // uv's versioned installer checks the binary's SHA-256; `cargo install --locked` checks crate
+  // checksums against the crates.io index. Keep both versions in step with CI.
+  "postCreateCommand": "curl -LsSf https://astral.sh/uv/0.11.29/install.sh | sh && cargo install --locked just@1.59.0 && PATH=\"$HOME/.local/bin:$PATH\" just setup"
+}

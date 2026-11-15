@@ -1,0 +1,33 @@
+# Contributing to Sanitaire
+
+Thanks for your interest. Sanitaire is pre-alpha, so the most valuable contributions right now are
+**reviews of the design**:
+- [the semantics](specs/semantics/semantics-v0.1.md)
+- [the TLA+ model](specs/tla/README.md)
+- [the threat model](docs/threat-model.md)
+- [the ADRs](docs/adr)
+
+Open an issue with the section you are questioning.
+
+## Setup
+
+You need rustup, [uv](https://docs.astral.sh/uv/), Node 20.19+ with pnpm, [just](https://just.systems)
+and Java 11+.
+
+```bash
+just setup
+just ci      # lint, tests in three languages, codegen drift check, TLA+ model check and witnesses
+```
+
+## Ground rules
+
+- **Wire types change in Rust only.** Edit `crates/schema`, then run `just codegen`; never hand-edit
+  `schemas/`, `fixtures/`, `python/sdk/src/sanitaire/schema.py` or `ts/schema/src/generated.ts`.
+  Every new event variant needs a fixture; the tests enforce this.
+- **Semantics before code.** Behavior changes to labels, the gate, containment or revocation start as
+  a change to the semantics, the TLA+ model (with a witness for any new invariant), or an ADR.
+- **Commits** follow [Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`,
+  `docs:`…). Release notes are generated from them.
+- **Security issues** go through private reporting. See [SECURITY.md](SECURITY.md).
+
+By contributing, you agree that your contributions are licensed under the Apache-2.0 license.

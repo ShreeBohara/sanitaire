@@ -1,0 +1,39 @@
+# Rust
+/target/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+/dist/
+
+# Node
+node_modules/
+.next/
+out/
+.turbo/
+*.tsbuildinfo
+coverage/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+# Claude Code stores "don't ask again" commands (and any secrets in them) here
+.claude/settings.local.json
+
+# Tooling downloaded by `just tla-setup`, and TLC output
+/.tools/
+specs/tla/states/
+specs/tla/*.out
+*_TTrace_*.tla
+*_TTrace_*.bin
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
