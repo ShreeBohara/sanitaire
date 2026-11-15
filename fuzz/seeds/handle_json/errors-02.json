@@ -1,0 +1,1 @@
+{"op":"record_edge","from":"spiffe://example.org/agent/a","to":"spiffe://example.org/agent/nobody","kind":"delegates","label":{"integrity":"trusted","confidentiality":"public","origins":[],"endorsements":[]}}

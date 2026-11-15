@@ -1,0 +1,1 @@
+{"op":"decide","request":{"subject":"spiffe://example.org/agent/a","action":"mint_credential","resource":"credential://c","arguments":{}}}

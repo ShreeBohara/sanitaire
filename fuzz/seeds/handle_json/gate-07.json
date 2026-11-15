@@ -1,0 +1,1 @@
+{"op":"register_sink","profile":{"sink":"tool://mail/send","sensitivity":"high","authority_args":["recipient"],"refined":false,"accepts":"public","escalate":true}}

@@ -1,0 +1,1 @@
+{"op":"contain","target":"spiffe://example.org/agent/triage-bot","rung":"egress_deny","actuator":"docker","outcome":"succeeded","detail":"network=none"}

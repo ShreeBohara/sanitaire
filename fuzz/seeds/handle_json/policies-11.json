@@ -1,0 +1,1 @@
+{"op":"check_policies","policies":"permit (principal, action, resource) when { context.surprise };"}

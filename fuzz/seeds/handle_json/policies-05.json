@@ -1,0 +1,1 @@
+{"op":"register_sink","profile":{"sink":"tool://ci/deploy","sensitivity":"high","authority_args":["target"],"refined":false,"accepts":"internal","escalate":false}}

@@ -1,0 +1,1 @@
+{"op":"record_edge","from":"feed://github.com/example/cli/issues/4417","to":"spiffe://example.org/agent/triage-bot","kind":"reads","label":{"integrity":"untrusted","confidentiality":"public","origins":["feed://github.com/example/cli/issues/4417"],"endorsements":[]}}

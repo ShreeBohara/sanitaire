@@ -1,0 +1,1 @@
+{"op":"decide","request":{"subject":"spiffe://example.org/agent/alice","action":"call_tool","resource":"tool://ci/deploy","arguments":{"target":{"value":"sha256:prod","label":{"integrity":"trusted","confidentiality":"public","origins":[],"endorsements":[]}}}}}

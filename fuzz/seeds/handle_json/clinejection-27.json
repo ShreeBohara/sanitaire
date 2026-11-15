@@ -1,0 +1,1 @@
+{"op":"release","node":"spiffe://example.org/agent/release-agent","criteria":["memory purged","sandbox recreated","watch window passed"],"approved_by":"spiffe://example.org/principal/maintainer"}

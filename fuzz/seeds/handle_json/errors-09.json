@@ -1,0 +1,1 @@
+{"op":"register_sink","profile":{"sink":"spiffe://example.org/agent/a","sensitivity":"low","refined":false,"accepts":"public","escalate":false}}

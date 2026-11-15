@@ -1,0 +1,1 @@
+{"op":"endorse","value":"v","endorsement":{"id":"e","sink":"tool://t","validator":"x","fields":[],"expires":{"wall_ms":1794086400000,"logical":0,"node":"spiffe://example.org/sanitaire/kernel"}}}
