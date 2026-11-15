@@ -11,9 +11,9 @@ Sanitaire is an open-source containment layer for AI agent swarms.
   everywhere the exposure spread, verifies that the revocation actually took effect, and recovers the
   swarm, leaving signed containment receipts.
 
-> **Status: pre-alpha, Phase 1 of 10 (foundations).** There is nothing to install yet. The
-> semantics, formal model and threat model are published first so the design can be reviewed before
-> the kernel lands.
+> **Status: pre-alpha, Phase 2 of 10 (the provenance kernel).** The semantics, formal model and
+> threat model came first; the Rust kernel and its Python and Node bindings now implement them. Nothing is
+> published to a package registry yet.
 
 ## Why
 
@@ -47,19 +47,25 @@ That is Sanitaire's job.
 | [`docs/threat-model.md`](docs/threat-model.md) | Assets, adversaries, trust boundaries, STRIDE, attack trees |
 | [`docs/control-crosswalk.md`](docs/control-crosswalk.md) | Mapping to OWASP Agentic and LLM Top 10 (2026), MITRE ATLAS, NIST, CoSAI, EU AI Act |
 | [`docs/adr/`](docs/adr) | Architecture decisions |
+| [`crates/kernel`](crates/kernel) | The provenance kernel: contact graph, compartments, Cedar gate, evidence log, provenance tokens ([guide](docs/kernel.md)) |
 | [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |
+| [`python/sdk`](python/sdk), [`ts/kernel`](ts/kernel) | The kernel in Python (PyO3) and Node (napi-rs), behind one JSON boundary |
+| [`conformance/vectors`](conformance/vectors) | Documents every runtime must reproduce exactly |
+| [`fuzz`](fuzz) | Fuzz targets for every untrusted input |
 | [`docs/roadmap.md`](docs/roadmap.md) | The ten phases |
 
 ## Development
 
-You need Rust (via rustup), [uv](https://docs.astral.sh/uv/), Node 20.19+ with pnpm,
+You need Rust (via rustup), [uv](https://docs.astral.sh/uv/), Node 22.12+ with pnpm,
 [just](https://just.systems), and Java 11+ for the TLA+ checks.
 
 ```bash
-just setup        # toolchains and dependencies
-just test         # Rust, Python and TypeScript tests
-just codegen      # regenerate schema, fixtures, Pydantic and TypeScript types
+just setup        # toolchains and dependencies (builds the kernel for Python)
+just test         # Rust, Python and TypeScript tests, including the conformance vectors
+just codegen      # regenerate schema, fixtures, conformance expectations, Pydantic and TypeScript types
 just tla          # model-check the cascade protocol
+just latency      # decision-latency percentiles and exposure timings
+just fuzz policies 60   # fuzz a target (needs a nightly toolchain and cargo-fuzz)
 just ci           # everything CI runs
 ```
 

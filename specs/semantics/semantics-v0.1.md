@@ -156,7 +156,7 @@ component by component:
 | Integrity | `trusted` < `untrusted` | max |
 | Confidentiality | `public` < `internal` < `secret` | max |
 | Origins | set of `NodeId` | union |
-| Endorsements | see §5.3 | Keep an endorsement only if every `untrusted` operand carries one for the same sink and validator; use the earliest expiry |
+| Endorsements | see §5.3 | Keep an endorsement only if every `untrusted` operand carries that same endorsement. A `trusted` operand needs none, so it does not remove the other operand's |
 
 ### 5.2 Propagation (normative)
 
@@ -167,6 +167,15 @@ component by component:
 | P3 (context) | Anything an agent produces is labeled with the join of every label in its context at the time. Once an LLM agent is exposed, all its outputs are `untrusted`. This is the coarse, node-level fallback. |
 | P4 (value-level refinement) | When an adapter can attribute a value to specific inputs through deterministic data flow, the kernel MAY label the value with the join of only those inputs. Examples: an argument copied from a value the principal typed, or a recipient resolved from the principal's address book by code. A model's *claim* about where a value came from MUST NOT be used. |
 | P5 (write-time labels) | Writes to memory, files, repos, caches and artifacts store the label with the data, and later reads reapply it. Data cannot be laundered through storage. |
+
+**Which flows expose which nodes (node level).** Only flows of data carry exposure: `delegates`,
+`reads`, `writes` and `publishes`. An `invokes` edge carries arguments into a stateless tool,
+whose results return as separate `reads` edges labeled by P2, and a `derives` edge records lineage
+of authority, not data. Only nodes that hold data can become exposed: agents, memory, repos,
+files, caches, artifacts and packages. Principals are the root of trust, feeds are untrusted by
+definition, tools and MCP servers are modeled as stateless (a stateful store is a `memory` node),
+and credentials and grants carry authority. Within these rules, a node is exposed from the
+earliest time untrusted data reaches it along a time-respecting path (§2.3).
 
 ### 5.3 Endorsement (scoped declassification)
 
@@ -189,7 +198,9 @@ provenance token: an append-only Biscuit carrying the label facts and the sender
 the kernel as a third-party block.
 
 The receiving kernel MUST verify the token. On a channel declared to carry provenance, a missing or
-invalid token makes the data `untrusted` (G3).
+invalid token makes the data `untrusted` (G3). Verification reads label facts only from the
+authority block and from third-party blocks signed by trusted kernels; blocks appended by anyone
+else are ignored, since they could otherwise forge endorsements.
 
 Labels can only accumulate, because removing a block invalidates the token. The carrier formats for
 MCP `_meta`, A2A extensions and OTel attributes are specified separately in Phase 6.
@@ -226,8 +237,10 @@ or how much.
 **Confidentiality rule.** Data labeled `c` may flow to a sink only if the sink accepts confidentiality
 `c`. For example, `secret` data must not reach a public egress sink.
 
-**Escalation.** Policy MAY turn a deny into an escalation (human approval). A granted approval is an
-endorsement (§5.3).
+**Escalation.** Policy MAY turn a deny into an escalation (human approval). The baseline escalates only
+when a clean (S or R) subject offers an untrusted authority-bearing argument to a sink configured
+to escalate. Denials of quarantined, infected and fenced subjects, and confidentiality violations,
+are never escalated. A granted approval is an endorsement (§5.3).
 
 ### 6.3 Tool visibility
 
@@ -244,12 +257,16 @@ A credential request is a sink action on the credential node.
 - Each issued credential is recorded as a `credential` node, with a `derives` edge from its parent.
 - **Delegating authority is itself a sensitive sink for the delegator.** Minting a high-sensitivity
   derived credential requires that neither the minter nor the recipient is fenced.
+- Refined mode never applies to credential requests or minting. An exposed node must not hold
+  high-sensitivity authority at all (§4.3, INV-1), however its arguments are labeled.
 
 ### 6.5 Determinism and failure
 
 A decision is a pure function of the facts and the policy (G2).
 - If the control plane is unreachable, the kernel decides from local facts.
 - For high-sensitivity sinks, missing or unverifiable provenance means deny (G3).
+- A sink with no registered profile is treated as high sensitivity, with every argument
+  authority-bearing and only public data accepted.
 
 ### 6.6 Policy
 
@@ -369,12 +386,17 @@ Release moves the node from Q to R and starts a new episode for it.
 ### 10.1 Log entries
 
 Each event is appended to a hash chain.
-- `entry_hash = SHA-256(prev_hash ‖ JCS(event))`, written in hex, where JCS is RFC 8785 canonical JSON.
+- `entry_hash = SHA-256(prev_hash ‖ JCS(event))`, written in lowercase hex, where `prev_hash`
+  contributes its 64 ASCII hex characters and JCS is RFC 8785 canonical JSON.
 - The first `prev_hash` is 64 zero hex digits.
 
 ### 10.2 Checkpoints
 
-A checkpoint is an Ed25519 signature over `entry_hash`, tagged with a `key_id`.
+A checkpoint is an Ed25519 signature, tagged with a `key_id`, over
+`"sanitaire/v0.1/checkpoint\n" ‖ JCS({entry_hash, hlc, key_id, seq})`. Signing the position, time
+and key as well as the hash, under a domain-separation prefix, means a signature cannot be
+replayed for another position, time, key or protocol. `key_id` is `ed25519:` followed by the first
+16 hex digits of the SHA-256 of the public key.
 - Checkpoints are emitted periodically and whenever an incident closes.
 - They MAY be anchored in a public transparency log such as Sigstore Rekor.
 
