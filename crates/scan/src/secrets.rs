@@ -60,6 +60,8 @@ pub struct Secret {
     pub redacted: String,
     /// Byte offset of the match in the text.
     pub offset: usize,
+    /// Byte length of the match.
+    pub length: usize,
 }
 
 /// Every secret in `text`, in order of appearance. Values that are references rather than
@@ -73,6 +75,7 @@ pub fn find(text: &str) -> Vec<Secret> {
                 kind: detector.kind,
                 redacted: redact(hit.as_str()),
                 offset: hit.start(),
+                length: hit.len(),
             })
         })
         .collect::<Vec<_>>();
@@ -80,6 +83,30 @@ pub fn find(text: &str) -> Vec<Secret> {
     found.dedup_by_key(|secret| secret.offset);
     found
 }
+
+/// `text` with credentials masked, safe to print: the userinfo of any URL (`scheme://user:pass@`)
+/// and anything a detector matches.
+#[must_use]
+pub fn mask(text: &str) -> String {
+    let mut masked = URL_USERINFO.replace_all(text, "${scheme}***@").into_owned();
+    let mut found = find(&masked);
+    // Replace from the end so earlier offsets stay valid; skip overlapping matches.
+    found.sort_by_key(|secret| std::cmp::Reverse(secret.offset));
+    let mut limit = masked.len();
+    for secret in found {
+        let end = secret.offset + secret.length;
+        if end <= limit {
+            masked.replace_range(secret.offset..end, &secret.redacted);
+            limit = secret.offset;
+        }
+    }
+    masked
+}
+
+#[allow(clippy::expect_used)]
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@").expect("valid pattern")
+});
 
 fn redact(secret: &str) -> String {
     let visible = secret.chars().take(4).collect::<String>();
@@ -103,5 +130,16 @@ mod tests {
             find("postgres://app:s3cretpass@db:5432/app")[0].kind,
             "database URL with a password"
         );
+    }
+
+    #[test]
+    fn masking_removes_url_credentials_and_detected_secrets() {
+        let token = format!("ghp_{}", "b".repeat(36));
+        let masked = mask(&format!(
+            "git+https://bot:{token}@github.com/org/tool.git#v1 {token}"
+        ));
+        assert!(!masked.contains(&token));
+        assert!(masked.starts_with("git+https://***@github.com/org/tool.git"));
+        assert_eq!(mask("@scope/pkg@1.2.3"), "@scope/pkg@1.2.3");
     }
 }

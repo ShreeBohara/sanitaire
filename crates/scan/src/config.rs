@@ -75,7 +75,7 @@ pub fn analyze(
     path: &str,
     text: &str,
     kind: ConfigKind,
-    tracked: bool,
+    tracked: impl FnOnce() -> bool,
 ) -> Result<Vec<Finding>, String> {
     let mut findings = Vec::new();
     if kind != ConfigKind::PackageJson {
@@ -100,7 +100,7 @@ pub fn analyze(
     let document: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     match kind {
         ConfigKind::ClaudeSettings { local } => {
-            if local && tracked {
+            if local && tracked() {
                 findings.push(Finding::new(
                     "SAN201",
                     "Claude Code's personal settings file is under version control; every command \
@@ -198,12 +198,15 @@ fn unpinned(command: &str, args: &[&str]) -> Option<String> {
             .and_then(|tail| tail.rsplit_once('@'))
             .map(|(_, version)| version)
     };
+    // Package arguments can be URLs with credentials in them; never print one unmasked.
+    let shown = secrets::mask(package);
     match version {
         Some(version) if is_exact(version) => None,
         Some(version) => Some(format!(
-            "runs `{package}` at the moving version `{version}`"
+            "runs `{shown}` at the moving version `{}`",
+            secrets::mask(version)
         )),
-        None => Some(format!("runs `{package}` without a pinned version")),
+        None => Some(format!("runs `{shown}` without a pinned version")),
     }
 }
 
@@ -252,10 +255,11 @@ fn unpinned_image(args: &[&str]) -> Option<String> {
             return None;
         }
         let name = arg.rsplit('/').next().unwrap_or(arg);
+        let shown = secrets::mask(arg);
         return match name.split_once(':') {
-            Some((_, "latest")) => Some(format!("runs image `{arg}` at the moving tag `latest`")),
+            Some((_, "latest")) => Some(format!("runs image `{shown}` at the moving tag `latest`")),
             Some(_) => None,
-            None => Some(format!("runs image `{arg}` without a tag or digest")),
+            None => Some(format!("runs image `{shown}` without a tag or digest")),
         };
     }
     None
@@ -338,6 +342,20 @@ mod tests {
     }
 
     #[test]
+    fn never_prints_credentials_from_package_references() {
+        let token = format!("ghp_{}", "c".repeat(36));
+        let reference = format!("git+https://deploy:{token}@github.com/org/mcp-tool.git");
+        let message = unpinned("uvx", &[reference.as_str()]).unwrap();
+        assert!(!message.contains(&token), "{message}");
+        assert!(!message.contains("deploy:"), "{message}");
+        let image = format!("registry.example.com/team/mcp:{token}x");
+        assert!(unpinned("docker", &["run", image.as_str()]).is_none());
+        let untagged = format!("https://user:{token}@registry.example.com/mcp");
+        let message = unpinned("docker", &["run", untagged.as_str()]).unwrap();
+        assert!(!message.contains(&token), "{message}");
+    }
+
+    #[test]
     fn locates_findings_by_line_and_column() {
         let text =
             "{\n  \"a\": 1,\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\"}\n}\n";
@@ -345,7 +363,7 @@ mod tests {
             ".claude/settings.json",
             text,
             ConfigKind::ClaudeSettings { local: false },
-            true,
+            || true,
         )
         .unwrap();
         assert_eq!(findings[0].rule, "SAN203");

@@ -23,6 +23,7 @@ pub mod workflow;
 pub mod yaml;
 
 use std::{
+    cell::OnceCell,
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
@@ -69,33 +70,65 @@ impl Options {
 
 /// Which files are under version control. Without a `.git` directory at the root (as in a CI
 /// checkout, which contains only committed files) every file counts as tracked.
-struct Tracked(Option<BTreeSet<String>>);
+///
+/// The answer comes from `git ls-files`, which reads the scanned repository's own `.git/config`.
+/// A hostile repository can configure commands there (`core.fsmonitor`, for one), so git runs
+/// only when a rule actually needs the answer, with the repository's command settings overridden
+/// and the system and global configuration ignored.
+struct Tracked {
+    root: PathBuf,
+    listed: OnceCell<Option<BTreeSet<String>>>,
+}
 
 impl Tracked {
     fn new(root: &Path) -> Self {
-        if !root.join(".git").exists() {
-            return Self(None);
+        Self {
+            root: root.to_owned(),
+            listed: OnceCell::new(),
         }
-        let listed = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["ls-files", "-z"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .split('\0')
-                    .filter(|path| !path.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect()
-            });
-        Self(listed)
     }
 
     fn contains(&self, path: &str) -> bool {
-        self.0.as_ref().is_none_or(|tracked| tracked.contains(path))
+        self.listed
+            .get_or_init(|| list_tracked(&self.root))
+            .as_ref()
+            .is_none_or(|tracked| tracked.contains(path))
     }
+}
+
+fn list_tracked(root: &Path) -> Option<BTreeSet<String>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.hooksPath=/nonexistent-sanitaire-hooks",
+        ])
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+    )
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -187,7 +220,7 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
         scanned += 1;
         match fs::read_to_string(&path)
             .map_err(|error| error.to_string())
-            .and_then(|text| config::analyze(&name, &text, kind, tracked.contains(&name)))
+            .and_then(|text| config::analyze(&name, &text, kind, || tracked.contains(&name)))
         {
             Ok(found) => findings.extend(found),
             Err(message) => errors.push(FileError {
