@@ -1,0 +1,19 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "actuator": "docker",
+    "detail": "network disconnected from sandbox sbx-triage-01",
+    "outcome": "succeeded",
+    "rung": "egress_deny",
+    "target": "spiffe://example.org/agent/triage-bot",
+    "type": "containment_action"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000006000
+  },
+  "id": "evt-0006",
+  "spec": "0.1"
+}

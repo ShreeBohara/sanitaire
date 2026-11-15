@@ -1,0 +1,18 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "credential": "credential://github/actions-cache-token",
+    "observed": "401 Bad credentials",
+    "probe": "GET https://api.github.com/installation/repositories",
+    "type": "revocation_probed",
+    "verified": true
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000008000
+  },
+  "id": "evt-0008",
+  "spec": "0.1"
+}

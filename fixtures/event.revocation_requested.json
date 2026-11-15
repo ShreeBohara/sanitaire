@@ -1,0 +1,18 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "backend": "github-app",
+    "credential": "credential://github/actions-cache-token",
+    "derived_from": "grant://github/oidc-ci",
+    "order": 1,
+    "type": "revocation_requested"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000007000
+  },
+  "id": "evt-0007",
+  "spec": "0.1"
+}

@@ -1,0 +1,25 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "from": "feed://github.com/example/cli/issues/4417",
+    "kind": "reads",
+    "label": {
+      "confidentiality": "public",
+      "endorsements": [],
+      "integrity": "untrusted",
+      "origins": [
+        "feed://github.com/example/cli/issues/4417"
+      ]
+    },
+    "to": "spiffe://example.org/agent/triage-bot",
+    "type": "edge_recorded"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000002000
+  },
+  "id": "evt-0002",
+  "spec": "0.1"
+}

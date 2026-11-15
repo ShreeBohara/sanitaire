@@ -1,0 +1,21 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "evidence": [
+      "evt-0002"
+    ],
+    "from": "susceptible",
+    "node": "spiffe://example.org/agent/triage-bot",
+    "reason": "read untrusted feed",
+    "to": "exposed",
+    "type": "state_changed"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000003000
+  },
+  "id": "evt-0003",
+  "spec": "0.1"
+}

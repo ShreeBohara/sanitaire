@@ -1,0 +1,782 @@
+{
+  "$defs": {
+    "Checkpoint": {
+      "additionalProperties": false,
+      "description": "A signed checkpoint over the evidence log (§10.2).",
+      "properties": {
+        "entry_hash": {
+          "description": "Hash of that entry.",
+          "type": "string"
+        },
+        "hlc": {
+          "$ref": "#/$defs/Hlc",
+          "description": "Causal time of the checkpoint."
+        },
+        "key_id": {
+          "description": "Identifier of the signing key, e.g. `ed25519:4f2a9c1e`.",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Sequence number of the last entry covered.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signature": {
+          "description": "Signature over `entry_hash`, in hex.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "entry_hash",
+        "key_id",
+        "signature",
+        "hlc"
+      ],
+      "type": "object"
+    },
+    "Confidentiality": {
+      "description": "Confidentiality component of a label (§5.1), ordered `public` < `internal` < `secret`.",
+      "enum": [
+        "public",
+        "internal",
+        "secret"
+      ],
+      "type": "string"
+    },
+    "EdgeKind": {
+      "description": "Kind of edge (§2.2): `delegates` (a task or authority handed to another node), `reads`,\n`writes`, `invokes` (a tool or server call), `derives` (credential lineage) and `publishes`.",
+      "enum": [
+        "delegates",
+        "reads",
+        "writes",
+        "invokes",
+        "derives",
+        "publishes"
+      ],
+      "type": "string"
+    },
+    "Endorsement": {
+      "additionalProperties": false,
+      "description": "A scoped declassification (§5.3): part of an untrusted value endorsed by a deterministic\nvalidator for one sink until an expiry. Endorsements never raise integrity globally.",
+      "properties": {
+        "expires": {
+          "$ref": "#/$defs/Hlc",
+          "description": "Causal time after which the endorsement no longer applies."
+        },
+        "fields": {
+          "description": "Fields of the value covered by the endorsement.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Unique identifier of this endorsement.",
+          "type": "string"
+        },
+        "sink": {
+          "description": "Sink the endorsement applies to, e.g. `tool:npm_publish.version`.",
+          "type": "string"
+        },
+        "validator": {
+          "description": "Deterministic validator that accepted the value, e.g. `semver`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sink",
+        "validator",
+        "fields",
+        "expires"
+      ],
+      "type": "object"
+    },
+    "Event": {
+      "additionalProperties": false,
+      "description": "An event in an episode (§3).",
+      "properties": {
+        "actor": {
+          "description": "Node that emitted the event: an agent, an adapter, or the control plane.",
+          "type": "string"
+        },
+        "body": {
+          "$ref": "#/$defs/EventBody",
+          "description": "Payload."
+        },
+        "episode": {
+          "description": "Episode the event belongs to; exposure is monotone within an episode (§4.2).",
+          "type": "string"
+        },
+        "hlc": {
+          "$ref": "#/$defs/Hlc",
+          "description": "Causal timestamp."
+        },
+        "id": {
+          "description": "Event identifier.",
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/$defs/SpecVersion",
+          "description": "Semantics version."
+        }
+      },
+      "required": [
+        "spec",
+        "id",
+        "episode",
+        "hlc",
+        "actor",
+        "body"
+      ],
+      "type": "object"
+    },
+    "EventBody": {
+      "description": "Payload of an event (§3). The `type` field selects the variant.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A node joined the contact graph (§2.1).",
+          "properties": {
+            "criticality": {
+              "description": "Relative cost of quarantining this node; weights containment cuts (§7.1).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/NodeKind",
+              "description": "Its kind."
+            },
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "sensitivity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Sensitivity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sensitivity, for credentials and sinks."
+            },
+            "type": {
+              "const": "node_registered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "node",
+            "kind"
+          ],
+          "title": "NodeRegistered",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Data flowed along an edge, carrying a label (§2.2).",
+          "properties": {
+            "from": {
+              "description": "Source node.",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EdgeKind",
+              "description": "Kind of flow."
+            },
+            "label": {
+              "$ref": "#/$defs/Label",
+              "description": "Label of the data that flowed."
+            },
+            "to": {
+              "description": "Destination node.",
+              "type": "string"
+            },
+            "type": {
+              "const": "edge_recorded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "from",
+            "to",
+            "kind",
+            "label"
+          ],
+          "title": "EdgeRecorded",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A node changed compartment (§4).",
+          "properties": {
+            "evidence": {
+              "description": "Events that justify the transition.",
+              "items": {
+                "description": "Identifier of an event, unique within its episode (§3).",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "from": {
+              "$ref": "#/$defs/Seiqr",
+              "description": "Previous compartment."
+            },
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Human-readable reason.",
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/$defs/Seiqr",
+              "description": "New compartment."
+            },
+            "type": {
+              "const": "state_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "node",
+            "from",
+            "to",
+            "reason",
+            "evidence"
+          ],
+          "title": "StateChanged",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The gate decided on an action (§6). Shaped like an AuthZEN evaluation.",
+          "properties": {
+            "action": {
+              "description": "Action attempted, e.g. `credential.request` or `tool.call:git_push`.",
+              "type": "string"
+            },
+            "argument_labels": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Label"
+              },
+              "description": "Labels of the action's arguments, keyed by argument name (§5.2).",
+              "type": "object"
+            },
+            "policy": {
+              "description": "Identifier of the policy rule that produced the verdict.",
+              "type": "string"
+            },
+            "reasons": {
+              "description": "Human-readable reasons.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "resource": {
+              "description": "Resource acted on, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject": {
+              "description": "Node that attempted the action.",
+              "type": "string"
+            },
+            "type": {
+              "const": "decision",
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/Verdict",
+              "description": "The verdict."
+            }
+          },
+          "required": [
+            "type",
+            "subject",
+            "action",
+            "verdict",
+            "policy",
+            "reasons",
+            "argument_labels"
+          ],
+          "title": "Decision",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A validator endorsed part of an untrusted value for one sink (§5.3).",
+          "properties": {
+            "approved_by": {
+              "description": "Principal who approved it, when a human was involved.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "endorsement": {
+              "$ref": "#/$defs/Endorsement",
+              "description": "The endorsement."
+            },
+            "type": {
+              "const": "endorsement_granted",
+              "type": "string"
+            },
+            "value": {
+              "description": "Reference to the endorsed value.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value",
+            "endorsement"
+          ],
+          "title": "EndorsementGranted",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An actuator applied a containment rung to a node (§7).",
+          "properties": {
+            "actuator": {
+              "description": "Actuator that applied it, e.g. `docker` or `okta`.",
+              "type": "string"
+            },
+            "detail": {
+              "description": "Actuator-specific detail.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "outcome": {
+              "$ref": "#/$defs/Outcome",
+              "description": "Reported outcome."
+            },
+            "rung": {
+              "$ref": "#/$defs/Rung",
+              "description": "Rung applied."
+            },
+            "target": {
+              "description": "Node being contained.",
+              "type": "string"
+            },
+            "type": {
+              "const": "containment_action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "target",
+            "rung",
+            "actuator",
+            "outcome"
+          ],
+          "title": "ContainmentAction",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A credential was revoked as part of a cascade (§8).",
+          "properties": {
+            "backend": {
+              "description": "Secret backend that performed the revocation.",
+              "type": "string"
+            },
+            "credential": {
+              "description": "Credential or grant being revoked.",
+              "type": "string"
+            },
+            "derived_from": {
+              "description": "Parent it was derived from, when revoked as part of a derivation closure.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "order": {
+              "description": "Position in dependency order (parents first).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "revocation_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "credential",
+            "order",
+            "backend"
+          ],
+          "title": "RevocationRequested",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A probe checked whether a revoked credential still works (§8.3).",
+          "properties": {
+            "credential": {
+              "description": "Credential probed.",
+              "type": "string"
+            },
+            "observed": {
+              "description": "Observed result, e.g. `401`.",
+              "type": "string"
+            },
+            "probe": {
+              "description": "Probe performed, e.g. `GET https://api.github.com/user`.",
+              "type": "string"
+            },
+            "type": {
+              "const": "revocation_probed",
+              "type": "string"
+            },
+            "verified": {
+              "description": "Whether the observation proves the credential no longer works.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "credential",
+            "probe",
+            "observed",
+            "verified"
+          ],
+          "title": "RevocationProbed",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A quarantined node was released after meeting the release criteria (§9).",
+          "properties": {
+            "approved_by": {
+              "description": "Principal who approved the release, when required.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "criteria": {
+              "description": "Release criteria that were met.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "node": {
+              "description": "The node.",
+              "type": "string"
+            },
+            "type": {
+              "const": "released",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "node",
+            "criteria"
+          ],
+          "title": "Released",
+          "type": "object"
+        }
+      ]
+    },
+    "Hlc": {
+      "additionalProperties": false,
+      "description": "Hybrid logical clock timestamp (§2.3), ordered by `(wall_ms, logical, node)`. It respects\ncausality across processes even when wall clocks drift.",
+      "properties": {
+        "logical": {
+          "description": "Logical counter that orders events within the same millisecond.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "node": {
+          "description": "Identifier of the clock's owner; the final tie-breaker.",
+          "type": "string"
+        },
+        "wall_ms": {
+          "description": "Physical component: milliseconds since the Unix epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "wall_ms",
+        "logical",
+        "node"
+      ],
+      "type": "object"
+    },
+    "Integrity": {
+      "description": "Integrity component of a label (§5.1): `trusted` (from a principal or the system itself) or\n`untrusted`. `untrusted` dominates under join.",
+      "enum": [
+        "trusted",
+        "untrusted"
+      ],
+      "type": "string"
+    },
+    "Label": {
+      "additionalProperties": false,
+      "description": "Value-level provenance label (§5): integrity × confidentiality, the set of contributing\norigins, and any scoped endorsements.",
+      "properties": {
+        "confidentiality": {
+          "$ref": "#/$defs/Confidentiality",
+          "description": "Confidentiality of the value."
+        },
+        "endorsements": {
+          "description": "Scoped endorsements attached to the value.",
+          "items": {
+            "$ref": "#/$defs/Endorsement"
+          },
+          "type": "array"
+        },
+        "integrity": {
+          "$ref": "#/$defs/Integrity",
+          "description": "Integrity of the value."
+        },
+        "origins": {
+          "description": "Nodes whose data contributed to the value (sorted, unique).",
+          "items": {
+            "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "integrity",
+        "confidentiality",
+        "origins",
+        "endorsements"
+      ],
+      "type": "object"
+    },
+    "LogEntry": {
+      "additionalProperties": false,
+      "description": "An entry in the hash-chained evidence log (§10.1).",
+      "properties": {
+        "entry_hash": {
+          "description": "SHA-256 over `prev_hash` and the canonical encoding of `event`, in hex.",
+          "type": "string"
+        },
+        "event": {
+          "$ref": "#/$defs/Event",
+          "description": "The logged event."
+        },
+        "prev_hash": {
+          "description": "Hash of the previous entry (64 zero hex digits for the first entry).",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Position in the log, starting at 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "prev_hash",
+        "entry_hash",
+        "event"
+      ],
+      "type": "object"
+    },
+    "NodeKind": {
+      "description": "Kind of node in the contact graph (§2.1): `principal` (a human or accountable owner — the root\nof trust), `agent`, `tool`, `mcp_server`, `memory` (vector stores, notes, persistence files),\n`repo`, `file`, `ci_cache`, `artifact`, `package`, `credential`, `grant` (OAuth grants and other\ndelegated authority) and `feed` (web pages, email, issues and other external content).",
+      "enum": [
+        "principal",
+        "agent",
+        "tool",
+        "mcp_server",
+        "memory",
+        "repo",
+        "file",
+        "ci_cache",
+        "artifact",
+        "package",
+        "credential",
+        "grant",
+        "feed"
+      ],
+      "type": "string"
+    },
+    "Outcome": {
+      "description": "Outcome reported by an actuator (§7.3): `succeeded`, `failed` or `pending`.",
+      "enum": [
+        "succeeded",
+        "failed",
+        "pending"
+      ],
+      "type": "string"
+    },
+    "Receipt": {
+      "additionalProperties": false,
+      "description": "A containment receipt (§10.3): what was contained, how, and the evidence that it worked.",
+      "properties": {
+        "actions": {
+          "description": "Containment-action events taken.",
+          "items": {
+            "description": "Identifier of an event, unique within its episode (§3).",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/Checkpoint",
+          "description": "Checkpoint covering every event above."
+        },
+        "cut": {
+          "description": "Nodes in the chosen containment cut (§7.1).",
+          "items": {
+            "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exposed": {
+          "description": "Nodes in the causally reachable exposed set (§7.1).",
+          "items": {
+            "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "incident": {
+          "description": "Incident identifier.",
+          "type": "string"
+        },
+        "patient_zero": {
+          "description": "Origin of the outbreak.",
+          "type": "string"
+        },
+        "policy_hash": {
+          "description": "Hash of the policy set in force.",
+          "type": "string"
+        },
+        "probes": {
+          "description": "Revocation-probe events that verified the revocations.",
+          "items": {
+            "description": "Identifier of an event, unique within its episode (§3).",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "incident",
+        "patient_zero",
+        "exposed",
+        "cut",
+        "actions",
+        "probes",
+        "policy_hash",
+        "checkpoint"
+      ],
+      "type": "object"
+    },
+    "Rung": {
+      "description": "Rung of the containment ladder (§7.2), from least to most disruptive: `downgrade`,\n`propose_only`, `egress_deny`, `credential_revoke`, `sandbox_freeze`, `kill`.",
+      "enum": [
+        "downgrade",
+        "propose_only",
+        "egress_deny",
+        "credential_revoke",
+        "sandbox_freeze",
+        "kill"
+      ],
+      "type": "string"
+    },
+    "Seiqr": {
+      "description": "Node-level compartment (§4): `susceptible`, `exposed` (has read or received untrusted data),\n`infected` (confirmed misuse), `quarantined`, and `recovered` (released after verification).",
+      "enum": [
+        "susceptible",
+        "exposed",
+        "infected",
+        "quarantined",
+        "recovered"
+      ],
+      "type": "string"
+    },
+    "Sensitivity": {
+      "description": "Sensitivity of a sink or credential (§6): `low` or `high`. High-sensitivity sinks are gated\nby the fence rule.",
+      "enum": [
+        "low",
+        "high"
+      ],
+      "type": "string"
+    },
+    "SpecVersion": {
+      "description": "Version of the semantics a document conforms to (§1).",
+      "enum": [
+        "0.1"
+      ],
+      "type": "string"
+    },
+    "Verdict": {
+      "description": "Verdict of a gate decision (§6), in the AGENT-HOOKS vocabulary: `allow`, `deny`, `escalate`\n(ask a human) and `transform` (allow a rewritten call).",
+      "enum": [
+        "allow",
+        "deny",
+        "escalate",
+        "transform"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "urn:sanitaire:schema:v0.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Anchor for code generation: references every top-level wire type once. Never sent on the wire.",
+  "properties": {
+    "checkpoint": {
+      "$ref": "#/$defs/Checkpoint",
+      "description": "A signed checkpoint."
+    },
+    "event": {
+      "$ref": "#/$defs/Event",
+      "description": "An event."
+    },
+    "log_entry": {
+      "$ref": "#/$defs/LogEntry",
+      "description": "An evidence-log entry."
+    },
+    "receipt": {
+      "$ref": "#/$defs/Receipt",
+      "description": "A containment receipt."
+    }
+  },
+  "required": [
+    "event",
+    "log_entry",
+    "checkpoint",
+    "receipt"
+  ],
+  "title": "SchemaBundle",
+  "type": "object"
+}

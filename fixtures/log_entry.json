@@ -1,0 +1,27 @@
+{
+  "entry_hash": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
+  "event": {
+    "actor": "spiffe://example.org/sanitaire/kernel",
+    "body": {
+      "evidence": [
+        "evt-0003",
+        "evt-0004"
+      ],
+      "from": "exposed",
+      "node": "spiffe://example.org/agent/release-agent",
+      "reason": "exposed subject requested a high-sensitivity credential",
+      "to": "infected",
+      "type": "state_changed"
+    },
+    "episode": "ep-2026-11-14-clinejection-replay",
+    "hlc": {
+      "logical": 0,
+      "node": "kernel@triage-runner",
+      "wall_ms": 1794000004000
+    },
+    "id": "evt-0004",
+    "spec": "0.1"
+  },
+  "prev_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "seq": 4
+}

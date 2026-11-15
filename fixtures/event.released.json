@@ -1,0 +1,21 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "approved_by": "spiffe://example.org/principal/maintainer",
+    "criteria": [
+      "memory purged of exposed writes",
+      "sandbox re-created from a clean image",
+      "watch window elapsed without relapse"
+    ],
+    "node": "spiffe://example.org/agent/triage-bot",
+    "type": "released"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000009000
+  },
+  "id": "evt-0009",
+  "spec": "0.1"
+}

@@ -1,0 +1,28 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "endorsement": {
+      "expires": {
+        "logical": 0,
+        "node": "kernel@triage-runner",
+        "wall_ms": 1794003600000
+      },
+      "fields": [
+        "version"
+      ],
+      "id": "end-0001",
+      "sink": "tool:npm_publish.version",
+      "validator": "semver"
+    },
+    "type": "endorsement_granted",
+    "value": "issue#4417.body:version"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000005000
+  },
+  "id": "evt-0005",
+  "spec": "0.1"
+}
