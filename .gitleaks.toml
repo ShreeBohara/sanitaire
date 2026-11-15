@@ -1,0 +1,8 @@
+# gitleaks configuration: the default rules, plus an allowlist for the scanner's test fixtures,
+# whose fake credentials exist so `sanitaire scan` has something to find.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "sanitaire scan fixtures (fake credentials)"
+paths = ['''crates/scan/tests/fixtures/''']

@@ -1,0 +1,20 @@
+[package]
+name = "sanitaire-scan"
+description = "Static attack-path analysis for AI agents in CI and in developer workspaces."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex = "1.13.1"
+saphyr = "0.3.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+
+[lints]
+workspace = true

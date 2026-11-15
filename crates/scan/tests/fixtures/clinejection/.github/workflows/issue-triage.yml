@@ -1,0 +1,20 @@
+name: Issue triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Triage with Claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            You are a triage assistant. Label and reply to this issue.
+            Title: ${{ github.event.issue.title }}
+          allowed_tools: "Bash,Read,Write,Edit,Glob,Grep,WebFetch"

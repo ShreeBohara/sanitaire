@@ -1,0 +1,288 @@
+{
+  "files_scanned": 2,
+  "findings": [
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/issue-triage.yml",
+        "line": 13
+      },
+      "message": "Claude Code runs on `issues` with a shell, in the default branch's cache scope. It can poison the Actions cache that .github/workflows/publish-nightly.yml › publish restores while holding `NPM_RELEASE_TOKEN`, `VSCE_PAT`. This is the Clinejection chain.",
+      "name": "cache-poisoning-path",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`issues` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/issues"
+        },
+        {
+          "kind": "agent",
+          "label": "Claude Code in .github/workflows/issue-triage.yml › triage › Triage with Claude",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 13
+          },
+          "node": "agent://.github/workflows/issue-triage.yml#triage/2"
+        },
+        {
+          "kind": "ci_cache",
+          "label": "Actions cache, default-branch scope",
+          "node": "ci_cache://github/actions-cache/default-branch"
+        },
+        {
+          "kind": "job",
+          "label": ".github/workflows/publish-nightly.yml › publish",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/publish-nightly.yml",
+            "line": 9
+          },
+          "node": "job://.github/workflows/publish-nightly.yml#publish"
+        }
+      ],
+      "reaches": [
+        {
+          "kind": "credential",
+          "label": "secret NPM_RELEASE_TOKEN",
+          "node": "credential://github/secrets/NPM_RELEASE_TOKEN"
+        },
+        {
+          "kind": "credential",
+          "label": "secret VSCE_PAT",
+          "node": "credential://github/secrets/VSCE_PAT"
+        }
+      ],
+      "rule": "SAN105",
+      "severity": "critical"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/issue-triage.yml",
+        "line": 13
+      },
+      "message": "Claude Code, exposed to `issues`, can reach a GITHUB_TOKEN that can write `issues`.",
+      "name": "exposed-agent-with-authority",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`issues` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/issues"
+        },
+        {
+          "kind": "agent",
+          "label": "Claude Code in .github/workflows/issue-triage.yml › triage › Triage with Claude",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 13
+          },
+          "node": "agent://.github/workflows/issue-triage.yml#triage/2"
+        }
+      ],
+      "reaches": [
+        {
+          "kind": "grant",
+          "label": "GITHUB_TOKEN with issues: write",
+          "node": "grant://github/token/issues:write"
+        }
+      ],
+      "rule": "SAN103",
+      "severity": "high"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/issue-triage.yml",
+        "line": 13
+      },
+      "message": "Claude Code may run any shell command (`Bash`). An injected instruction becomes code execution on the runner, which can read every secret of the job from the runner's memory.",
+      "name": "exposed-agent-with-shell",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`issues` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/issues"
+        },
+        {
+          "kind": "agent",
+          "label": "Claude Code in .github/workflows/issue-triage.yml › triage › Triage with Claude",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 13
+          },
+          "node": "agent://.github/workflows/issue-triage.yml#triage/2"
+        }
+      ],
+      "rule": "SAN104",
+      "severity": "high"
+    },
+    {
+      "location": {
+        "column": 11,
+        "file": ".github/workflows/issue-triage.yml",
+        "line": 17
+      },
+      "message": "`github.event.issue.title` is interpolated into Claude Code's prompt or command line.",
+      "name": "untrusted-text-in-agent-prompt",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`issues` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/issues"
+        },
+        {
+          "kind": "agent",
+          "label": "Claude Code in .github/workflows/issue-triage.yml › triage › Triage with Claude",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 13
+          },
+          "node": "agent://.github/workflows/issue-triage.yml#triage/2"
+        }
+      ],
+      "rule": "SAN102",
+      "severity": "high"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/issue-triage.yml",
+        "line": 13
+      },
+      "message": "Claude Code runs on `issues`, which any GitHub user can cause. Everything the agent reads from the event is attacker-controlled.",
+      "name": "agent-on-untrusted-trigger",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`issues` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/issues"
+        },
+        {
+          "kind": "agent",
+          "label": "Claude Code in .github/workflows/issue-triage.yml › triage › Triage with Claude",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/issue-triage.yml",
+            "line": 13
+          },
+          "node": "agent://.github/workflows/issue-triage.yml#triage/2"
+        }
+      ],
+      "rule": "SAN101",
+      "severity": "medium"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/publish-nightly.yml",
+        "line": 18
+      },
+      "message": "`npm publish` publishes with the long-lived secrets `NPM_RELEASE_TOKEN`, `VSCE_PAT`. A stolen copy keeps working until that exact token is revoked.",
+      "name": "long-lived-publish-token",
+      "rule": "SAN107",
+      "severity": "medium"
+    }
+  ],
+  "graph": {
+    "edges": [
+      {
+        "from": "agent://.github/workflows/issue-triage.yml#triage/2",
+        "to": "ci_cache://github/actions-cache/default-branch"
+      },
+      {
+        "from": "agent://.github/workflows/issue-triage.yml#triage/2",
+        "to": "grant://github/token/issues:write"
+      },
+      {
+        "from": "ci_cache://github/actions-cache/default-branch",
+        "to": "job://.github/workflows/publish-nightly.yml#publish"
+      },
+      {
+        "from": "feed://github/issues",
+        "to": "agent://.github/workflows/issue-triage.yml#triage/2"
+      },
+      {
+        "from": "job://.github/workflows/publish-nightly.yml#publish",
+        "to": "credential://github/secrets/NPM_RELEASE_TOKEN"
+      },
+      {
+        "from": "job://.github/workflows/publish-nightly.yml#publish",
+        "to": "credential://github/secrets/VSCE_PAT"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "agent://.github/workflows/issue-triage.yml#triage/2",
+        "kind": "agent",
+        "label": "Claude Code in .github/workflows/issue-triage.yml › triage › Triage with Claude"
+      },
+      {
+        "id": "ci_cache://github/actions-cache/default-branch",
+        "kind": "ci_cache",
+        "label": "Actions cache, default-branch scope"
+      },
+      {
+        "id": "credential://github/secrets/NPM_RELEASE_TOKEN",
+        "kind": "credential",
+        "label": "secret NPM_RELEASE_TOKEN"
+      },
+      {
+        "id": "credential://github/secrets/VSCE_PAT",
+        "kind": "credential",
+        "label": "secret VSCE_PAT"
+      },
+      {
+        "id": "feed://github/issues",
+        "kind": "feed",
+        "label": "`issues` event, which any GitHub user can cause"
+      },
+      {
+        "id": "grant://github/token/issues:write",
+        "kind": "grant",
+        "label": "GITHUB_TOKEN with issues: write"
+      },
+      {
+        "id": "job://.github/workflows/publish-nightly.yml#publish",
+        "kind": "job",
+        "label": ".github/workflows/publish-nightly.yml › publish"
+      }
+    ]
+  },
+  "summary": {
+    "critical": 1,
+    "high": 3,
+    "low": 0,
+    "medium": 2
+  },
+  "tool": "sanitaire",
+  "version": "0.0.0"
+}

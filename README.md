@@ -11,9 +11,9 @@ Sanitaire is an open-source containment layer for AI agent swarms.
   everywhere the exposure spread, verifies that the revocation actually took effect, and recovers the
   swarm, leaving signed containment receipts.
 
-> **Status: pre-alpha, Phase 2 of 10 (the provenance kernel).** The semantics, formal model and
-> threat model came first; the Rust kernel and its Python and Node bindings now implement them. Nothing is
-> published to a package registry yet.
+> **Status: pre-alpha, Phase 3 of 10 (coding agents and CI).** The semantics, formal model and
+> threat model came first; the Rust kernel and its Python and Node bindings implement them, and
+> `sanitaire scan` finds agent attack paths in CI. Nothing is published to a package registry yet.
 
 ## Why
 
@@ -48,6 +48,7 @@ That is Sanitaire's job.
 | [`docs/control-crosswalk.md`](docs/control-crosswalk.md) | Mapping to OWASP Agentic and LLM Top 10 (2026), MITRE ATLAS, NIST, CoSAI, EU AI Act |
 | [`docs/adr/`](docs/adr) | Architecture decisions |
 | [`crates/kernel`](crates/kernel) | The provenance kernel: contact graph, compartments, Cedar gate, evidence log, provenance tokens ([guide](docs/kernel.md)) |
+| [`crates/scan`](crates/scan) | `sanitaire scan`: attack paths for AI agents in CI workflows and agent configurations, as text, JSON or SARIF ([guide](docs/scan.md)) |
 | [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |
 | [`python/sdk`](python/sdk), [`ts/kernel`](ts/kernel) | The kernel in Python (PyO3) and Node (napi-rs), behind one JSON boundary |
 | [`conformance/vectors`](conformance/vectors) | Documents every runtime must reproduce exactly |

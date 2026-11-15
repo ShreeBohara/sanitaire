@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run test:*)",
+      "Bash(PGPASSWORD=Tr0ub4dor-staging psql -h db.internal -U app -c 'select 1')",
+      "Bash(*)"
+    ]
+  }
+}

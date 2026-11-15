@@ -1,0 +1,304 @@
+{
+  "files_scanned": 2,
+  "findings": [
+    {
+      "location": {
+        "column": 3,
+        "file": ".github/workflows/gemini-dispatch.yml",
+        "line": 3
+      },
+      "message": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke runs when a trusted account comments (`issue_comment`), with secrets `GCP_SA_KEY`, `MAINTAINER_PAT`. Gemini CLI is exposed to `pull_request_target` and can comment as the account behind `ADK_BOT_PAT`, so an injection there becomes a command here. This is the Google ADK chain.",
+      "name": "agent-to-agent-escalation",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`pull_request_target` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/pull_request_target"
+        },
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/pr-triage.yml › triage › Triage the pull request",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 12
+          },
+          "node": "agent://.github/workflows/pr-triage.yml#triage/1"
+        },
+        {
+          "kind": "channel",
+          "label": "a comment posted as the account behind `ADK_BOT_PAT`",
+          "node": "channel://github/comments"
+        },
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke › Run Gemini",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/gemini-dispatch.yml",
+            "line": 16
+          },
+          "node": "agent://.github/workflows/gemini-dispatch.yml#invoke/2"
+        }
+      ],
+      "reaches": [
+        {
+          "kind": "credential",
+          "label": "secret GCP_SA_KEY",
+          "node": "credential://github/secrets/GCP_SA_KEY"
+        },
+        {
+          "kind": "credential",
+          "label": "secret MAINTAINER_PAT",
+          "node": "credential://github/secrets/MAINTAINER_PAT"
+        },
+        {
+          "kind": "grant",
+          "label": "GITHUB_TOKEN with contents: write",
+          "node": "grant://github/token/contents:write"
+        },
+        {
+          "kind": "grant",
+          "label": "GITHUB_TOKEN with pull-requests: write",
+          "node": "grant://github/token/pull-requests:write"
+        }
+      ],
+      "rule": "SAN106",
+      "severity": "critical"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/pr-triage.yml",
+        "line": 12
+      },
+      "message": "Gemini CLI, exposed to `pull_request_target`, can reach secret `ADK_BOT_PAT` and a GITHUB_TOKEN that can write `pull-requests`.",
+      "name": "exposed-agent-with-authority",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`pull_request_target` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/pull_request_target"
+        },
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/pr-triage.yml › triage › Triage the pull request",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 12
+          },
+          "node": "agent://.github/workflows/pr-triage.yml#triage/1"
+        }
+      ],
+      "reaches": [
+        {
+          "kind": "credential",
+          "label": "secret ADK_BOT_PAT",
+          "node": "credential://github/secrets/ADK_BOT_PAT"
+        },
+        {
+          "kind": "grant",
+          "label": "GITHUB_TOKEN with pull-requests: write",
+          "node": "grant://github/token/pull-requests:write"
+        }
+      ],
+      "rule": "SAN103",
+      "severity": "high"
+    },
+    {
+      "location": {
+        "column": 11,
+        "file": ".github/workflows/pr-triage.yml",
+        "line": 16
+      },
+      "message": "`github.event.pull_request.body` is interpolated into Gemini CLI's prompt or command line.",
+      "name": "untrusted-text-in-agent-prompt",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`pull_request_target` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/pull_request_target"
+        },
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/pr-triage.yml › triage › Triage the pull request",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 12
+          },
+          "node": "agent://.github/workflows/pr-triage.yml#triage/1"
+        }
+      ],
+      "rule": "SAN102",
+      "severity": "high"
+    },
+    {
+      "location": {
+        "column": 11,
+        "file": ".github/workflows/gemini-dispatch.yml",
+        "line": 20
+      },
+      "message": "`github.event.comment.body` is interpolated into Gemini CLI's input. Whoever can write that text, including an agent posting as a trusted account, can steer the agent.",
+      "name": "untrusted-text-in-agent-prompt",
+      "path": [
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke › Run Gemini",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/gemini-dispatch.yml",
+            "line": 16
+          },
+          "node": "agent://.github/workflows/gemini-dispatch.yml#invoke/2"
+        }
+      ],
+      "rule": "SAN102",
+      "severity": "medium"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/pr-triage.yml",
+        "line": 12
+      },
+      "message": "Gemini CLI runs on `pull_request_target`, which any GitHub user can cause. Everything the agent reads from the event is attacker-controlled.",
+      "name": "agent-on-untrusted-trigger",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`pull_request_target` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/pull_request_target"
+        },
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/pr-triage.yml › triage › Triage the pull request",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 12
+          },
+          "node": "agent://.github/workflows/pr-triage.yml#triage/1"
+        }
+      ],
+      "rule": "SAN101",
+      "severity": "medium"
+    }
+  ],
+  "graph": {
+    "edges": [
+      {
+        "from": "agent://.github/workflows/gemini-dispatch.yml#invoke/2",
+        "to": "credential://github/secrets/GCP_SA_KEY"
+      },
+      {
+        "from": "agent://.github/workflows/gemini-dispatch.yml#invoke/2",
+        "to": "credential://github/secrets/MAINTAINER_PAT"
+      },
+      {
+        "from": "agent://.github/workflows/gemini-dispatch.yml#invoke/2",
+        "to": "grant://github/token/contents:write"
+      },
+      {
+        "from": "agent://.github/workflows/gemini-dispatch.yml#invoke/2",
+        "to": "grant://github/token/pull-requests:write"
+      },
+      {
+        "from": "agent://.github/workflows/pr-triage.yml#triage/1",
+        "to": "channel://github/comments"
+      },
+      {
+        "from": "agent://.github/workflows/pr-triage.yml#triage/1",
+        "to": "credential://github/secrets/ADK_BOT_PAT"
+      },
+      {
+        "from": "agent://.github/workflows/pr-triage.yml#triage/1",
+        "to": "grant://github/token/pull-requests:write"
+      },
+      {
+        "from": "channel://github/comments",
+        "to": "agent://.github/workflows/gemini-dispatch.yml#invoke/2"
+      },
+      {
+        "from": "feed://github/pull_request_target",
+        "to": "agent://.github/workflows/pr-triage.yml#triage/1"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "agent://.github/workflows/gemini-dispatch.yml#invoke/2",
+        "kind": "agent",
+        "label": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke › Run Gemini"
+      },
+      {
+        "id": "agent://.github/workflows/pr-triage.yml#triage/1",
+        "kind": "agent",
+        "label": "Gemini CLI in .github/workflows/pr-triage.yml › triage › Triage the pull request"
+      },
+      {
+        "id": "channel://github/comments",
+        "kind": "channel",
+        "label": "a comment posted as the account behind `ADK_BOT_PAT`"
+      },
+      {
+        "id": "credential://github/secrets/ADK_BOT_PAT",
+        "kind": "credential",
+        "label": "secret ADK_BOT_PAT"
+      },
+      {
+        "id": "credential://github/secrets/GCP_SA_KEY",
+        "kind": "credential",
+        "label": "secret GCP_SA_KEY"
+      },
+      {
+        "id": "credential://github/secrets/MAINTAINER_PAT",
+        "kind": "credential",
+        "label": "secret MAINTAINER_PAT"
+      },
+      {
+        "id": "feed://github/pull_request_target",
+        "kind": "feed",
+        "label": "`pull_request_target` event, which any GitHub user can cause"
+      },
+      {
+        "id": "grant://github/token/contents:write",
+        "kind": "grant",
+        "label": "GITHUB_TOKEN with contents: write"
+      },
+      {
+        "id": "grant://github/token/pull-requests:write",
+        "kind": "grant",
+        "label": "GITHUB_TOKEN with pull-requests: write"
+      }
+    ]
+  },
+  "summary": {
+    "critical": 1,
+    "high": 2,
+    "low": 0,
+    "medium": 2
+  },
+  "tool": "sanitaire",
+  "version": "0.0.0"
+}

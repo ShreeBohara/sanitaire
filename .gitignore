@@ -31,6 +31,8 @@ coverage/
 !.env.example
 # Claude Code stores "don't ask again" commands (and any secrets in them) here
 .claude/settings.local.json
+# ...except the scanner's fixture, which exists to be found
+!crates/scan/tests/fixtures/**/.claude/settings.local.json
 
 # Tooling downloaded by `just tla-setup`, and TLC output
 /.tools/
