@@ -1,0 +1,86 @@
+# Sanitaire
+
+> **Assume the injection lands. Contain the outbreak. Prove it's over.**
+
+Sanitaire is an open-source containment layer for AI agent swarms.
+
+- **Tracks provenance:** where data came from as it moves between agents, tools, memory and CI.
+- **Withholds authority:** credentials and sensitive tools are kept from anything exposed to
+  untrusted input.
+- **Contains outbreaks:** when a prompt injection lands anyway, it revokes the derived authority
+  everywhere the exposure spread, verifies that the revocation actually took effect, and recovers the
+  swarm, leaving signed containment receipts.
+
+> **Status: pre-alpha, Phase 1 of 10 (foundations).** There is nothing to install yet. The
+> semantics, formal model and threat model are published first so the design can be reviewed before
+> the kernel lands.
+
+## Why
+
+Prompt injection is not going to be solved inside the model, so the defensible move is to assume
+it succeeds and limit what follows. In 2026 the damaging incidents spread through delegation and
+shared resources: CI caches, workflow triggers, shared tools and agent memory. They succeeded because
+credentials stayed live after they should have been revoked.
+
+Today's agent identity platforms revoke one identity at a time. No tool, commercial or open source,
+does all of the following:
+- conditions credential issuance on what an agent has been exposed to;
+- revokes the authority derived from it along every path the exposure took;
+- proves that revocation worked.
+
+That is Sanitaire's job.
+
+| Verb | What it does |
+|---|---|
+| **Map** | Find paths from untrusted input to authority before you deploy |
+| **Gate** | Condition authority on provenance at runtime; secrets never enter model context |
+| **Contain** | Epidemic control across agents, tools, memory and CI, with bounded collateral |
+| **Recover** | Cascading, *verified* revocation, remediation and release |
+| **Prove** | Hash-chained, signed containment receipts |
+
+## What's here today
+
+| Path | What |
+|---|---|
+| [`specs/semantics/semantics-v0.1.md`](specs/semantics/semantics-v0.1.md) | The precise model: SEIQR compartments, labels, the gate, containment, revocation, recovery, evidence |
+| [`specs/tla/`](specs/tla/README.md) | TLA+ model of the cascade; TLC checks 7 invariants plus liveness over ~700k states, with non-vacuity witnesses |
+| [`docs/threat-model.md`](docs/threat-model.md) | Assets, adversaries, trust boundaries, STRIDE, attack trees |
+| [`docs/control-crosswalk.md`](docs/control-crosswalk.md) | Mapping to OWASP Agentic and LLM Top 10 (2026), MITRE ATLAS, NIST, CoSAI, EU AI Act |
+| [`docs/adr/`](docs/adr) | Architecture decisions |
+| [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |
+| [`docs/roadmap.md`](docs/roadmap.md) | The ten phases |
+
+## Development
+
+You need Rust (via rustup), [uv](https://docs.astral.sh/uv/), Node 20.19+ with pnpm,
+[just](https://just.systems), and Java 11+ for the TLA+ checks.
+
+```bash
+just setup        # toolchains and dependencies
+just test         # Rust, Python and TypeScript tests
+just codegen      # regenerate schema, fixtures, Pydantic and TypeScript types
+just tla          # model-check the cascade protocol
+just ci           # everything CI runs
+```
+
+## Origin
+
+Sanitaire began as **CORDON**, built in one day at AGI House's Agent Identity Build Day (June 2026):
+[cordon-agi-house](https://github.com/ShreeBohara/cordon-agi-house), tag `v1.0.0-hackathon`. The
+name comes from *cordon sanitaire*, the quarantine line drawn around an outbreak.
+
+## Related work
+
+Sanitaire builds on, and cites rather than re-claims:
+- information-flow control for agents: CaMeL, FIDES, Progent, ROPE, PACT;
+- the fence theorem (PlanTERS);
+- cross-agent taint (SafeFlow) and patient-zero attribution (CASPIAN);
+- epidemic models of agent infection (Agent Smith; Le et al., 2026);
+- capability delegation with cascading revocation (DelegateGuard, HBHC, AgentCap).
+
+"Cordon-MAS" (arXiv:2605.26754) is unrelated work with a similar name. References are listed in
+the semantics.
+
+## License
+
+[Apache-2.0](LICENSE).
