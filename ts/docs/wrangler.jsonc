@@ -1,0 +1,13 @@
+// Cloudflare Workers: serve the static export (`out/`, produced by `next build`) as static
+// assets. There is no Worker script; every response is a file from `out/`.
+{
+  "name": "sanitaire-docs",
+  "compatibility_date": "2026-11-14",
+  "assets": {
+    "directory": "./out",
+    // `/docs/roadmap` is served from `docs/roadmap.html`.
+    "html_handling": "auto-trailing-slash",
+    // Unknown paths get `404.html` with a 404 status.
+    "not_found_handling": "404-page"
+  }
+}
