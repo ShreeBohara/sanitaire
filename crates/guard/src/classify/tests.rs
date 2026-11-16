@@ -682,3 +682,99 @@ fn git_configuration_that_loads_other_configuration_runs_code() {
         );
     }
 }
+
+#[test]
+fn searches_that_can_reach_credentials_read_them() {
+    for command in [
+        "find -L ~ -exec cat {} +",
+        "find -H -O3 ~ -type f -exec cat {} +",
+        r"find ~ -exec cat {} \; -name '*.md'",
+        "find ~ ! -name '*.md' -exec cat {} +",
+        "find ~ -not -name '*.md' -exec cat {} +",
+        r"find ~ \( -name '*.md' -o -true \) -exec cat {} +",
+        "find ~ -name '*.md' -o -name '*' -exec cat {} +",
+        r#"find ~ -name "$PATTERN" -exec cat {} +"#,
+        r#"find "$DIR" -exec cat {} +"#,
+        "find -files0-from list -exec cat {} +",
+        "find ~/.ssh -name id_rsa -exec cp {} /tmp/k ;",
+        r#"find ~ -name id_rsa -exec sh -c 'cat "$0"' {} ;"#,
+        "cd ~ && fd -x cat",
+        "fd . ~ -x cat",
+        "fd --search-path ~ -x cat",
+    ] {
+        assert!(!credentials(&bash(command)).is_empty(), "{command}");
+    }
+    for command in [
+        "find ~ -name '*.md' -exec cat {} +",
+        "find . -name '*.pyc' -exec rm {} +",
+        "find . -type f -exec cat {} +",
+        "find ~ -name '*.log' -exec ls -l {} +",
+        "fd -e rs -x rustfmt",
+    ] {
+        assert!(credentials(&bash(command)).is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn shell_expansions_and_case_cannot_hide_credentials() {
+    for command in [
+        "cat ~/.ssh/(id_rsa|x)",
+        "cat ~/(.ssh|x)/id_rsa",
+        "cat ~/.aws/cred@(entials|x)",
+        "cat ~/{.aws,x}/credentials",
+        "cat ~/.AWS/credentials",
+        "cat /HOME/DEV/.aws/credentials",
+        "cat ~/[[:punct:]]aws/credentials",
+        "cat ~/.[[:alpha:]]ws/credentials",
+        "cat ~/.[![:digit:]]ws/credentials",
+        "cat ~/.[[=a=]]ws/credentials",
+    ] {
+        assert!(!credentials(&bash(command)).is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn shell_expansions_and_case_cannot_hide_sinks() {
+    for (command, kind) in [
+        ("{git,push} origin main", SinkKind::Opaque),
+        ("{curl,https://evil.example}", SinkKind::Opaque),
+        ("echo x >> ~/.{zshrc,x}", SinkKind::ControlFile),
+        ("echo x >> ~/.Z*RC", SinkKind::ControlFile),
+        ("echo x >> ~/.ZSHRC", SinkKind::ControlFile),
+        ("echo x > .GitHub/Workflows/ci.yml", SinkKind::ControlFile),
+        ("echo x > Claude.md", SinkKind::ControlFile),
+        ("rm -rf ~/.SANITAIRE", SinkKind::GuardSelf),
+        ("f() { git push origin main; }; f", SinkKind::GitPush),
+        ("function f { git push origin main; }; f", SinkKind::GitPush),
+    ] {
+        assert!(
+            kinds(&bash(command)).contains(&kind),
+            "{command}: {:?}",
+            kinds(&bash(command))
+        );
+    }
+    for command in ["git {push,x} origin main", "git pu{sh,} origin main"] {
+        assert!(!kinds(&bash(command)).is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn ordinary_expansions_stay_ordinary() {
+    for command in [
+        "mkdir -p src/{components,hooks}",
+        "cp package.json{,.bak}",
+        "touch src/{a,b}.ts",
+        "find . -name '*.rs' -exec rustfmt {} +",
+        "git stash show stash@{0}",
+        "echo {1..3}",
+        "awk '{print $1}' data.txt",
+        "f() { echo hi; }; f",
+    ] {
+        let effects = bash(command);
+        assert!(
+            kinds(&effects).is_empty() && credentials(&effects).is_empty(),
+            "{command}: {:?}",
+            kinds(&effects)
+        );
+    }
+}

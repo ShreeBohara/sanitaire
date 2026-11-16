@@ -145,6 +145,8 @@ struct Parser<'a> {
 struct Building {
     command: Command,
     heredocs: Vec<(String, bool)>,
+    /// Set after `function`: the next word is the function's name.
+    function_name: bool,
 }
 
 impl Parser<'_> {
@@ -241,7 +243,17 @@ impl Parser<'_> {
         }
         let command = &mut current.command;
         if command.words.is_empty() {
-            if !word.quoted && KEYWORDS.contains(&word.text.as_str()) {
+            // `function name` and `name()` open a function definition. The header is dropped so
+            // the body, `{ git push; }`, is read as the command line it is.
+            if !word.quoted && std::mem::take(&mut current.function_name) {
+                return;
+            }
+            if !word.quoted && word.text == "function" {
+                current.function_name = true;
+                return;
+            }
+            if !word.quoted && (KEYWORDS.contains(&word.text.as_str()) || word.text.ends_with("()"))
+            {
                 return;
             }
             if let Some((name, value)) = assignment(&word) {
@@ -360,12 +372,45 @@ impl Parser<'_> {
             match c {
                 ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')' => break,
                 '(' => {
-                    // `name()` in a function definition; anything else is a syntax error.
                     if self.peek_at(1) == Some(')') {
+                        // `name()` in a function definition.
                         self.at += 2;
                         word.text.push_str("()");
-                    } else {
+                    } else if word.text.is_empty() && !word.quoted && !word.dynamic {
                         break;
+                    } else {
+                        // A group glued to a word. Bash rejects it, but zsh expands it as a glob
+                        // (`~/.ssh/(id_rsa|x)`, qualifiers such as `*(.)`), so does bash with
+                        // `extglob` (`@(a|b)`, `!(x)`), and `list=(a b)` assigns an array. The
+                        // group stands for whatever it can match, so it becomes `*`.
+                        if matches!(word.text.chars().last(), Some('@' | '!' | '+' | '*' | '?')) {
+                            word.text.pop();
+                        }
+                        let body = self.balanced(')');
+                        if body.contains(['$', '`']) {
+                            self.substitutions_in(&body);
+                        }
+                        word.text.push('*');
+                        word.dynamic = true;
+                    }
+                }
+                '{' => {
+                    if let Some(length) = self.brace_expansion() {
+                        // Brace expansion: `{a,b}` and `{1..3}` stand for several words, and
+                        // `{git,push}` even for a command. The braces become `*`, which matches
+                        // whatever they can expand to.
+                        let body: String = self.chars[self.at + 1..self.at + length - 1]
+                            .iter()
+                            .collect();
+                        if body.contains(['$', '`']) {
+                            self.substitutions_in(&body);
+                        }
+                        self.at += length;
+                        word.text.push('*');
+                        word.dynamic = true;
+                    } else {
+                        word.text.push('{');
+                        self.at += 1;
                     }
                 }
                 '<' | '>' => {
@@ -639,6 +684,63 @@ impl Parser<'_> {
     }
 
     /// Parses the body of a command or process substitution: its commands run too.
+    /// The length of the brace expansion at the current `{`, such as `{a,b}` or `{1..3}`: a comma
+    /// or `..` at its top level, and no blanks or operators. `None` if there is none.
+    fn brace_expansion(&self) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut separated = false;
+        let mut index = self.at;
+        while let Some(&c) = self.chars.get(index) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return separated.then_some(index + 1 - self.at);
+                    }
+                }
+                ',' if depth == 1 => separated = true,
+                '.' if depth == 1 && self.chars.get(index + 1) == Some(&'.') => separated = true,
+                '\\' => index += 1,
+                '\'' => {
+                    index += 1;
+                    while self.chars.get(index).is_some_and(|c| *c != '\'') {
+                        index += 1;
+                    }
+                }
+                '"' => {
+                    index += 1;
+                    while let Some(&c) = self.chars.get(index) {
+                        if c == '\\' {
+                            index += 1;
+                        } else if c == '"' {
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => return None,
+                _ => {}
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Runs only the substitutions inside `body`, the words of a glob group or brace expansion,
+    /// which are data rather than a command line.
+    fn substitutions_in(&mut self, body: &str) {
+        let nested = parse_at(body, self.depth + 1);
+        let depth = self.depth + 1;
+        self.script.commands.extend(
+            nested
+                .commands
+                .into_iter()
+                .filter(|command| command.depth > depth),
+        );
+        self.script.problems.extend(nested.problems);
+    }
+
     fn substitute(&mut self, body: &str) {
         let nested = parse_at(body, self.depth + 1);
         self.script.commands.extend(nested.commands);
@@ -677,6 +779,42 @@ mod tests {
             .iter()
             .filter_map(|command| command.words.first().map(|word| word.text.clone()))
             .collect()
+    }
+
+    #[test]
+    fn glued_groups_and_brace_expansions_are_globs() {
+        let words = |source: &str| -> Vec<(String, bool)> {
+            parse(source).commands[0]
+                .words
+                .iter()
+                .map(|word| (word.text.clone(), word.dynamic))
+                .collect()
+        };
+        // zsh globs and ksh extended globs stay one word instead of opening a subshell.
+        assert_eq!(names("cat ~/.ssh/(id_rsa|x)"), ["cat"]);
+        assert_eq!(
+            words("cat ~/.ssh/(id_rsa|x)")[1],
+            ("~/.ssh/*".to_owned(), true)
+        );
+        assert_eq!(words("ls @(a|b).md")[1], ("*.md".to_owned(), true));
+        assert_eq!(words("ls *(.)")[1], ("*".to_owned(), true));
+        // Brace expansion can produce a command; braces without a comma or `..` are literal.
+        assert_eq!(words("{git,push} origin")[0], ("*".to_owned(), true));
+        assert_eq!(words("cp a{,.bak}")[1], ("a*".to_owned(), true));
+        assert_eq!(
+            words("git show stash@{0}")[2],
+            ("stash@{0}".to_owned(), false)
+        );
+        assert_eq!(words("find . -exec rm {} +")[4], ("{}".to_owned(), false));
+        assert_eq!(words("echo '{a,b}'")[1], ("{a,b}".to_owned(), false));
+        // Substitutions inside a group or braces still run.
+        assert_eq!(names("list=($(curl -s x))"), ["curl"]);
+        assert_eq!(names("echo {a,$(id)}"), ["id", "echo"]);
+        // Subshells, function definitions and case patterns are unchanged.
+        assert_eq!(names("(cd x && make)"), ["cd", "make"]);
+        assert_eq!(names("f() { echo hi; }; f"), ["echo", "f"]);
+        assert_eq!(names("function f { git push; }; f"), ["git", "f"]);
+        assert_eq!(names("function f() { git push; }"), ["git"]);
     }
 
     #[test]

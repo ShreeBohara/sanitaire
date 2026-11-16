@@ -4,6 +4,10 @@
 //! Matching is lexical. Paths are made absolute against the working directory, `~` and `$HOME`
 //! are expanded, `.` and `..` are folded, and backslashes become slashes, but the file system is
 //! never consulted, so a symlink can hide a target. The sandbox covers that (see `docs/guard.md`).
+//!
+//! Matching also ignores case. macOS and Windows file systems do by default, so `~/.SSH/id_rsa`
+//! opens `~/.ssh/id_rsa` there. On a case-sensitive file system this only errs toward treating
+//! two paths as one.
 
 /// Where relative paths and `~` resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +59,10 @@ impl Places {
         under(path, &self.state)
     }
 
-    /// `path` relative to the home directory, if it is inside it.
+    /// `path` relative to the home directory, if it is inside it, in its original case.
     pub(crate) fn in_home<'a>(&self, path: &'a str) -> Option<&'a str> {
         let home = self.home.as_deref()?;
-        path.strip_prefix(home.trim_end_matches('/'))?
-            .strip_prefix('/')
+        strip_prefix_folded(path, home.trim_end_matches('/'))?.strip_prefix('/')
     }
 }
 
@@ -91,14 +94,21 @@ pub fn normalize(path: &str) -> String {
     }
 }
 
-/// Whether `path` is `prefix` or inside it.
+/// Whether `path` is `prefix` or inside it, ignoring case.
 #[must_use]
 pub fn under(path: &str, prefix: &str) -> bool {
     let prefix = prefix.trim_end_matches('/');
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
+    strip_prefix_folded(path, prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `path` without `prefix`, comparing without regard to case.
+fn strip_prefix_folded<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = path.get(..prefix.len())?;
+    (head == prefix || head.to_lowercase() == prefix.to_lowercase()).then(|| &path[prefix.len()..])
+}
+
+fn fold(text: &str) -> String {
+    text.to_lowercase()
 }
 
 fn basename(path: &str) -> &str {
@@ -159,15 +169,17 @@ const HOME_CREDENTIALS: &[(&str, &str)] = &[
 /// substitutions, which can read credentials without naming them: `cat ~/.aws/*`.
 #[must_use]
 pub fn credential_dir(places: &Places, path: &str) -> Option<&'static str> {
-    let relative = places
-        .in_home(path)
-        .filter(|relative| !relative.is_empty())?;
-    if relative == ".ssh" || under(".ssh", relative) {
+    let relative = fold(
+        places
+            .in_home(path)
+            .filter(|relative| !relative.is_empty())?,
+    );
+    if relative == ".ssh" || under(".ssh", &relative) {
         return Some("SSH keys");
     }
     HOME_CREDENTIALS
         .iter()
-        .find(|(entry, _)| under(entry, relative))
+        .find(|(entry, _)| under(entry, &relative))
         .map(|(_, what)| *what)
 }
 
@@ -175,9 +187,12 @@ pub fn credential_dir(places: &Places, path: &str) -> Option<&'static str> {
 /// `~/.aws/cred*` or `~/.ssh/id_*`.
 #[must_use]
 pub fn credential_prefix(places: &Places, path: &str) -> Option<&'static str> {
-    let relative = places
-        .in_home(path)
-        .filter(|relative| !relative.is_empty())?;
+    let relative = fold(
+        places
+            .in_home(path)
+            .filter(|relative| !relative.is_empty())?,
+    );
+    let relative = relative.as_str();
     if ".ssh/".starts_with(relative) || relative.starts_with(".ssh/") {
         return Some("SSH keys");
     }
@@ -187,9 +202,12 @@ pub fn credential_prefix(places: &Places, path: &str) -> Option<&'static str> {
         .map(|(_, what)| *what)
 }
 
-/// Whether `name` matches the shell glob `pattern` (`*`, `?`, `[...]` with `!` or `^` negation and
-/// ranges) within one path segment. Runs in O(|pattern| × |name|) time whatever the pattern, so a
-/// pattern crafted to backtrack cannot stall a hook.
+/// Whether `name` matches the shell glob `pattern` within one path segment: `*`, `?`, and bracket
+/// expressions with `!` or `^` negation, ranges and POSIX classes (`[[:alpha:]]`). Equivalence
+/// classes and collating symbols (`[[=a=]]`, `[[.a.]]`) match any character, an unterminated `[`
+/// is an ordinary character, and case is ignored, so where shells differ the answer errs toward a
+/// match. Runs in O(|pattern| × |name|) time whatever the pattern, so a pattern crafted to
+/// backtrack cannot stall a hook.
 #[must_use]
 pub fn glob_match(pattern: &str, name: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
@@ -221,31 +239,171 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
 fn single(pattern: &[char], c: char) -> Option<usize> {
     match pattern.first()? {
         '?' => Some(1),
-        '[' => {
-            let negated = matches!(pattern.get(1), Some('!' | '^'));
-            let start = if negated { 2 } else { 1 };
-            // `]` right after the opening bracket is part of the class.
-            let close = pattern
-                .iter()
-                .skip(start + 1)
-                .position(|ch| *ch == ']')
-                .map(|offset| start + 1 + offset)?;
-            let class = &pattern[start..close];
-            let mut matched = false;
-            let mut index = 0;
-            while index < class.len() {
-                if index + 2 < class.len() && class[index + 1] == '-' {
-                    matched |= class[index] <= c && c <= class[index + 2];
-                    index += 3;
-                } else {
-                    matched |= class[index] == c;
-                    index += 1;
-                }
-            }
-            (matched != negated).then_some(close + 1)
-        }
-        literal => (*literal == c).then_some(1),
+        '[' => match bracket(pattern, c) {
+            Some((matched, width)) => matched.then_some(width),
+            None => same_char('[', c).then_some(1),
+        },
+        literal => same_char(*literal, c).then_some(1),
     }
+}
+
+/// The bracket expression at the start of `pattern`: whether it matches `c`, and how many
+/// characters it spans. `None` if it is not terminated.
+fn bracket(pattern: &[char], c: char) -> Option<(bool, usize)> {
+    let negated = matches!(pattern.get(1), Some('!' | '^'));
+    let mut index = if negated { 2 } else { 1 };
+    let mut matched = false;
+    // Set when a member is matched generously: then a negation cannot be trusted either.
+    let mut generous = false;
+    let mut first = true;
+    loop {
+        let member = *pattern.get(index)?;
+        // `]` right after the opening bracket is part of the class.
+        if member == ']' && !first {
+            break;
+        }
+        first = false;
+        if member == '['
+            && let Some(kind @ (':' | '=' | '.')) = pattern.get(index + 1).copied()
+            && let Some(end) = pattern[index + 2..]
+                .windows(2)
+                .position(|pair| pair[0] == kind && pair[1] == ']')
+        {
+            let name: String = pattern[index + 2..index + 2 + end].iter().collect();
+            match (kind, posix_class(&name, c)) {
+                (':', Some(hit)) => matched |= hit,
+                _ => generous = true,
+            }
+            index += end + 4;
+            continue;
+        }
+        if pattern.get(index + 1) == Some(&'-')
+            && pattern.get(index + 2).is_some_and(|end| *end != ']')
+        {
+            let (low, high) = (member, pattern[index + 2]);
+            matched |= variants(c).any(|variant| low <= variant && variant <= high);
+            index += 3;
+        } else {
+            matched |= same_char(member, c);
+            index += 1;
+        }
+    }
+    Some((generous || matched != negated, index + 1))
+}
+
+/// Whether `c` is in a POSIX character class. Case is ignored, so `upper` and `lower` are
+/// `alpha`. `None` for a class this matcher does not know.
+fn posix_class(name: &str, c: char) -> Option<bool> {
+    Some(match name {
+        "alpha" | "upper" | "lower" => c.is_alphabetic(),
+        "digit" => c.is_numeric(),
+        "alnum" => c.is_alphanumeric(),
+        "word" => c.is_alphanumeric() || c == '_',
+        "xdigit" => c.is_ascii_hexdigit(),
+        "space" => c.is_whitespace(),
+        "blank" => matches!(c, ' ' | '\t'),
+        "punct" => {
+            c.is_ascii_punctuation()
+                || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
+        }
+        "cntrl" => c.is_control(),
+        "print" => !c.is_control(),
+        "graph" => !c.is_control() && !c.is_whitespace(),
+        _ => return None,
+    })
+}
+
+/// `c` and its other cases.
+fn variants(c: char) -> impl Iterator<Item = char> {
+    std::iter::once(c)
+        .chain(c.to_lowercase())
+        .chain(c.to_uppercase())
+}
+
+fn same_char(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Names `control_file` looks for, as one path segment, for patterns that select files at run
+/// time.
+const CONTROL_NAMES: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".config",
+    "config.fish",
+    ".ssh",
+    "authorized_keys",
+    ".claude.json",
+    ".gitconfig",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
+    ".cache",
+    ".cargo",
+    ".m2",
+    ".gradle",
+    "go",
+    ".claude",
+    "claude.md",
+    "claude.local.md",
+    "agents.md",
+    "gemini.md",
+    "soul.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+    ".mcp.json",
+    ".aider.conf.yml",
+    ".cursor",
+    ".roo",
+    ".gemini",
+    ".codex",
+    ".continue",
+    ".github",
+    "workflows",
+    "actions",
+    ".circleci",
+    ".buildkite",
+    ".gitlab-ci.yml",
+    "jenkinsfile",
+    "azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    ".git",
+    "hooks",
+    "config",
+    ".husky",
+    ".pre-commit-config.yaml",
+    "lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    ".envrc",
+    ".vscode",
+    "settings.json",
+    "tasks.json",
+    "launch.json",
+    ".devcontainer",
+];
+
+/// Whether a path with glob patterns in it (`~/.z*rc`, `.git*/workflows/ci.yml`) could name a
+/// control file: a segment with a pattern matches a name [`control_file`] looks for or the name of
+/// a configured control file. Segments without patterns are [`control_file`]'s business.
+#[must_use]
+pub fn pattern_could_name_control_file(path: &str, extra: &[String]) -> bool {
+    path.split('/')
+        .filter(|segment| segment.contains(['*', '?', '[']))
+        .any(|segment| {
+            CONTROL_NAMES.iter().any(|name| glob_match(segment, name))
+                || extra
+                    .iter()
+                    .any(|pattern| glob_match(segment, basename(pattern.trim_end_matches('/'))))
+        })
 }
 
 /// SSH private keys by their usual names, for matching globs.
@@ -324,6 +482,8 @@ pub fn contains_credentials(places: &Places, path: &str) -> bool {
 #[must_use]
 pub fn credential(places: &Places, path: &str) -> Option<&'static str> {
     if let Some(relative) = places.in_home(path) {
+        let relative = fold(relative);
+        let relative = relative.as_str();
         for (prefix, what) in HOME_CREDENTIALS {
             if under(relative, prefix) {
                 return Some(what);
@@ -373,10 +533,13 @@ pub fn credential(places: &Places, path: &str) -> Option<&'static str> {
 /// Writing one while exposed is how an injection persists or spreads.
 #[must_use]
 pub fn control_file(places: &Places, path: &str, extra: &[String]) -> Option<&'static str> {
-    let segments: Vec<&str> = path.split('/').collect();
+    let folded = fold(path);
+    let segments: Vec<&str> = folded.split('/').collect();
     let has = |name: &str| segments.contains(&name);
-    let name = basename(path);
+    let name = basename(&folded);
     if let Some(relative) = places.in_home(path) {
+        let relative = fold(relative);
+        let relative = relative.as_str();
         for rc in [
             ".bashrc",
             ".bash_profile",
@@ -420,11 +583,11 @@ pub fn control_file(places: &Places, path: &str, extra: &[String]) -> Option<&'s
     }
     if matches!(
         name,
-        "CLAUDE.md"
-            | "CLAUDE.local.md"
-            | "AGENTS.md"
-            | "GEMINI.md"
-            | "SOUL.md"
+        "claude.md"
+            | "claude.local.md"
+            | "agents.md"
+            | "gemini.md"
+            | "soul.md"
             | ".cursorrules"
             | ".windsurfrules"
             | ".clinerules"
@@ -457,7 +620,7 @@ pub fn control_file(places: &Places, path: &str, extra: &[String]) -> Option<&'s
         || has(".buildkite")
         || matches!(
             name,
-            ".gitlab-ci.yml" | "Jenkinsfile" | "azure-pipelines.yml" | "bitbucket-pipelines.yml"
+            ".gitlab-ci.yml" | "jenkinsfile" | "azure-pipelines.yml" | "bitbucket-pipelines.yml"
         )
     {
         return Some("CI configuration");
@@ -487,7 +650,7 @@ pub fn control_file(places: &Places, path: &str, extra: &[String]) -> Option<&'s
         places
             .resolve(pattern)
             .is_some_and(|resolved| under(path, &resolved))
-            || name == pattern
+            || name == fold(pattern)
     }) {
         return Some("a configured control file");
     }

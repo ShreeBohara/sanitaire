@@ -316,9 +316,13 @@ fn write_path(raw: &str, how: &str, context: &Context<'_>, effects: &mut Vec<Eff
         effects.push(guard_self(&format!("{how} {path}"), &path));
         return;
     }
-    if let Some(what) =
-        paths::control_file(context.places, &path, &context.config.sinks.control_files)
-    {
+    let what = paths::control_file(context.places, &path, &context.config.sinks.control_files)
+        .or_else(|| {
+            // `~/.z*rc` or `~/.{zshrc,x}` (which the parser turns into `~/.*`).
+            paths::pattern_could_name_control_file(&path, &context.config.sinks.control_files)
+                .then_some("a pattern that can select a control file")
+        });
+    if let Some(what) = what {
         effects.push(Effect::Sink(Sink {
             kind: SinkKind::ControlFile,
             node: "tool://control-file".to_owned(),
@@ -1051,14 +1055,17 @@ fn hidden_credential(places: &Places, word: &Word) -> Option<(String, &'static s
     if !word.dynamic && !word.text.contains(['*', '?', '[']) {
         return None;
     }
-    word.text
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '"' | '\'' | '(' | ')' | '`' | '$' | '{' | '}' | ';' | '|' | '=' | '<' | '>'
-                )
-        })
+    // The whole word is the glob unless substitutions hide paths inside it.
+    let whole = std::iter::once(word.text.as_str());
+    let parts = word.text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '`' | '$' | '{' | '}' | ';' | '|' | '=' | '<' | '>'
+            )
+    });
+    whole
+        .chain(parts.filter(|_| word.dynamic))
         .filter(|token| token.contains('/') || token.starts_with('~') || token.starts_with('.'))
         .find_map(|token| {
             let literal = token.split(['*', '?', '[']).next().unwrap_or(token);
@@ -1566,16 +1573,31 @@ fn command_effects(
 fn redirect_effects(command: &Command, context: &Context<'_>, effects: &mut Vec<Effect>) {
     for redirect in &command.redirects {
         let target = &redirect.target;
-        if target.dynamic || target.text.starts_with("/dev/") {
+        if target.text.starts_with("/dev/") {
             continue;
         }
+        // A target the guard cannot resolve, such as `$F`, could name any file.
+        let unknown = target.dynamic && context.places.resolve(&target.text).is_none();
         match redirect.kind {
             shell::RedirectKind::Write
             | shell::RedirectKind::Append
             | shell::RedirectKind::ReadWrite => {
-                write_path(&target.text, "redirect to", context, effects);
+                if unknown {
+                    effects.push(Effect::Sink(Sink {
+                        kind: SinkKind::ControlFile,
+                        node: "tool://control-file".to_owned(),
+                        args: vec![arg("path", &target.text, false)],
+                        summary: format!(
+                            "redirect to {} (a path computed at run time can name a control file)",
+                            target.text
+                        ),
+                        secret: None,
+                    }));
+                } else {
+                    write_path(&target.text, "redirect to", context, effects);
+                }
             }
-            shell::RedirectKind::Read => read_path(&target.text, context, effects),
+            shell::RedirectKind::Read if !unknown => read_path(&target.text, context, effects),
             _ => {}
         }
     }
@@ -1680,10 +1702,7 @@ fn find_exec(
     effects: &mut Vec<Effect>,
 ) {
     let words = &argv[1..];
-    let roots: Vec<&Word> = words
-        .iter()
-        .take_while(|word| !word.text.starts_with('-') && word.text != "(" && word.text != "!")
-        .collect();
+    let (roots, unknown_roots) = search_roots(program, words);
     let execs: &[&str] = if program == "find" {
         &["-exec", "-execdir", "-ok", "-okdir"]
     } else {
@@ -1708,33 +1727,52 @@ fn find_exec(
             })
             .collect();
         if let Some(first) = inner.first() {
-            let reads = READERS.contains(&program_of(&first.text).as_str());
+            // Anything but a command known not to read contents counts as reading what the
+            // search finds: `cp`, `tar` and `sh -c 'cat "$0"'` hand the contents on.
+            let reads = first.dynamic || !NON_READING.contains(&program_of(&first.text).as_str());
             let nested = Command {
                 words: inner,
                 depth: command.depth + 1,
                 ..Command::default()
             };
             command_effects(&nested, source, context, effects);
-            if reads {
-                for root in &roots {
-                    let Some(path) = context.places.resolve(&root.text) else {
-                        continue;
-                    };
-                    let what = paths::credential(context.places, &path)
-                        .or_else(|| paths::credential_dir(context.places, &path))
-                        .or_else(|| {
-                            // A search of the home directory (or above it) reaches credentials
-                            // unless every name filter is for ordinary source or text files.
-                            (paths::contains_credentials(context.places, &path)
-                                && !only_ordinary_names(words))
-                            .then_some("credentials the search can reach")
-                        });
-                    if let Some(what) = what {
+            // Only filters before the action restrict it: find evaluates left to right.
+            let filtered = program == "find" && only_ordinary_names(&words[..index]);
+            if reads && unknown_roots && !filtered {
+                effects.push(Effect::Credential {
+                    node: "credential://search".to_owned(),
+                    detail:
+                        "credentials a search can reach from starting points it reads at run time"
+                            .to_owned(),
+                });
+            }
+            for root in roots.iter().filter(|_| reads) {
+                let Some(path) = context.places.resolve(&root.text).filter(|_| !root.dynamic)
+                else {
+                    if !filtered {
                         effects.push(Effect::Credential {
-                            node: format!("credential://file{path}"),
-                            detail: format!("{what} ({path})"),
+                            node: "credential://search".to_owned(),
+                            detail: format!(
+                                "credentials a search can reach from a starting point computed at run time ({})",
+                                root.text
+                            ),
                         });
                     }
+                    continue;
+                };
+                let what = paths::credential(context.places, &path)
+                    .or_else(|| paths::credential_dir(context.places, &path))
+                    .or_else(|| {
+                        // A search of the home directory (or above it) reaches credentials
+                        // unless every name filter is for ordinary source or text files.
+                        (paths::contains_credentials(context.places, &path) && !filtered)
+                            .then_some("credentials the search can reach")
+                    });
+                if let Some(what) = what {
+                    effects.push(Effect::Credential {
+                        node: format!("credential://file{path}"),
+                        detail: format!("{what} ({path})"),
+                    });
                 }
             }
         }
@@ -1742,14 +1780,128 @@ fn find_exec(
     }
 }
 
+/// Commands that neither print nor copy the contents of the files they are given.
+const NON_READING: &[&str] = &[
+    "ls", "stat", "file", "echo", "printf", "touch", "chmod", "chown", "chgrp", "rm", "rmdir",
+    "mkdir", "basename", "dirname", "realpath", "readlink", "test", "[", "true", "false", "du",
+    "wc",
+];
+
+/// Where a `find` or `fd` search starts, and whether a starting point can only be known at run
+/// time (`find -files0-from list`).
+fn search_roots(program: &str, words: &[Word]) -> (Vec<Word>, bool) {
+    let mut roots = Vec::new();
+    let mut index = 0;
+    if program == "find" {
+        // Options before the starting points: `-H -L -P`, BSD's `-E -X -d -s -x` and `-f path`,
+        // GNU's `-O<level>` and `-D <flags>`.
+        while let Some(word) = words.get(index) {
+            match word.text.as_str() {
+                "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x" | "--" => index += 1,
+                "-D" => index += 2,
+                "-f" => {
+                    roots.extend(words.get(index + 1).cloned());
+                    index += 2;
+                }
+                text if text.starts_with("-O") => index += 1,
+                _ => break,
+            }
+        }
+        while let Some(word) = words.get(index) {
+            let text = word.text.as_str();
+            if (text.starts_with('-') && text != "-") || matches!(text, "(" | ")" | "!" | ",") {
+                break;
+            }
+            roots.push(word.clone());
+            index += 1;
+        }
+    } else {
+        // fd: the first positional argument is the pattern and the rest are paths.
+        const VALUE_FLAGS: &[&str] = &[
+            "-e",
+            "--extension",
+            "-t",
+            "--type",
+            "-E",
+            "--exclude",
+            "-d",
+            "--max-depth",
+            "--min-depth",
+            "--exact-depth",
+            "-j",
+            "--threads",
+            "-S",
+            "--size",
+            "--changed-within",
+            "--changed-before",
+            "-o",
+            "--owner",
+            "--ignore-file",
+            "-c",
+            "--color",
+            "--max-results",
+            "--format",
+            "--path-separator",
+            "--max-buffer-time",
+            "--and",
+        ];
+        let mut positional = 0;
+        while let Some(word) = words.get(index) {
+            let text = word.text.as_str();
+            if matches!(text, "-x" | "--exec" | "-X" | "--exec-batch") {
+                break;
+            }
+            if matches!(text, "--search-path" | "--base-directory") {
+                roots.extend(words.get(index + 1).cloned());
+                index += 2;
+                continue;
+            }
+            if let Some(path) = text
+                .strip_prefix("--search-path=")
+                .or_else(|| text.strip_prefix("--base-directory="))
+            {
+                roots.push(Word {
+                    text: path.to_owned(),
+                    ..word.clone()
+                });
+            } else if text.starts_with('-') {
+                index += usize::from(VALUE_FLAGS.contains(&text));
+            } else {
+                if positional > 0 {
+                    roots.push(word.clone());
+                }
+                positional += 1;
+            }
+            index += 1;
+        }
+    }
+    if roots.is_empty() {
+        roots.push(Word {
+            text: ".".to_owned(),
+            ..Word::default()
+        });
+    }
+    let unknown = words.iter().any(|word| word.text == "-files0-from");
+    (roots, unknown)
+}
+
 /// Whether a `find`'s name filters all select ordinary source or text files (`-name '*.md'`), so
-/// it cannot reach credentials. No filter at all means it can.
+/// it cannot reach credentials. No filter at all means it can, and so does an operator, which can
+/// negate a filter or offer an alternative to it (`! -name '*.md'`, `-name '*.md' -o -true`).
 fn only_ordinary_names(words: &[Word]) -> bool {
     const ORDINARY: &[&str] = &[
         "md", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "h",
         "cc", "cpp", "hpp", "rb", "php", "swift", "txt", "html", "css", "scss", "svg", "png",
     ];
-    let filters: Vec<&str> = words
+    if words.iter().any(|word| {
+        matches!(
+            word.text.as_str(),
+            "!" | "-not" | "-o" | "-or" | "," | "(" | ")" | "-files0-from"
+        )
+    }) {
+        return false;
+    }
+    let filters: Vec<&Word> = words
         .windows(2)
         .filter(|pair| {
             matches!(
@@ -1757,13 +1909,18 @@ fn only_ordinary_names(words: &[Word]) -> bool {
                 "-name" | "-iname" | "-path" | "-ipath"
             )
         })
-        .map(|pair| pair[1].text.as_str())
+        .map(|pair| &pair[1])
         .collect();
     !filters.is_empty()
         && filters.iter().all(|filter| {
-            filter.rsplit_once('.').is_some_and(|(stem, extension)| {
-                !stem.is_empty() && ORDINARY.contains(&extension.to_ascii_lowercase().as_str())
-            })
+            !filter.dynamic
+                && filter
+                    .text
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, extension)| {
+                        !stem.is_empty()
+                            && ORDINARY.contains(&extension.to_ascii_lowercase().as_str())
+                    })
         })
 }
 

@@ -147,6 +147,7 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | (f) Reset exposure by deleting the session's state | Only the sandbox prevents it (AS1); the guard documents the state directory to deny |
 | (g) Widen the guard through the repository's `.sanitaire/guard.toml` | Only narrowing settings are read from a repository |
 | (h) Disguise a URL so the guard sees an allowlisted or local host (`https://evil.example\@docs.rs/`) | A host URL parsers could disagree about (a backslash, whitespace, a control character, more than one `@`) is unknown: untrusted, not allowlisted, never local |
+| (i) Name a path or command in a form the shell expands and the parser does not (`{git,push}`, `~/.ssh/(id_rsa\|x)`, `~/.[[:alpha:]]ws/*`, `find -L ~ -exec cat {} +`, `~/.AWS/credentials` on a case-insensitive file system) | Brace expansions, zsh globs and ksh extended globs become `*`, a computed command name is opaque, globs are matched with POSIX classes and without regard to case, paths are compared without regard to case, a `find` reads its starting points after its options and counts only name filters before its action and without operators, and a write to a path the guard cannot resolve could be a control file |
 
 ## 8. Residual risks
 
@@ -162,3 +163,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 
 - v0.1 (2026-11-14): initial model.
 - v0.1.1 (2026-11-15): AT6, attacks on `sanitaire guard` (ADR-0013).
+- v0.1.2 (2026-11-15): AT6 (i), shell expansions and case-insensitive file systems.
