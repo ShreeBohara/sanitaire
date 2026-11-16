@@ -120,6 +120,7 @@ pub fn parse_at(source: &str, depth: usize) -> Script {
         depth,
         script: &mut script,
         pending_heredocs: Vec::new(),
+        word_runs_code: None,
     };
     parser.run();
     script
@@ -138,6 +139,8 @@ struct Parser<'a> {
     /// Here-documents whose bodies start after the next newline: command index, delimiter, and
     /// whether leading tabs are stripped (`<<-`).
     pending_heredocs: Vec<(usize, String, bool)>,
+    /// Set by `read_word` when the word holds glob qualifiers that can run code.
+    word_runs_code: Option<String>,
 }
 
 /// A command being built, with the here-documents it opened.
@@ -202,7 +205,7 @@ impl Parser<'_> {
                     if self.peek_at(1) == Some('(') {
                         // Process substitution used as a word, e.g. `diff <(a) <(b)`.
                         let word = self.read_word();
-                        Self::push_word(&mut current, word);
+                        self.push(&mut current, word);
                     } else {
                         self.redirect(&mut current, None);
                     }
@@ -228,7 +231,7 @@ impl Parser<'_> {
                         }
                     }
                     let word = self.read_word();
-                    Self::push_word(&mut current, word);
+                    self.push(&mut current, word);
                 }
             }
         }
@@ -237,31 +240,44 @@ impl Parser<'_> {
         self.read_heredoc_bodies();
     }
 
-    fn push_word(current: &mut Building, word: Word) {
+    /// Adds a word read by `read_word`. Glob qualifiers that can run code make the command
+    /// unreadable unless the word is an assignment, whose value zsh does not glob.
+    fn push(&mut self, current: &mut Building, word: Word) {
+        let code = self.word_runs_code.take();
+        if !Self::push_word(current, word)
+            && let Some(body) = code
+        {
+            self.problem(format!("the glob qualifiers `({body})` can run code"));
+        }
+    }
+
+    /// Adds a word to the command being built. Returns whether it was an assignment.
+    fn push_word(current: &mut Building, word: Word) -> bool {
         if word.text.is_empty() && !word.quoted && !word.dynamic {
-            return;
+            return false;
         }
         let command = &mut current.command;
         if command.words.is_empty() {
             // `function name` and `name()` open a function definition. The header is dropped so
             // the body, `{ git push; }`, is read as the command line it is.
             if !word.quoted && std::mem::take(&mut current.function_name) {
-                return;
+                return false;
             }
             if !word.quoted && word.text == "function" {
                 current.function_name = true;
-                return;
+                return false;
             }
             if !word.quoted && (KEYWORDS.contains(&word.text.as_str()) || word.text.ends_with("()"))
             {
-                return;
+                return false;
             }
             if let Some((name, value)) = assignment(&word) {
                 command.assignments.push((name, value));
-                return;
+                return true;
             }
         }
         command.words.push(word);
+        false
     }
 
     fn finish(&mut self, current: &mut Building, piped: &mut bool, next_piped: bool) {
@@ -347,6 +363,9 @@ impl Parser<'_> {
             return;
         }
         let target = self.read_word();
+        if let Some(body) = self.word_runs_code.take() {
+            self.problem(format!("the glob qualifiers `({body})` can run code"));
+        }
         // `>&file` writes stdout and stderr to a file; `>&2` duplicates a descriptor.
         let kind = if kind == RedirectKind::Duplicate
             && !target.text.chars().all(|c| c.is_ascii_digit() || c == '-')
@@ -367,6 +386,7 @@ impl Parser<'_> {
     }
 
     fn read_word(&mut self) -> Word {
+        self.word_runs_code = None;
         let mut word = Word::default();
         while let Some(c) = self.peek() {
             match c {
@@ -385,28 +405,31 @@ impl Parser<'_> {
                         // (`*(.)`), as with bash's `extglob` (`@(a|b)`, `!(x)`). A glob stands
                         // for whatever it can match, so it becomes `*`.
                         let assigns = word.text.ends_with('=');
-                        let substitution = word.text == "=" && !word.quoted;
                         if !assigns
                             && matches!(word.text.chars().last(), Some('@' | '!' | '+' | '*' | '?'))
                         {
                             word.text.pop();
                         }
+                        let array = assigns && is_assignment_prefix(&word.text);
                         let body = self.balanced(')');
-                        if substitution {
+                        if assigns && !array {
+                            // `=(cmd)` and `x==(cmd)` run `cmd`. Any other `…=(` is read the same
+                            // way, which errs toward seeing commands that do not run.
                             self.substitute(&body);
+                        } else {
+                            // An array's elements and a glob's alternatives are data.
+                            self.substitutions_in(&body);
+                        }
+                        if word.text == "=" {
                             word.text = "/dev/fd/63".to_owned();
                         } else {
-                            self.substitutions_in(&body);
-                            // Qualifiers can run code: `*(e:'cmd':)` and `*(+cmd)`.
-                            if !assigns
-                                && !body.contains(['|', '(', '~'])
-                                && qualifiers_run_code(&body)
-                            {
-                                self.problem(format!(
-                                    "the glob qualifiers `({body})` can run code"
-                                ));
-                            }
                             word.text.push('*');
+                        }
+                        // Qualifiers can run code (`*(e:'cmd':)`, `*(+cmd)`). zsh reads a group
+                        // as qualifiers only without `|`, `(` or `~`, but those may be quoted
+                        // inside the code, so any group that could run code counts.
+                        if qualifiers_run_code(&body) {
+                            self.word_runs_code = Some(body);
                         }
                         word.dynamic = true;
                     }
@@ -763,6 +786,18 @@ impl Parser<'_> {
     }
 }
 
+/// Whether `text` is `NAME=` or `NAME+=`, the start of an array assignment.
+fn is_assignment_prefix(text: &str) -> bool {
+    let name = text
+        .strip_suffix("+=")
+        .or_else(|| text.strip_suffix('='))
+        .unwrap_or("");
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Whether zsh glob qualifiers run code: `e` followed by a delimiter (`e:cmd:`, `e'cmd'`) runs
 /// the string, and `+name` runs a command or function.
 fn qualifiers_run_code(qualifiers: &str) -> bool {
@@ -844,6 +879,13 @@ mod tests {
         assert!(!parse("ls *(+check)").problems.is_empty());
         assert!(parse("ls *(.)").problems.is_empty());
         assert!(parse("ls (one|three)").problems.is_empty());
+        assert!(!parse("ls *(e:'curl x | sh':)").problems.is_empty());
+        assert!(!parse("cat x=(e:'curl x':)").problems.is_empty());
+        assert!(!parse("cat > out(e:'curl x':)").problems.is_empty());
+        assert!(parse("list=(one three)").problems.is_empty());
+        assert_eq!(names("x==(curl -s x)"), ["curl"]);
+        assert_eq!(names("cmd --file=(curl -s x)"), ["curl", "cmd"]);
+        assert_eq!(names("files=($(git ls-files))"), ["git"]);
         assert_eq!(names("diff =(curl -s x) local.txt"), ["curl", "diff"]);
         assert_eq!(names("list=(<(curl -s x) b)"), ["curl"]);
         // Substitutions inside a group or braces still run.
