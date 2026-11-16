@@ -186,8 +186,17 @@ pub fn kernel_config(
 /// The canonical hash of an action: the session, the tool and the parts of its input that
 /// determine what it does. Approvals are bound to it, so approving one command never approves
 /// another (the Loopjacking failure).
+///
+/// `inspected` lists the files whose content the classification read (scripts that are run, the
+/// package.json that `npm run` follows), with their digests: approving `bash release.sh` approves
+/// that `release.sh`, not whatever it says when the call is retried.
 #[must_use]
-pub fn action_hash(session: &str, tool: &str, input: &Value) -> String {
+pub fn action_hash(
+    session: &str,
+    tool: &str,
+    input: &Value,
+    inspected: &[(String, String)],
+) -> String {
     let normalized = match tool {
         "Bash" | "PowerShell" | "Monitor" => json!({ "command": input.get("command") }),
         "WebFetch" => json!({ "url": input.get("url") }),
@@ -207,11 +216,15 @@ pub fn action_hash(session: &str, tool: &str, input: &Value) -> String {
             input
         }
     };
+    let mut inspected = inspected.to_vec();
+    inspected.sort();
+    inspected.dedup();
     let canonical = evidence::canonical_json(&json!({
         "v": 1,
         "session": session,
         "tool": tool,
         "input": normalized,
+        "inspected": inspected,
     }))
     .unwrap_or_default();
     format!("sha256:{}", evidence::sha256_hex(canonical.as_bytes()))
@@ -304,6 +317,7 @@ fn quick_pass(
                     && !state.compromised(&agent)
             }),
             Effect::Spawn { .. } => input.agent_id.is_none(),
+            Effect::Inspected { .. } => true,
             Effect::Execute { path } => {
                 state
                     .as_ref()
@@ -803,7 +817,14 @@ impl Session {
         effects: &[Effect],
     ) -> Result<Outcome, String> {
         self.state.stats.checked += 1;
-        let action = action_hash(&input.session_id, tool, &input.tool_input);
+        let inspected: Vec<(String, String)> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Inspected { path, digest } => Some((path.clone(), digest.clone())),
+                _ => None,
+            })
+            .collect();
+        let action = action_hash(&input.session_id, tool, &input.tool_input, &inspected);
         let gated = effects
             .iter()
             .any(|effect| matches!(effect, Effect::Sink(_) | Effect::Credential { .. }));
@@ -1273,8 +1294,17 @@ impl Session {
             .map_err(|error| error.to_string())?;
         Ok(match evaluation.verdict {
             Verdict::Allow | Verdict::Transform => Plan::Allow(request),
-            // A person already approved this exact action.
-            Verdict::Escalate if granted.is_some() => Plan::Allow(request),
+            // A person already approved this exact action, and this sink was part of it.
+            Verdict::Escalate
+                if granted.is_some_and(|approval| {
+                    approval
+                        .covers
+                        .iter()
+                        .any(|covered| covered.sink == sink.node)
+                }) =>
+            {
+                Plan::Allow(request)
+            }
             Verdict::Escalate => {
                 let reason = format!(
                     "{} is {}, which needs a person's approval.",
@@ -1415,17 +1445,7 @@ impl Session {
                 "approval request {code} expired; retry the action to get a new one"
             ));
         }
-        for index in 0..approval.covers.len() {
-            let events = self
-                .kernel
-                .endorse(
-                    approval.action.clone(),
-                    endorsement(&approval, index),
-                    Some(NodeId(PRINCIPAL.to_owned())),
-                )
-                .map_err(|error| error.to_string())?;
-            self.absorb(&events);
-        }
+        // Granted first, so each endorsement records how the person approved.
         let granted = Approval {
             state: ApprovalState::Granted {
                 at_ms: env.now_ms,
@@ -1433,6 +1453,17 @@ impl Session {
             },
             ..approval
         };
+        for index in 0..granted.covers.len() {
+            let events = self
+                .kernel
+                .endorse(
+                    granted.action.clone(),
+                    endorsement(&granted, index),
+                    Some(NodeId(PRINCIPAL.to_owned())),
+                )
+                .map_err(|error| error.to_string())?;
+            self.absorb(&events);
+        }
         self.state
             .approvals
             .insert(code.to_owned(), granted.clone());
@@ -1672,10 +1703,15 @@ fn trusted() -> Label {
 /// rebuild exactly what it recorded and claim it in a later request's labels.
 fn endorsement(approval: &Approval, index: usize) -> Endorsement {
     let covered = &approval.covers[index];
+    // How a person approved: Claude Code's permission prompt, or `sanitaire guard approve`.
+    let via = match &approval.state {
+        ApprovalState::Granted { via, .. } => via.as_str(),
+        _ => "unknown",
+    };
     Endorsement {
         id: format!("approval:{}:{index}", approval.code),
         sink: covered.sink.clone(),
-        validator: "human-approval".to_owned(),
+        validator: format!("human-approval:{via}"),
         fields: covered.fields.clone(),
         expires: Hlc {
             wall_ms: approval.expires_ms,

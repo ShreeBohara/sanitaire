@@ -167,6 +167,15 @@ pub enum Effect {
         /// Absolute path.
         path: String,
     },
+    /// A file whose content the classification read: a script that is run, or the package.json
+    /// that `npm run` follows. Its digest is part of the action's hash, so an approval for
+    /// `bash release.sh` does not carry over to a changed `release.sh`.
+    Inspected {
+        /// Absolute path.
+        path: String,
+        /// SHA-256 of the content, in hex.
+        digest: String,
+    },
     /// Stores untrusted content at a path: a download or a clone.
     Taint {
         /// Absolute path of a file or directory.
@@ -713,10 +722,14 @@ fn run_file(
     effects.push(Effect::Execute {
         path: path.to_owned(),
     });
-    if let Some(text) = script_text(path)
-        && (shell || is_shell_script(path, &text))
-    {
-        shell_effects(&text, depth + 1, context, effects);
+    if let Some(text) = script_text(path) {
+        effects.push(Effect::Inspected {
+            path: path.to_owned(),
+            digest: sanitaire_kernel::evidence::sha256_hex(text.as_bytes()),
+        });
+        if shell || is_shell_script(path, &text) {
+            shell_effects(&text, depth + 1, context, effects);
+        }
     }
 }
 
@@ -749,11 +762,42 @@ fn program_of(word: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether a word is `env`'s split-string option, whose value is split into a command line.
+fn is_split_string(word: &Word) -> bool {
+    word.text == "--split-string"
+        || word.text.starts_with("--split-string=")
+        || (word.text.starts_with("-S") && !word.text.starts_with("--"))
+}
+
+/// The position of `env`'s split-string option in `words` (which start with `env`), if it is
+/// one of env's own options. Only env's option region counts: in `env X=1 curl -S URL` the `-S`
+/// is curl's (show errors), and treating it as env's would hide the fetch.
+fn env_split_index(words: &[Word]) -> Option<usize> {
+    let mut index = 1;
+    while let Some(word) = words.get(index) {
+        let text = word.text.as_str();
+        if text == "--" || !text.starts_with('-') || text == "-" {
+            return None;
+        }
+        if is_split_string(word) {
+            return Some(index);
+        }
+        index += if matches!(text, "-u" | "--unset" | "-C" | "--chdir") {
+            2
+        } else {
+            1
+        };
+    }
+    None
+}
+
 /// Strips wrappers that run another command (`sudo`, `env`, `nohup`, `xargs`, `npx` …) and
-/// returns the command that really runs, with assignments made by `env`.
-fn unwrap(words: &[Word]) -> (Vec<Word>, Vec<(String, Word)>) {
+/// returns the command that really runs, with assignments made by `env`, and whether `xargs`
+/// feeds it arguments from its input. `env -S` is left in place for the caller to split.
+fn unwrap(words: &[Word]) -> (Vec<Word>, Vec<(String, Word)>, bool) {
     let mut words = words.to_vec();
     let mut assignments = Vec::new();
+    let mut fed = false;
     while let Some(first) = words.first() {
         let program = program_of(&first.text);
         // How many leading words the wrapper consumes, given its flags with values.
@@ -803,8 +847,9 @@ fn unwrap(words: &[Word]) -> (Vec<Word>, Vec<(String, Word)>) {
                     "--max-procs",
                 ],
             ),
+            "env" if env_split_index(&words).is_some() => 0,
             "env" => {
-                let mut index = skip(&words, &["-u", "-C", "-S", "--unset", "--chdir"]);
+                let mut index = skip(&words, &["-u", "-C", "--unset", "--chdir"]);
                 while let Some(word) = words.get(index) {
                     match word.text.split_once('=') {
                         Some((name, value)) if !name.is_empty() && !name.contains('/') => {
@@ -845,9 +890,185 @@ fn unwrap(words: &[Word]) -> (Vec<Word>, Vec<(String, Word)>) {
         if consumed == 0 || consumed >= words.len() {
             break;
         }
+        fed |= program == "xargs";
         words.drain(..consumed);
     }
-    (words, assignments)
+    (words, assignments, fed)
+}
+
+/// Guard subcommands that change what agents may do, and attempts to hide that a command runs
+/// inside Claude Code. No agent may do either.
+fn guard_command(words: &[Word]) -> bool {
+    let changes = |tokens: &[&str], index: usize| match tokens.get(index) {
+        Some(&("approve" | "release" | "install" | "uninstall")) => true,
+        Some(&"taint") => tokens[index..].contains(&"--clear"),
+        _ => false,
+    };
+    let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    // As separate words, whatever runs them: a renamed copy of the binary, or a wrapper that
+    // drives it through a terminal (`script`, `unbuffer`).
+    if texts
+        .iter()
+        .enumerate()
+        .any(|(index, text)| index >= 1 && *text == "guard" && changes(&texts, index + 1))
+    {
+        return true;
+    }
+    // `env -u CLAUDECODE …`, `unset CLAUDECODE`: the guard's commands refuse to run inside a
+    // Claude Code session, which they recognize by that variable.
+    if texts.windows(2).any(|pair| {
+        matches!(pair[0], "-u" | "--unset" | "unset") && pair[1].starts_with("CLAUDECODE")
+    }) || texts
+        .iter()
+        .any(|text| text.starts_with("--unset=CLAUDECODE"))
+    {
+        return true;
+    }
+    // Inside one word, as in `expect -c 'spawn sanitaire guard approve 1a2b-3c4d'`: the program
+    // before `guard` must be the guard or a path, or what follows must look like an approval code,
+    // so a commit message that mentions the command is not mistaken for running it.
+    let code_like = |token: &str| {
+        token.len() == 9
+            && token.as_bytes()[4] == b'-'
+            && token
+                .chars()
+                .filter(|c| *c != '-')
+                .all(|c| c.is_ascii_hexdigit())
+    };
+    texts.iter().any(|text| {
+        let tokens: Vec<&str> = text
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ';' | '"' | '\'' | '(' | ')' | '{' | '}' | '`' | '&' | '|'
+                    )
+            })
+            .filter(|token| !token.is_empty())
+            .collect();
+        tokens.iter().enumerate().any(|(index, token)| {
+            index >= 1
+                && *token == "guard"
+                && changes(&tokens, index + 1)
+                && (program_of(tokens[index - 1]) == "sanitaire"
+                    || tokens[index - 1].contains('/')
+                    || tokens.get(index + 2).is_some_and(|next| code_like(next)))
+        })
+    })
+}
+
+/// Variables that make another program run code: preloaded libraries, shell startup files, and
+/// the commands git runs for ssh, credentials, editors and pagers.
+fn injects_code(name: &str, value: &Word) -> bool {
+    let harmless = matches!(
+        value.text.trim(),
+        "" | "cat" | "less" | "more" | "head" | "tail" | "true" | "false" | ":"
+    ) && !value.dynamic;
+    match name {
+        "LD_PRELOAD"
+        | "DYLD_INSERT_LIBRARIES"
+        | "BASH_ENV"
+        | "ENV"
+        | "PROMPT_COMMAND"
+        | "GIT_SSH_COMMAND"
+        | "GIT_SSH"
+        | "GIT_ASKPASS"
+        | "SSH_ASKPASS"
+        | "GIT_EXTERNAL_DIFF"
+        | "GIT_PROXY_COMMAND"
+        | "GIT_CONFIG_PARAMETERS"
+        | "GIT_CONFIG_COUNT"
+        | "GIT_EXEC_PATH"
+        | "PERL5OPT"
+        | "RUBYOPT" => true,
+        "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER" | "PAGER" | "EDITOR" | "VISUAL" => {
+            !harmless
+        }
+        "NODE_OPTIONS" => [
+            "--require",
+            "-r ",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+        ]
+        .iter()
+        .any(|option| value.text.contains(option)),
+        _ => false,
+    }
+}
+
+/// Programs whose arguments `xargs` may build from its input without hiding anything the guard
+/// tracks: formatters, linters and file housekeeping.
+const XARGS_SAFE: &[&str] = &[
+    "rm",
+    "rmdir",
+    "mkdir",
+    "touch",
+    "chmod",
+    "ls",
+    "stat",
+    "file",
+    "du",
+    "wc",
+    "echo",
+    "printf",
+    "basename",
+    "dirname",
+    "realpath",
+    "rustfmt",
+    "prettier",
+    "eslint",
+    "black",
+    "ruff",
+    "gofmt",
+    "goimports",
+    "clang-format",
+    "shellcheck",
+    "shfmt",
+    "dos2unix",
+    "md5sum",
+    "sha256sum",
+    "shasum",
+    "kill",
+];
+
+/// Programs that drive another program through a pseudo-terminal, or type into terminals and
+/// windows: they can answer prompts meant for a person.
+const TERMINAL_DRIVERS: &[&str] = &[
+    "script",
+    "expect",
+    "unbuffer",
+    "empty",
+    "pty",
+    "xdotool",
+    "ydotool",
+    "cliclick",
+    "osascript",
+];
+
+/// A credential that a glob or a substitution reads without naming it in full:
+/// `cat ~/.aws/cred*`, `cat $(ls ~/.ssh/id_*)`, `cat ~/.aws/*`.
+fn hidden_credential(places: &Places, word: &Word) -> Option<(String, &'static str)> {
+    if !word.dynamic && !word.text.contains(['*', '?', '[']) {
+        return None;
+    }
+    word.text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '(' | ')' | '`' | '$' | '{' | '}' | ';' | '|' | '=' | '<' | '>'
+                )
+        })
+        .filter(|token| token.contains('/') || token.starts_with('~') || token.starts_with('.'))
+        .find_map(|token| {
+            let literal = token.split(['*', '?', '[']).next().unwrap_or(token);
+            let path = places.resolve(literal)?;
+            paths::credential(places, &path)
+                .or_else(|| paths::credential_dir(places, &path))
+                .or_else(|| paths::credential_prefix(places, &path))
+                .map(|what| (path, what))
+        })
 }
 
 /// Positional arguments, skipping flags and the values of `value_flags`.
@@ -1046,8 +1267,22 @@ fn command_effects(
     context: &Context<'_>,
     effects: &mut Vec<Effect>,
 ) {
-    let (argv, env_assignments) = unwrap(&command.words);
+    let (argv, env_assignments, fed) = unwrap(&command.words);
     redirect_effects(command, context, effects);
+    if guard_command(&command.words) {
+        effects.push(guard_self(&shorten(source), "sanitaire guard"));
+    }
+    for (name, value) in command.assignments.iter().chain(&env_assignments) {
+        if name == "CLAUDECODE" {
+            effects.push(guard_self(&shorten(source), "CLAUDECODE"));
+        }
+        if injects_code(name, value) {
+            effects.push(opaque(
+                source,
+                &format!("{name} makes a program run other code"),
+            ));
+        }
+    }
     for word in command
         .words
         .iter()
@@ -1069,6 +1304,30 @@ fn command_effects(
     }
     let program = program_of(&first.text);
     let args: Vec<&str> = argv[1..].iter().map(|word| word.text.as_str()).collect();
+    if fed && !XARGS_SAFE.contains(&program.as_str()) {
+        effects.push(opaque(
+            source,
+            "xargs builds the command line from its input",
+        ));
+    }
+    if TERMINAL_DRIVERS.contains(&program.as_str())
+        || (program == "tmux"
+            && args
+                .iter()
+                .any(|arg| matches!(*arg, "send-keys" | "send" | "paste-buffer")))
+        || (program == "screen" && args.contains(&"stuff"))
+        || (program == "socat"
+            && args.iter().any(|arg| {
+                let lower = arg.to_ascii_lowercase();
+                lower.contains("pty") || lower.starts_with("exec:") || lower.starts_with("system:")
+            }))
+    {
+        effects.push(opaque(
+            source,
+            &format!("{program} drives a terminal or the keyboard"),
+        ));
+        return;
+    }
     // `./release.sh`, `scripts/deploy`: a file run directly.
     if first.text.contains('/')
         && let Some(path) = context.places.resolve(&first.text)
@@ -1106,6 +1365,16 @@ fn command_effects(
                 node: format!("credential://file{path}"),
                 detail: format!("{what} ({path})"),
             });
+        }
+    }
+    if reader {
+        for word in &argv[1..] {
+            if let Some((path, what)) = hidden_credential(context.places, word) {
+                effects.push(Effect::Credential {
+                    node: format!("credential://file{path}"),
+                    detail: format!("{what} ({path})"),
+                });
+            }
         }
     }
 
@@ -1176,7 +1445,11 @@ fn command_effects(
                 effects.push(Effect::ReadFile { path });
             }
         }
-        "git" => git(&args, &summary, context, effects, &sink),
+        "git" => git(&args, source, &summary, context, effects, &sink),
+        "env" if env_split_index(&argv).is_some() => {
+            split_string(&argv, command, source, context, effects);
+        }
+        "find" | "fd" | "fdfind" => find_exec(&program, &argv, command, source, context, effects),
         "gh" => gh(&args, &summary, context, effects, &sink),
         "curl" | "wget" | "http" | "https" | "xh" | "xhs" | "aria2c" => {
             fetcher(&program, &args, &argv, secret.clone(), context, effects);
@@ -1262,19 +1535,6 @@ fn command_effects(
                 write_path(path, "dd", context, effects);
             }
         }
-        "sanitaire" => {
-            let positional = positionals(&args, &[]);
-            if positional.first() == Some(&"guard")
-                && positional.get(1).is_some_and(|sub| {
-                    !matches!(
-                        *sub,
-                        "status" | "log" | "verify" | "doctor" | "help" | "hook"
-                    )
-                })
-            {
-                effects.push(guard_self(&summary, &summary));
-            }
-        }
         "security"
             if args
                 .first()
@@ -1356,7 +1616,274 @@ fn shell_command(
     }
 }
 
+/// `env -S 'cmd args'` splits its value into a command line and runs it.
+fn split_string(
+    argv: &[Word],
+    command: &Command,
+    source: &str,
+    context: &Context<'_>,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(index) = env_split_index(argv) else {
+        return;
+    };
+    let option = &argv[index];
+    let (value, rest) = if option.text == "-S" || option.text == "--split-string" {
+        (argv.get(index + 1), index + 2)
+    } else {
+        (Some(option), index + 1)
+    };
+    let Some(value) = value.filter(|value| !value.dynamic) else {
+        effects.push(opaque(
+            source,
+            "env -S runs a command line computed at run time",
+        ));
+        return;
+    };
+    let text = value
+        .text
+        .strip_prefix("--split-string=")
+        .or_else(|| {
+            value
+                .text
+                .strip_prefix("-S")
+                .filter(|rest| !rest.is_empty())
+        })
+        .unwrap_or(&value.text);
+    let rest: Vec<&str> = argv
+        .get(rest..)
+        .unwrap_or_default()
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect();
+    shell_effects(
+        &format!("{text} {}", rest.join(" ")),
+        command.depth + 1,
+        context,
+        effects,
+    );
+}
+
+/// `find … -exec CMD … ;` and `fd … -x CMD` run a command for each file they find. The command is
+/// classified like any other, with `{}` standing for a file only known at run time. A reading
+/// command run over files under a credential directory reads credentials.
+fn find_exec(
+    program: &str,
+    argv: &[Word],
+    command: &Command,
+    source: &str,
+    context: &Context<'_>,
+    effects: &mut Vec<Effect>,
+) {
+    let words = &argv[1..];
+    let roots: Vec<&Word> = words
+        .iter()
+        .take_while(|word| !word.text.starts_with('-') && word.text != "(" && word.text != "!")
+        .collect();
+    let execs: &[&str] = if program == "find" {
+        &["-exec", "-execdir", "-ok", "-okdir"]
+    } else {
+        &["-x", "--exec", "-X", "--exec-batch"]
+    };
+    let mut index = 0;
+    while index < words.len() {
+        if !execs.contains(&words[index].text.as_str()) {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let end = words[start..]
+            .iter()
+            .position(|word| word.text == ";" || word.text == "+")
+            .map_or(words.len(), |offset| start + offset);
+        let inner: Vec<Word> = words[start..end]
+            .iter()
+            .map(|word| Word {
+                dynamic: word.dynamic || word.text.contains("{}"),
+                ..word.clone()
+            })
+            .collect();
+        if let Some(first) = inner.first() {
+            let reads = READERS.contains(&program_of(&first.text).as_str());
+            let nested = Command {
+                words: inner,
+                depth: command.depth + 1,
+                ..Command::default()
+            };
+            command_effects(&nested, source, context, effects);
+            if reads {
+                for root in &roots {
+                    if let Some(path) = context.places.resolve(&root.text)
+                        && let Some(what) = paths::credential(context.places, &path)
+                            .or_else(|| paths::credential_dir(context.places, &path))
+                    {
+                        effects.push(Effect::Credential {
+                            node: format!("credential://file{path}"),
+                            detail: format!("{what} ({path})"),
+                        });
+                    }
+                }
+            }
+        }
+        index = end + 1;
+    }
+}
+
 type MakeSink<'a> = dyn Fn(SinkKind, String, Vec<Arg>) -> Effect + 'a;
+
+/// git's own subcommands. Anything else is an alias or a `git-<name>` program on the path.
+const GIT_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "backfill",
+    "bisect",
+    "blame",
+    "branch",
+    "bugreport",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "citool",
+    "clean",
+    "clone",
+    "column",
+    "commit",
+    "commit-graph",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "describe",
+    "diagnose",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "fmt-merge-msg",
+    "for-each-ref",
+    "for-each-repo",
+    "format-patch",
+    "fsck",
+    "gc",
+    "get-tar-commit-id",
+    "grep",
+    "gui",
+    "hash-object",
+    "help",
+    "hook",
+    "index-pack",
+    "init",
+    "instaweb",
+    "interpret-trailers",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "multi-pack-index",
+    "mv",
+    "name-rev",
+    "notes",
+    "p4",
+    "pack-objects",
+    "pack-refs",
+    "prune",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "replay",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "send-email",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "stripspace",
+    "submodule",
+    "svn",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+/// git configuration keys whose values git runs as commands, or that redirect where it sends
+/// data.
+fn runs_code(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("alias.")
+        || key.starts_with("credential.")
+        || key.starts_with("filter.")
+        || key.starts_with("pager.")
+        || key.starts_with("url.")
+        || key.ends_with(".textconv")
+        || key.ends_with(".program")
+        || key.ends_with(".receivepack")
+        || key.ends_with(".uploadpack")
+        || key.ends_with(".pushurl")
+        || matches!(
+            key.as_str(),
+            "core.sshcommand"
+                | "core.pager"
+                | "core.editor"
+                | "core.fsmonitor"
+                | "core.hookspath"
+                | "core.askpass"
+                | "core.gitproxy"
+                | "diff.external"
+                | "sequence.editor"
+                | "uploadpack.packobjectshook"
+        )
+}
 
 const PROTECTED_BRANCHES: &[&str] = &[
     "main",
@@ -1370,6 +1897,7 @@ const PROTECTED_BRANCHES: &[&str] = &[
 
 fn git(
     args: &[&str],
+    source: &str,
     summary: &str,
     context: &Context<'_>,
     effects: &mut Vec<Effect>,
@@ -1382,12 +1910,80 @@ fn git(
     let Some(subcommand) = positional.first() else {
         return;
     };
+    // `-c alias.x='!sh -c …'`, `-c core.sshCommand=…`: configuration that makes git run code.
+    let global: Vec<&str> = args
+        .iter()
+        .take_while(|arg| *arg != subcommand)
+        .copied()
+        .collect();
+    let injected = global.windows(2).any(|pair| {
+        pair[0] == "-c" && runs_code(pair[1].split_once('=').map_or(pair[1], |(key, _)| key))
+    }) || global
+        .iter()
+        .any(|arg| arg.starts_with("--config-env") || arg.starts_with("--exec-path="));
+    if injected {
+        effects.push(opaque(
+            source,
+            "git configuration on the command line runs code",
+        ));
+    }
+    if !GIT_SUBCOMMANDS.contains(subcommand) {
+        effects.push(opaque(
+            source,
+            &format!("git {subcommand} is an alias or another program"),
+        ));
+        return;
+    }
     let rest: Vec<&str> = args
         .iter()
         .skip_while(|arg| *arg != subcommand)
         .skip(1)
         .copied()
         .collect();
+    let first = positionals(&rest, &[]).first().copied().unwrap_or_default();
+    match *subcommand {
+        "send-email" => {
+            effects.push(sink(
+                SinkKind::Upload,
+                "tool://egress/upload".to_owned(),
+                vec![arg("destination", "email", false)],
+            ));
+            return;
+        }
+        "lfs" | "svn" | "p4" if matches!(first, "push" | "dcommit" | "submit") => {
+            effects.push(sink(
+                SinkKind::GitPush,
+                "tool://git/push".to_owned(),
+                vec![
+                    arg("remote", summary, false),
+                    arg("refspec", summary, false),
+                ],
+            ));
+            return;
+        }
+        "hook" if first == "run" => {
+            effects.push(opaque(source, "git hook run runs the repository's hooks"));
+            return;
+        }
+        "config"
+            if !rest.iter().any(|arg| {
+                matches!(
+                    *arg,
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "get" | "list"
+                )
+            }) && positionals(&rest, &["--file", "-f", "--blob"])
+                .first()
+                .is_some_and(|key| runs_code(key)) =>
+        {
+            effects.push(sink(
+                SinkKind::ControlFile,
+                "tool://control-file".to_owned(),
+                vec![arg("path", ".git/config", false)],
+            ));
+            return;
+        }
+        _ => {}
+    }
     match *subcommand {
         "push" => {
             let targets = positionals(
@@ -1747,12 +2343,16 @@ fn fetcher(
     let urls: Vec<&str> = positional
         .iter()
         .copied()
+        // Every positional argument of curl and wget is a URL. Whether its host can be
+        // determined does not decide that: an ambiguous one names an unknown host.
         .filter(|candidate| {
             candidate.contains("://")
                 || (candidate.contains('.')
                     && !candidate.contains('=')
-                    && net::host_of(candidate).is_some()
-                    && !matches!(*candidate, "GET" | "POST"))
+                    && !matches!(
+                        candidate.to_ascii_uppercase().as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+                    ))
         })
         .collect();
     let _ = argv;
@@ -1956,16 +2556,22 @@ fn package_manager(
         ));
         return;
     }
-    // `npm run release`: classify the script it runs.
+    // `npm run release`: classify the script it runs, and bind approvals to the manifest.
     if command.depth < 3
-        && let Some(script) = package_script(program, &positional, context)
+        && let Some((script, path, digest)) = package_script(program, &positional, context)
     {
+        effects.push(Effect::Inspected { path, digest });
         shell_effects(&script, command.depth + 1, context, effects);
     }
 }
 
-/// The text of the package.json script that `npm run X`, `pnpm X`, `yarn X` or `bun run X` runs.
-fn package_script(program: &str, positional: &[&str], context: &Context<'_>) -> Option<String> {
+/// The package.json script that `npm run X`, `pnpm X`, `yarn X` or `bun run X` runs, with the
+/// manifest's path and digest.
+fn package_script(
+    program: &str,
+    positional: &[&str],
+    context: &Context<'_>,
+) -> Option<(String, String, String)> {
     let name = match (program, positional) {
         ("npm" | "pnpm" | "bun" | "yarn", ["run" | "run-script", name, ..]) => *name,
         ("pnpm" | "yarn", [name, ..])
@@ -1997,9 +2603,15 @@ fn package_script(program: &str, positional: &[&str], context: &Context<'_>) -> 
         }
         _ => return None,
     };
-    let manifest = std::fs::read_to_string(format!("{}/package.json", context.places.cwd)).ok()?;
-    let manifest: Value = serde_json::from_str(&manifest).ok()?;
-    manifest["scripts"][name].as_str().map(str::to_owned)
+    let path = format!("{}/package.json", context.places.cwd);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let manifest: Value = serde_json::from_str(&text).ok()?;
+    let script = manifest["scripts"][name].as_str()?.to_owned();
+    Some((
+        script,
+        path,
+        sanitaire_kernel::evidence::sha256_hex(text.as_bytes()),
+    ))
 }
 
 /// Cloud and infrastructure CLIs: read-only verbs pass; credential printers obtain credentials;

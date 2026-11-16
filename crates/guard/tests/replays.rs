@@ -30,7 +30,8 @@ struct Replay {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Step {
-    /// A hook event, or `approve` / `release` for what a person runs in a terminal.
+    /// A hook event; `approve` / `release` for what a person runs in a terminal; `file` for a
+    /// file changing on disk.
     event: String,
     #[serde(default)]
     note: Option<String>,
@@ -138,6 +139,12 @@ fn run(path: &Path) {
             "release" => {
                 ops::release(&sandbox.env, session)
                     .unwrap_or_else(|error| panic!("{label}: {error}"));
+                ("continue".to_owned(), String::new())
+            }
+            // A file changes on disk between hook calls: `input` holds `path` and `content`.
+            "file" => {
+                let path = Path::new(&sandbox.project).join(step.input["path"].as_str().unwrap());
+                fs::write(path, step.input["content"].as_str().unwrap()).unwrap();
                 ("continue".to_owned(), String::new())
             }
             event => {

@@ -39,11 +39,13 @@ session before the person could answer.
   the call is *held*: a person is asked, and nothing is submitted. Calls no approval could allow
   (credentials, the guard's own state) are submitted at once, so T2 marks a session that reaches
   for them.
-- **Approvals are endorsements bound to the action's hash.** The hash covers the session, the tool
-  and the input fields that decide what the call does. A granted approval is recorded as an
+- **Approvals are endorsements bound to the action's hash.** The hash covers the session, the tool,
+  the input fields that decide what the call does, and the digests of the scripts and manifests the
+  classification read. A granted approval is recorded as an
   `endorsement_granted` event per held sink, with a short expiry, and the guard claims it once.
   Interactive sessions are asked in Claude Code's permission prompt. Unattended ones get a code
-  for `sanitaire guard approve`, which refuses to run without a terminal.
+  for `sanitaire guard approve`, which refuses to run inside a Claude Code session or without a
+  terminal. An escalation is allowed only for a sink the approval covered.
 - **Only the user's configuration widens.** The project's `.sanitaire/guard.toml` lives in the
   workspace, where an injected agent or a malicious clone can write it, so only its narrowing
   settings apply. The guard's own rules (agents never touch its state; destructive actions need a

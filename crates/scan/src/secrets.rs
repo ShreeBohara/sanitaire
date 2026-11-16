@@ -83,18 +83,22 @@ const MARKERS: &[&str] = &[
     "mongodb",
     "redis",
     "amqp",
-    "PGPASSWORD=",
-    "MYSQL_PWD=",
 ];
 
 /// Whether `text` might hold a secret a detector recognizes. False means it certainly holds none.
 fn may_hold_secret(text: &str) -> bool {
-    MARKERS.iter().any(|marker| text.contains(marker))
-        || text.to_ascii_lowercase().contains("--password")
-        // `-pS3cret`: a password glued to `-p`. A space after `-p` cannot match.
-        || text
+    if MARKERS.iter().any(|marker| text.contains(marker)) {
+        return true;
+    }
+    // The password detector ignores case, so its markers are compared in lowercase.
+    let lower = text.to_ascii_lowercase();
+    ["pgpassword=", "mysql_pwd=", "--password"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        // `-pS3cret`: a password glued to `-p` or `-P`. A space after it cannot match.
+        || lower
             .match_indices("-p")
-            .any(|(at, _)| text[at + 2..].chars().next().is_some_and(|c| !c.is_whitespace()))
+            .any(|(at, _)| lower[at + 2..].chars().next().is_some_and(|c| !c.is_whitespace()))
 }
 
 /// Every secret in `text`, in order of appearance. Values that are references rather than
@@ -168,6 +172,11 @@ mod tests {
             "PGPASSWORD=hunter2hunter psql".to_owned(),
             "mysql -pS3cretpw -h db".to_owned(),
             "--Password=hunter22".to_owned(),
+            // The password detector ignores case; so must the prefilter.
+            "pgpassword=hunter2hunter psql".to_owned(),
+            "MySQL_PWD=hunter2hunter mysql".to_owned(),
+            "mysql -PS3cretpw -h db".to_owned(),
+            "--PASSWORD hunter22".to_owned(),
         ];
         for sample in samples {
             let unfiltered: Vec<_> = super::DETECTORS

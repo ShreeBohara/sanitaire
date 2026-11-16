@@ -39,6 +39,7 @@ impl Sandbox {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sanitaire"));
         command
             .args(args)
+            .env_remove("CLAUDECODE")
             .env("SANITAIRE_HOME", &self.state)
             .env("HOME", &self.home)
             .env("CLAUDE_PROJECT_DIR", &self.project);
@@ -345,6 +346,15 @@ fn approving_requires_a_terminal() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("terminal"));
+    // From a Claude Code session's shell, it refuses before even asking.
+    let output = sandbox
+        .command(&["guard", "approve", approval])
+        .env("CLAUDECODE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Claude Code session"));
     // Still held.
     assert_eq!(sandbox.push("p2").0, 2);
 }

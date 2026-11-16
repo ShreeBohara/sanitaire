@@ -56,7 +56,7 @@ impl Places {
     }
 
     /// `path` relative to the home directory, if it is inside it.
-    fn in_home<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub(crate) fn in_home<'a>(&self, path: &'a str) -> Option<&'a str> {
         let home = self.home.as_deref()?;
         path.strip_prefix(home.trim_end_matches('/'))?
             .strip_prefix('/')
@@ -153,6 +153,39 @@ const HOME_CREDENTIALS: &[(&str, &str)] = &[
     ("Library/Application Support/com.vercel.cli", "Vercel token"),
     (".local/share/com.vercel.cli", "Vercel token"),
 ];
+
+/// Whether `path` is a directory that holds credential files, such as `~/.aws` or `~/.ssh`, or one
+/// that contains such a directory (but not the home directory itself). Used for globs and
+/// substitutions, which can read credentials without naming them: `cat ~/.aws/*`.
+#[must_use]
+pub fn credential_dir(places: &Places, path: &str) -> Option<&'static str> {
+    let relative = places
+        .in_home(path)
+        .filter(|relative| !relative.is_empty())?;
+    if relative == ".ssh" || under(".ssh", relative) {
+        return Some("SSH keys");
+    }
+    HOME_CREDENTIALS
+        .iter()
+        .find(|(entry, _)| under(entry, relative))
+        .map(|(_, what)| *what)
+}
+
+/// Whether some credential file's path starts with `path`: the literal part of a glob such as
+/// `~/.aws/cred*` or `~/.ssh/id_*`.
+#[must_use]
+pub fn credential_prefix(places: &Places, path: &str) -> Option<&'static str> {
+    let relative = places
+        .in_home(path)
+        .filter(|relative| !relative.is_empty())?;
+    if ".ssh/".starts_with(relative) || relative.starts_with(".ssh/") {
+        return Some("SSH keys");
+    }
+    HOME_CREDENTIALS
+        .iter()
+        .find(|(entry, _)| entry.starts_with(relative))
+        .map(|(_, what)| *what)
+}
 
 /// Recognizes credential files. Returns a short description of what the file holds.
 #[must_use]

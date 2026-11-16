@@ -279,8 +279,16 @@ fn status(env: &Env, session: Option<String>, limit: usize, json: bool) -> Resul
     Ok(())
 }
 
-/// Asks a person to confirm, refusing when standard input is not a terminal.
+/// Asks a person to confirm. Refuses inside a Claude Code session (its tools run with
+/// `CLAUDECODE` set) and when standard input is not a terminal. The hook already denies these
+/// commands to agents; this is the second line, for a command line the hook could not read. The
+/// sandbox, which keeps agents out of the state directory, is the boundary.
 fn confirm(question: &str) -> Result<bool> {
+    if std::env::var_os("CLAUDECODE").is_some() {
+        bail!(
+            "this runs inside a Claude Code session (CLAUDECODE is set); approve from a terminal you opened yourself"
+        );
+    }
     if !io::stdin().is_terminal() {
         bail!("this must be confirmed by a person at a terminal; standard input is not one");
     }

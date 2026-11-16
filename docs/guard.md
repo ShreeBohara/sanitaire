@@ -51,7 +51,7 @@ subagent) that made it becomes exposed:
 | MCP writes | MCP tools whose names say they change something (`create_`, `update_`, `send_`, SQL that writes) |
 | Control files | `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json`, `.github/workflows/`, git hooks, shell rc files, package caches |
 | Persistence | `crontab`, `launchctl load`, `systemctl enable` |
-| Opaque commands | `eval`, `bash -c "$X"`, `curl … \| sh`, `python -c`, a command name computed at run time, running a file written after an untrusted read |
+| Opaque commands | `eval`, `bash -c "$X"`, `curl … \| sh`, `python -c`, a command name computed at run time, running a file written after an untrusted read, `xargs` building a command line, programs that drive a terminal (`script`, `expect`, `tmux send-keys`), git configuration that runs code (`-c alias.*`, `GIT_SSH_COMMAND`), git subcommands that are aliases, `LD_PRELOAD` and similar |
 
 Three kinds of action are treated more strictly:
 
@@ -94,11 +94,16 @@ this call: …`. Claude Code calls it a hook error because the guard blocks with
 blocks even if Claude Code could not read the JSON reason. The reason is still the guard's
 decision, and Claude relays the approval code. Checked end to end with Claude Code 2.1.283.
 
-An approval is bound to the SHA-256 of the canonical action (the session, the tool and the parts
-of its input that decide what it does), so approving one command never approves another. Reusing
+An approval is bound to the SHA-256 of the canonical action: the session, the tool, the parts of
+its input that decide what it does, and the content of any script or `package.json` the call runs.
+Approving one command never approves another, and approving `sh release.sh` does not carry over
+to a changed `release.sh`. Reusing
 one approval for a different operation (Loopjacking) is exactly what this prevents. Approving
-requires a terminal: the command refuses when its standard input is not one, and the hook denies
-any agent command that runs it.
+requires a person: the command refuses inside a Claude Code session (whose tools run with
+`CLAUDECODE` set) and when its standard input is not a terminal, and the hook denies any agent
+command that runs it, unsets `CLAUDECODE`, or drives a terminal. The endorsement records whether
+you approved in the permission prompt or in a terminal. Claude Code shows a hook's prompt to you
+even in auto mode.
 
 Held calls are not submitted to the kernel until a person answers. The guard first asks the gate
 with `evaluate`, which records nothing. Submitting an exposed session's unapproved high-impact
@@ -260,8 +265,9 @@ snapshot that makes resuming constant-time is planned.
 ## Limits
 
 - **Shell parsing is best effort.** The parser follows pipelines, substitutions, `cd`,
-  `bash -c`, `eval` of literal strings, here-documents fed to shells, shell scripts it runs and
-  `npm run` scripts. It does not run a shell. What it cannot follow is opaque, and an exposed
+  `bash -c`, `env -S`, `eval` of literal strings, `find -exec`, here-documents fed to shells,
+  shell scripts it runs and `npm run` scripts, and checks globs and substitutions for credential
+  paths. It does not run a shell. What it cannot follow is opaque, and an exposed
   session needs approval to run it. The sandbox is the boundary.
 - **Writes through the shell** are tracked for redirections, `tee`, `cp`, `mv`, `sed -i` and
   `dd`. A build tool that writes files is not seen, so files it writes do not carry exposure.
