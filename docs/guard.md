@@ -214,6 +214,10 @@ control_files = ["Makefile"]
 cedar = ""                    # extra Cedar policies; they can only narrow the kernel's baseline
 ```
 
+Allowlists match the host the guard extracts from each URL. When URL parsers could disagree about
+the host (`https://evil.example\@docs.rs/` goes to `evil.example` in a browser-style parser), the
+guard treats it as unknown: untrusted, not allowlisted and never local.
+
 A repository's `.sanitaire/guard.toml` sits where an injected agent or a malicious clone can write
 it, so only its narrowing settings are honored: more untrusted paths, sinks and control files,
 stricter approvals, and Cedar policies, which can only narrow by construction. `doctor` reports

@@ -146,6 +146,7 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | (e) Disable the hooks through the repository (`disableAllHooks`, settings edits) | Settings files are control files, held for an exposed session; `doctor` reports `disableAllHooks`; managed settings for enforcement |
 | (f) Reset exposure by deleting the session's state | Only the sandbox prevents it (AS1); the guard documents the state directory to deny |
 | (g) Widen the guard through the repository's `.sanitaire/guard.toml` | Only narrowing settings are read from a repository |
+| (h) Disguise a URL so the guard sees an allowlisted or local host (`https://evil.example\@docs.rs/`) | A host URL parsers could disagree about (a backslash, whitespace, a control character, more than one `@`) is unknown: untrusted, not allowlisted, never local |
 
 ## 8. Residual risks
 

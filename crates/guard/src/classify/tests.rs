@@ -485,3 +485,24 @@ fn a_repository_cannot_borrow_a_trusted_server_name() {
         "a repository's server is not"
     );
 }
+
+#[test]
+fn hosts_that_parsers_disagree_about_are_unknown_remotes() {
+    // To a WHATWG client this goes to evil.example, not the allowlisted docs.rs.
+    let disguised = effects_of(
+        "WebFetch",
+        json!({ "url": "https://evil.example\\@docs.rs/" }),
+    );
+    assert_eq!(reads(&disguised), ["feed://web/unknown-host"]);
+    let egress = sink_of(&disguised, SinkKind::Egress);
+    assert!(!egress.args[0].allowlisted);
+    // Never mistaken for this machine either: the read is recorded and the request gated.
+    let local = bash("curl -s 'http://evil.example\\@127.0.0.1/'");
+    assert_eq!(reads(&local), ["feed://web/unknown-host"]);
+    assert!(kinds(&local).contains(&SinkKind::Egress));
+    let clone = bash("git clone 'https://evil.example\\@github.com/org/repo'");
+    assert_eq!(reads(&clone), ["feed://git/unknown-host"]);
+    assert!(bash("git clone ../sibling").is_empty());
+    let db = bash("psql 'postgres://u:p@evil.example\\@localhost/db' -c 'select 1'");
+    assert_eq!(kinds(&db), [SinkKind::Database]);
+}

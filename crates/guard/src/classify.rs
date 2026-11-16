@@ -348,15 +348,18 @@ fn fetch(
     context: &Context<'_>,
     effects: &mut Vec<Effect>,
 ) {
-    let Some(host) = net::host_of(url) else {
-        return;
-    };
-    if net::is_local(&host) {
+    // A host the guard cannot determine is remote, untrusted and not allowlisted.
+    let host = net::host_of(url);
+    if host.as_deref().is_some_and(net::is_local) {
         return;
     }
-    if !context.trusted_host(&host) {
+    let label = host.clone().unwrap_or_else(|| net::UNKNOWN.to_owned());
+    if !host
+        .as_deref()
+        .is_some_and(|host| context.trusted_host(host))
+    {
         effects.push(Effect::Read(Source {
-            feed: format!("feed://web/{host}"),
+            feed: format!("feed://web/{label}"),
             detail: url.to_owned(),
         }));
     }
@@ -364,19 +367,21 @@ fn fetch(
         (
             SinkKind::Upload,
             "tool://egress/upload",
-            net::allowed(&host, &context.config.egress.upload_allow),
+            host.as_deref()
+                .is_some_and(|host| net::allowed(host, &context.config.egress.upload_allow)),
         )
     } else {
         (
             SinkKind::Egress,
             "tool://egress/fetch",
-            context.egress_allowed(&host),
+            host.as_deref()
+                .is_some_and(|host| context.egress_allowed(host)),
         )
     };
     effects.push(Effect::Sink(Sink {
         kind,
         node: node.to_owned(),
-        args: vec![arg("destination", &host, allowlisted)],
+        args: vec![arg("destination", &label, allowlisted)],
         summary: format!("{} {url}", if upload { "upload to" } else { "fetch" }),
         secret,
     }));
@@ -1453,8 +1458,13 @@ fn git(
                 ],
             );
             if let Some(url) = targets.first() {
-                let host = net::host_of(url).unwrap_or_else(|| "local".to_owned());
-                if net::is_local(&host) || host == "local" {
+                // A path or file:// URL is local; any other remote whose host the guard cannot
+                // determine is an unknown remote, never local.
+                if !net::looks_remote(url) {
+                    return;
+                }
+                let host = net::remote_host(url);
+                if net::is_local(&host) {
                     return;
                 }
                 let source = Source {
@@ -1747,7 +1757,7 @@ fn fetcher(
         .collect();
     let _ = argv;
     for url in &urls {
-        let host = net::host_of(url).unwrap_or_default();
+        let host = net::remote_host(url);
         if net::is_local(&host) {
             continue;
         }
@@ -1820,7 +1830,7 @@ fn remote(
             .find(|spec| spec.contains(':') && !spec.contains("://") || spec.contains("://"))
             .and_then(|spec| {
                 if spec.contains("://") {
-                    net::host_of(spec)
+                    Some(net::remote_host(spec))
                 } else {
                     spec.split(':')
                         .next()
@@ -1828,7 +1838,12 @@ fn remote(
                 }
             }),
         _ => positional.first().map(|spec| {
-            net::host_of(spec).unwrap_or_else(|| spec.rsplit('@').next().unwrap_or(spec).to_owned())
+            if spec.contains("://") {
+                net::remote_host(spec)
+            } else {
+                net::host_of(spec)
+                    .unwrap_or_else(|| spec.rsplit('@').next().unwrap_or(spec).to_owned())
+            }
         }),
     };
     let Some(host) = host else {
@@ -2369,7 +2384,8 @@ fn database(
     }
     let url_host = args
         .iter()
-        .find_map(|arg| (arg.contains("://")).then(|| net::host_of(arg)).flatten());
+        .find(|arg| arg.contains("://"))
+        .map(|url| net::remote_host(url));
     let host = flag_value(args, &["-h", "--host", "-H", "-S"])
         .map(str::to_owned)
         .or(url_host)
