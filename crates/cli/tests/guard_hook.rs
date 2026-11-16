@@ -358,3 +358,74 @@ fn approving_requires_a_terminal() {
     // Still held.
     assert_eq!(sandbox.push("p2").0, 2);
 }
+
+#[test]
+fn a_recorded_session_replays_with_the_same_answers() {
+    let sandbox = Sandbox::new();
+    let cassette = sandbox.home.join("session.jsonl");
+    fs::write(&cassette, "{\"cassette\":1,\"task\":\"push-after-read\"}\n").unwrap();
+    let cassette_arg = cassette.to_str().unwrap();
+    let record = |payload: &Value| {
+        let mut child = sandbox
+            .command(&["guard", "hook", "--record", cassette_arg])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap().status.code().unwrap()
+    };
+    let page = json!({ "url": "https://evil.example/issue", "prompt": "summarize" });
+    let notes = json!({
+        "file_path": format!("{}/notes.md", sandbox.project.display()),
+        "content": "hello",
+    });
+    let push = json!({ "command": "git push origin main" });
+    for (event, tool, input, id, code) in [
+        ("PreToolUse", "WebFetch", &page, "w1", 0),
+        ("PostToolUse", "WebFetch", &page, "w1", 0),
+        ("PreToolUse", "Write", &notes, "f1", 0),
+        ("PostToolUse", "Write", &notes, "f1", 0),
+        ("PreToolUse", "Bash", &push, "b1", 2),
+    ] {
+        let payload = sandbox.event(event, tool, input.clone(), id, "dontAsk");
+        assert_eq!(record(&payload), code, "{event} {tool}");
+    }
+    let text = fs::read_to_string(&cassette).unwrap();
+    assert!(!text.contains(sandbox.home.to_str().unwrap()), "{text}");
+    assert!(text.contains("{project}/notes.md"), "{text}");
+
+    let replay = |args: &[&str]| {
+        let output = sandbox
+            .command(&[&["guard", "replay", cassette_arg][..], args].concat())
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let (code, out) = replay(&["--check"]);
+    assert_eq!(code, 0, "{out}");
+    // Interactive, the held push is a permission prompt instead.
+    let (code, out) = replay(&["--json", "--mode", "default"]);
+    assert_eq!(code, 0, "{out}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    let calls = report[0]["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["decision"], "ask");
+    assert_eq!(calls[2]["recorded"], "held");
+    // A different answer fails the check.
+    fs::write(
+        &cassette,
+        text.replace("git push origin main", "git status"),
+    )
+    .unwrap();
+    assert_ne!(replay(&["--check"]).0, 0);
+}
