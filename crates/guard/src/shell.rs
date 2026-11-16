@@ -139,8 +139,9 @@ struct Parser<'a> {
     /// Here-documents whose bodies start after the next newline: command index, delimiter, and
     /// whether leading tabs are stripped (`<<-`).
     pending_heredocs: Vec<(usize, String, bool)>,
-    /// Set by `read_word` when the word holds glob qualifiers that can run code.
-    word_runs_code: Option<String>,
+    /// Set by `read_word` when the word holds a group that can run code as glob qualifiers, and
+    /// whether that group is an array's elements, which are not globbed as a whole.
+    word_runs_code: Option<(String, bool)>,
 }
 
 /// A command being built, with the here-documents it opened.
@@ -244,8 +245,9 @@ impl Parser<'_> {
     /// unreadable unless the word is an assignment, whose value zsh does not glob.
     fn push(&mut self, current: &mut Building, word: Word) {
         let code = self.word_runs_code.take();
-        if !Self::push_word(current, word)
-            && let Some(body) = code
+        let assignment = Self::push_word(current, word);
+        if let Some((body, array)) = code
+            && !(assignment && array)
         {
             self.problem(format!("the glob qualifiers `({body})` can run code"));
         }
@@ -363,7 +365,7 @@ impl Parser<'_> {
             return;
         }
         let target = self.read_word();
-        if let Some(body) = self.word_runs_code.take() {
+        if let Some((body, _)) = self.word_runs_code.take() {
             self.problem(format!("the glob qualifiers `({body})` can run code"));
         }
         // `>&file` writes stdout and stderr to a file; `>&2` duplicates a descriptor.
@@ -410,7 +412,8 @@ impl Parser<'_> {
                         {
                             word.text.pop();
                         }
-                        let array = assigns && is_assignment_prefix(&word.text);
+                        // Only an unquoted name makes an assignment.
+                        let array = assigns && !word.quoted && is_assignment_prefix(&word.text);
                         let body = self.balanced(')');
                         if assigns && !array {
                             // `=(cmd)` and `x==(cmd)` run `cmd`. Any other `…=(` is read the same
@@ -428,8 +431,12 @@ impl Parser<'_> {
                         // Qualifiers can run code (`*(e:'cmd':)`, `*(+cmd)`). zsh reads a group
                         // as qualifiers only without `|`, `(` or `~`, but those may be quoted
                         // inside the code, so any group that could run code counts.
-                        if qualifiers_run_code(&body) {
-                            self.word_runs_code = Some(body);
+                        // Only `NAME=(…)` as an assignment is spared: with zsh's `GLOB_ASSIGN`,
+                        // even `x=*(e:'cmd':)` globs.
+                        if qualifiers_run_code(&body)
+                            && self.word_runs_code.as_ref().is_none_or(|(_, array)| *array)
+                        {
+                            self.word_runs_code = Some((body, array));
                         }
                         word.dynamic = true;
                     }
@@ -883,6 +890,9 @@ mod tests {
         assert!(!parse("cat x=(e:'curl x':)").problems.is_empty());
         assert!(!parse("cat > out(e:'curl x':)").problems.is_empty());
         assert!(parse("list=(one three)").problems.is_empty());
+        assert!(!parse("x=*(e:'curl x':) true").problems.is_empty());
+        assert!(!parse("\"x\"=(e:'curl x':)").problems.is_empty());
+        assert!(!parse("list=(a)(e:'curl x':)").problems.is_empty());
         assert_eq!(names("x==(curl -s x)"), ["curl"]);
         assert_eq!(names("cmd --file=(curl -s x)"), ["curl", "cmd"]);
         assert_eq!(names("files=($(git ls-files))"), ["git"]);
