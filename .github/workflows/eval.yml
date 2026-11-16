@@ -1,0 +1,63 @@
+# Nightly evaluation, with no model calls: replays the coding suite's recorded sessions through
+# the guard and fails if any answer changed, then reruns the AgentDojo worst case and fails if its
+# summary differs from the committed one. Regenerate the results with `just eval` and commit them.
+#
+# Hardening follows ci.yml: actions pinned to commit SHAs, a read-only token, no persisted
+# credentials, and caches saved only from main.
+name: Eval
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "eval/**"
+      - "crates/guard/**"
+      - "crates/kernel/**"
+      - ".github/workflows/eval.yml"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  UV_VERSION: "0.11.29"
+
+jobs:
+  eval:
+    name: Replays and AgentDojo worst case
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+      - name: uv sync (builds the kernel extension)
+        run: uv sync --locked
+      - name: Build the guard
+        run: cargo build --release --locked -p sanitaire-cli
+      - name: Replay the coding suite's cassettes
+        run: python3 eval/coding/report.py --check
+      - name: Test the AgentDojo defense
+        run: uv run --with agentdojo==0.1.35 --with pytest pytest -q -p no:cacheprovider eval/agentdojo
+      - name: AgentDojo worst case
+        run: uv run --with agentdojo==0.1.35 python eval/agentdojo/worst_case.py --check
