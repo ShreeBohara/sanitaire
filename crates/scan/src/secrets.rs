@@ -64,10 +64,46 @@ pub struct Secret {
     pub length: usize,
 }
 
+/// Substrings at least one of which every detector's pattern requires. Checking them first keeps
+/// most texts from compiling the regular expressions at all, which matters to `sanitaire guard`:
+/// it runs in a new process for every tool call.
+const MARKERS: &[&str] = &[
+    "gh",
+    "github_pat_",
+    "npm_",
+    "AKIA",
+    "ASIA",
+    "xox",
+    "sk-",
+    "AIza",
+    "k_live_",
+    "PRIVATE KEY",
+    "postgres",
+    "mysql",
+    "mongodb",
+    "redis",
+    "amqp",
+    "PGPASSWORD=",
+    "MYSQL_PWD=",
+];
+
+/// Whether `text` might hold a secret a detector recognizes. False means it certainly holds none.
+fn may_hold_secret(text: &str) -> bool {
+    MARKERS.iter().any(|marker| text.contains(marker))
+        || text.to_ascii_lowercase().contains("--password")
+        // `-pS3cret`: a password glued to `-p`. A space after `-p` cannot match.
+        || text
+            .match_indices("-p")
+            .any(|(at, _)| text[at + 2..].chars().next().is_some_and(|c| !c.is_whitespace()))
+}
+
 /// Every secret in `text`, in order of appearance. Values that are references rather than
 /// literals (`${VAR}`, `$VAR`, `${{ secrets.X }}`, `env:` lookups) never match.
 #[must_use]
 pub fn find(text: &str) -> Vec<Secret> {
+    if !may_hold_secret(text) {
+        return Vec::new();
+    }
     let mut found = DETECTORS
         .iter()
         .flat_map(|detector| {
@@ -115,6 +151,38 @@ fn redact(secret: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_prefilter_never_hides_a_match() {
+        let samples = [
+            format!("token ghp_{}", "a".repeat(36)),
+            format!("github_pat_{}", "b".repeat(60)),
+            format!("npm_{}", "c".repeat(36)),
+            "AKIAABCDEFGHIJKLMNOP".to_owned(),
+            "xoxb-1234567890-abc".to_owned(),
+            format!("sk-ant-{}", "d".repeat(24)),
+            format!("sk-proj-{}", "e".repeat(24)),
+            format!("AIza{}", "f".repeat(35)),
+            format!("sk_live_{}", "g".repeat(24)),
+            "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
+            "postgres://app:s3cretpass@db:5432/app".to_owned(),
+            "PGPASSWORD=hunter2hunter psql".to_owned(),
+            "mysql -pS3cretpw -h db".to_owned(),
+            "--Password=hunter22".to_owned(),
+        ];
+        for sample in samples {
+            let unfiltered: Vec<_> = super::DETECTORS
+                .iter()
+                .filter(|detector| detector.pattern.is_match(&sample))
+                .collect();
+            assert!(!unfiltered.is_empty(), "no detector matches {sample}");
+            assert!(
+                super::may_hold_secret(&sample),
+                "the prefilter hides {sample}"
+            );
+        }
+        assert!(!super::may_hold_secret("mkdir -p build && cargo test"));
+    }
+
     use super::*;
 
     #[test]
