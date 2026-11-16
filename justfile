@@ -84,6 +84,11 @@ bench:
 latency:
     cargo run --release --locked -p sanitaire-kernel --example latency
 
+# Print hook latency percentiles for `sanitaire guard hook`, process start included (Phase 3)
+guard-latency:
+    cargo build --release --locked -p sanitaire-cli --bins --examples
+    target/release/examples/guard_latency
+
 # Fuzz one target with a nightly toolchain, seeded from fuzz/seeds (needs cargo-fuzz)
 fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
