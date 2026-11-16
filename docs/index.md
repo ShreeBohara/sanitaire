@@ -23,6 +23,7 @@ Node bindings now implement them.
 | [TLA+ model](/docs/specs/tla) | The cascade-and-revocation protocol, model-checked with TLC |
 | [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is |
 | [sanitaire scan](/docs/scan) | Attack paths for AI agents in CI and agent configurations, with the rule reference |
+| [sanitaire guard](/docs/guard) | A provenance guard for Claude Code: after an untrusted read, high-impact actions need approval |
 | [Threat model](/docs/threat-model) | Assets, adversaries, trust boundaries, STRIDE, attack trees |
 | [Control crosswalk](/docs/control-crosswalk) | Mapping to OWASP Agentic Top 10 2026, MITRE ATLAS, NIST and more |
 | [Architecture decisions](/docs/adr) | Why Rust, why local decisions, why Biscuit, Cedar and HLC |

@@ -70,6 +70,6 @@ into one attack graph. SARIF output renders each path as a code flow, so GitHub 
   values, and it cannot see an organization's default token permissions (it reports an unset
   `permissions:` block as possibly writable).
 - An agent that becomes exposed only at runtime is invisible statically: for example, one triggered
-  by `push` that reads issues through a tool. That is what `sanitaire guard` covers.
+  by `push` that reads issues through a tool. That is what [`sanitaire guard`](/docs/guard) covers.
 - It is not a general secret scanner or Actions linter. Run gitleaks and zizmor too (this
   repository does); they cover template injection, unpinned actions and leaked secrets everywhere.

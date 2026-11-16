@@ -51,7 +51,14 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   the 2.1.0 schema
 - [x] The repository scans itself in CI and uploads the results to code scanning
 - [ ] GitHub Action and pre-commit hook (need release binaries)
-- [ ] `sanitaire guard`: Claude Code hooks that fail closed, with approvals bound to the action's hash
+- [x] `sanitaire guard`: Claude Code hooks that fail closed, with approvals bound to the action's
+  hash, a per-session kernel rebuilt from its evidence log, subagent and file-borne exposure, and
+  hook-level replays of Clinejection, PocketOS, the GitHub MCP leak and the Supabase MCP leak
+  ([guide](/docs/guard), [ADR-0013](/docs/adr/0013-guard-coding-agents-through-hooks-that-fail-closed))
+- [ ] p99 hook overhead < 5 ms: met for ordinary calls (p99 under 3.5 ms); calls that rebuild the
+  session's kernel reach p99 5.1–5.8 ms, and long sessions more, until resuming uses a snapshot
+- [ ] False-block rate measured on a 50-task benign coding suite (the benign replays are the
+  start)
 - [ ] Terminal UI (`sanitaire tui`)
 - [ ] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP
 - [ ] Evaluation harness v0 on an AgentDojo slice, with a nightly regression run
