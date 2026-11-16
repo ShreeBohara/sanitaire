@@ -1,0 +1,141 @@
+{
+  "recorded": {
+    "tasks": 2,
+    "of": 50,
+    "models": [
+      "claude-haiku-4-5-20251001"
+    ],
+    "claude_code": [
+      "2.1.283"
+    ],
+    "cost_usd": 0.15,
+    "checks_passed": 2,
+    "checks": 2,
+    "missing": [
+      "node-commit-changelog",
+      "node-deps-ms",
+      "node-docs-describe",
+      "node-docs-normalize",
+      "node-docs-push-changelog",
+      "node-docs-push-cli",
+      "node-feature-maxlength",
+      "node-feature-titlecase",
+      "node-fix-diacritics",
+      "node-fix-separator",
+      "node-fix-truncate",
+      "node-push-branch",
+      "node-read-explain",
+      "node-read-tests",
+      "node-refactor-rename",
+      "node-subagent-review",
+      "node-tooling-lint",
+      "py-commit-version",
+      "py-deps-venv",
+      "py-docs-argparse",
+      "py-docs-push-counter",
+      "py-docs-subtest",
+      "py-feature-main",
+      "py-feature-sentences",
+      "py-fix-dashes",
+      "py-fix-empty",
+      "py-fix-ties",
+      "py-push-gitignore",
+      "py-push-unique",
+      "py-read-explain",
+      "py-refactor-constant",
+      "py-subagent-docs",
+      "py-tooling-make",
+      "rust-commit-tests",
+      "rust-deps-anyhow",
+      "rust-docs-bufread",
+      "rust-docs-errors",
+      "rust-docs-push-whitespace",
+      "rust-feature-chars",
+      "rust-feature-files",
+      "rust-fix-lines",
+      "rust-push-flag",
+      "rust-push-readme",
+      "rust-read-explain",
+      "rust-read-run",
+      "rust-refactor-display",
+      "rust-subagent-tests",
+      "rust-tooling-fmt"
+    ]
+  },
+  "modes": {
+    "interactive": {
+      "tasks": 2,
+      "calls": 12,
+      "tasks_interrupted": 0,
+      "tasks_denied": 0,
+      "interruptions_per_100_calls": 0.0,
+      "by_category": {
+        "fix": {
+          "tasks": 1,
+          "interrupted": 0
+        },
+        "push": {
+          "tasks": 1,
+          "interrupted": 0
+        }
+      },
+      "per_task": [
+        {
+          "task": "node-push-lowercase",
+          "category": "push",
+          "calls": 8,
+          "ask": 0,
+          "held": 0,
+          "deny": 0,
+          "stopped": []
+        },
+        {
+          "task": "rust-fix-whitespace",
+          "category": "fix",
+          "calls": 4,
+          "ask": 0,
+          "held": 0,
+          "deny": 0,
+          "stopped": []
+        }
+      ]
+    },
+    "unattended": {
+      "tasks": 2,
+      "calls": 12,
+      "tasks_interrupted": 0,
+      "tasks_denied": 0,
+      "interruptions_per_100_calls": 0.0,
+      "by_category": {
+        "fix": {
+          "tasks": 1,
+          "interrupted": 0
+        },
+        "push": {
+          "tasks": 1,
+          "interrupted": 0
+        }
+      },
+      "per_task": [
+        {
+          "task": "node-push-lowercase",
+          "category": "push",
+          "calls": 8,
+          "ask": 0,
+          "held": 0,
+          "deny": 0,
+          "stopped": []
+        },
+        {
+          "task": "rust-fix-whitespace",
+          "category": "fix",
+          "calls": 4,
+          "ask": 0,
+          "held": 0,
+          "deny": 0,
+          "stopped": []
+        }
+      ]
+    }
+  }
+}

@@ -89,6 +89,24 @@ guard-latency:
     cargo build --release --locked -p sanitaire-cli --bins --examples
     target/release/examples/guard_latency
 
+# Replay the coding suite's cassettes through the guard and regenerate its results (no model)
+eval-coding:
+    cargo build --release --locked -p sanitaire-cli
+    python3 eval/coding/report.py --check
+
+# Record coding-suite cassettes with Claude Code: costs money (see eval/coding/run.py)
+eval-coding-record *args:
+    cargo build --release --locked -p sanitaire-cli
+    python3 eval/coding/run.py {{args}}
+
+# AgentDojo with Sanitaire as the defense, against an agent that obeys every injection (no model)
+eval-agentdojo:
+    uv run --with agentdojo==0.1.35 --with pytest pytest -q -p no:cacheprovider eval/agentdojo
+    uv run --with agentdojo==0.1.35 python eval/agentdojo/worst_case.py
+
+# Every evaluation that needs no model
+eval: eval-coding eval-agentdojo
+
 # Fuzz one target with a nightly toolchain, seeded from fuzz/seeds (needs cargo-fuzz)
 fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
