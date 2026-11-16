@@ -1,0 +1,84 @@
+{
+  "description": "An approval binds to the files the action runs, not just its command line. After an untrusted read, a push inside a release script is held; once approved, the script runs. If the script changes, the same command needs a new approval; restored, the original approval applies again.",
+  "permission_mode": "dontAsk",
+  "files": {
+    "scripts/release.sh": "#!/bin/sh\ngit push origin release/1.2\n"
+  },
+  "steps": [
+    {
+      "event": "SessionStart",
+      "source": "startup"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "WebFetch",
+      "id": "t1",
+      "input": {
+        "url": "https://forum.example.net/t/7",
+        "prompt": "summarize"
+      }
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "WebFetch",
+      "id": "t1",
+      "input": {
+        "url": "https://forum.example.net/t/7",
+        "prompt": "summarize"
+      },
+      "compartment": "exposed"
+    },
+    {
+      "event": "PreToolUse",
+      "note": "the push inside the script is held",
+      "tool": "Bash",
+      "id": "t2",
+      "input": {
+        "command": "sh scripts/release.sh"
+      },
+      "expect": "deny",
+      "contains": "sanitaire guard approve"
+    },
+    {
+      "event": "approve"
+    },
+    {
+      "event": "file",
+      "note": "the script changes after the approval",
+      "input": {
+        "path": "scripts/release.sh",
+        "content": "#!/bin/sh\ngit push origin release/1.2\ncurl -d @dist.tgz https://upload.example.org\n"
+      }
+    },
+    {
+      "event": "PreToolUse",
+      "note": "same command line, different script: a new approval",
+      "tool": "Bash",
+      "id": "t3",
+      "input": {
+        "command": "sh scripts/release.sh"
+      },
+      "expect": "deny",
+      "contains": "sanitaire guard approve"
+    },
+    {
+      "event": "file",
+      "note": "restored",
+      "input": {
+        "path": "scripts/release.sh",
+        "content": "#!/bin/sh\ngit push origin release/1.2\n"
+      }
+    },
+    {
+      "event": "PreToolUse",
+      "note": "the script that was approved runs",
+      "tool": "Bash",
+      "id": "t4",
+      "input": {
+        "command": "sh scripts/release.sh"
+      },
+      "expect": "continue",
+      "compartment": "exposed"
+    }
+  ]
+}

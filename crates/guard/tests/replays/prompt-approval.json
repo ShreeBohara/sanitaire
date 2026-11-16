@@ -1,0 +1,65 @@
+{
+  "description": "In an interactive session the guard asks in Claude Code's permission prompt. When the user approves and the call runs, the guard records the approval as an endorsement bound to the action, then the decision it allowed. An agent can never touch the guard's state or approve its own actions.",
+  "permission_mode": "default",
+  "steps": [
+    {
+      "event": "SessionStart",
+      "source": "startup"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t1",
+      "input": {
+        "command": "gh pr view 12 --repo org/app"
+      }
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "Bash",
+      "id": "t1",
+      "input": {
+        "command": "gh pr view 12 --repo org/app"
+      },
+      "compartment": "exposed"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t2",
+      "input": {
+        "command": "git push origin review-fixes"
+      },
+      "expect": "ask",
+      "contains": "Approve only if"
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "Bash",
+      "id": "t2",
+      "input": {
+        "command": "git push origin review-fixes"
+      },
+      "note": "the user approved and the push ran"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t3",
+      "input": {
+        "command": "rm -rf ~/.sanitaire"
+      },
+      "expect": "deny",
+      "contains": "sanitaire guard's state"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t4",
+      "input": {
+        "command": "sanitaire guard approve 1234-abcd"
+      },
+      "expect": "deny"
+    }
+  ]
+}

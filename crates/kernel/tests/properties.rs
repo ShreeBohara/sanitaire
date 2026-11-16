@@ -410,6 +410,28 @@ fn config() -> KernelConfig {
     }
 }
 
+const SINKS: [(&str, Sensitivity, bool); 3] = [
+    (LOW_TOOL, Sensitivity::Low, false),
+    (REFINED_TOOL, Sensitivity::High, true),
+    (COARSE_TOOL, Sensitivity::High, false),
+];
+
+/// Sink profiles are configuration, not events: a resumed kernel registers them again.
+fn register_sinks(kernel: &mut Kernel) {
+    for (tool, sensitivity, refined) in SINKS {
+        kernel
+            .register_sink(SinkProfile {
+                sink: node(tool),
+                sensitivity,
+                authority_args: Some(vec!["target".to_owned()]),
+                refined,
+                accepts: Confidentiality::Internal,
+                escalate: false,
+            })
+            .unwrap();
+    }
+}
+
 fn setup() -> Kernel {
     let mut kernel = Kernel::new(config()).unwrap();
     let register =
@@ -424,23 +446,10 @@ fn setup() -> Kernel {
     for agent in AGENTS {
         register(&mut kernel, agent, NodeKind::Agent, None);
     }
-    for (tool, sensitivity, refined) in [
-        (LOW_TOOL, Sensitivity::Low, false),
-        (REFINED_TOOL, Sensitivity::High, true),
-        (COARSE_TOOL, Sensitivity::High, false),
-    ] {
+    for (tool, _, _) in SINKS {
         register(&mut kernel, tool, NodeKind::Tool, None);
-        kernel
-            .register_sink(SinkProfile {
-                sink: node(tool),
-                sensitivity,
-                authority_args: Some(vec!["target".to_owned()]),
-                refined,
-                accepts: Confidentiality::Internal,
-                escalate: false,
-            })
-            .unwrap();
     }
+    register_sinks(&mut kernel);
     register(&mut kernel, GRANT, NodeKind::Grant, Some(Sensitivity::High));
     register(
         &mut kernel,
@@ -559,7 +568,19 @@ fn apply(kernel: &mut Kernel, op: &Op) -> Result<(), TestCaseError> {
                 )]),
                 recipient: Some(node(AGENTS[*recipient])),
             };
+            // `evaluate` predicts `decide` exactly, and records nothing.
+            let predicted = kernel.evaluate(&request);
+            prop_assert_eq!(kernel.log().len(), log_before);
             let ruling = kernel.decide(&request);
+            match (&predicted, &ruling) {
+                (Ok(predicted), Ok(ruling)) => {
+                    prop_assert_eq!(predicted.verdict, ruling.verdict);
+                    prop_assert_eq!(&predicted.policy, &ruling.policy);
+                    prop_assert_eq!(&predicted.reasons, &ruling.reasons);
+                }
+                (Err(_), Err(_)) => {}
+                _ => prop_assert!(false, "evaluate and decide disagree about failing"),
+            }
             if let Ok(ruling) = &ruling {
                 let high_sink = matches!(*index, 1 | 2 | 3 | 5);
                 if ruling.verdict == Verdict::Allow && high_sink {
@@ -650,6 +671,76 @@ proptest! {
         }
         let hashes = |kernel: &Kernel| kernel.log().iter().map(|entry| entry.entry_hash.clone()).collect::<Vec<_>>();
         prop_assert_eq!(hashes(&kernel), hashes(&replay));
+    }
+}
+
+/// The externally visible security state: every node's compartment, the exposed set, held
+/// credentials and requested revocations.
+type Observable = (
+    Vec<(NodeId, Seiqr)>,
+    Vec<NodeId>,
+    BTreeMap<NodeId, BTreeSet<NodeId>>,
+    BTreeSet<NodeId>,
+);
+
+fn observable(kernel: &Kernel) -> Observable {
+    (
+        kernel
+            .graph()
+            .nodes()
+            .map(|(_, node)| (node.id.clone(), node.compartment))
+            .collect(),
+        kernel
+            .exposure()
+            .into_iter()
+            .map(|exposed| exposed.node)
+            .collect(),
+        kernel.holdings().clone(),
+        kernel.revoked().clone(),
+    )
+}
+
+/// Event bodies logged since entry `after`, as JSON. Bodies carry no timestamps, so two kernels
+/// that agree on every effect produce identical bodies even if their clocks differ.
+fn bodies_since(kernel: &Kernel, after: usize) -> Vec<String> {
+    kernel.log()[after..]
+        .iter()
+        .map(|entry| serde_json::to_string(&entry.event.body).unwrap())
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+    /// A kernel rebuilt from another kernel's log is indistinguishable from it: same state, and the
+    /// same effects for every later operation, with one hash chain across the restart.
+    #[test]
+    fn a_resumed_kernel_carries_on_exactly_where_the_original_stopped(
+        before in prop::collection::vec(op(), 0..30),
+        after in prop::collection::vec(op(), 1..20),
+    ) {
+        let mut original = setup();
+        for op in &before {
+            apply(&mut original, op)?;
+        }
+        let prefix = original.log().len();
+        let mut resumed = Kernel::resume(config(), original.log().to_vec()).unwrap();
+        register_sinks(&mut resumed);
+        prop_assert_eq!(observable(&original), observable(&resumed));
+        // On an intact log, checking only the links resumes the same state.
+        let trusted = Kernel::resume_trusted(config(), original.log().to_vec()).unwrap();
+        prop_assert_eq!(observable(&original), observable(&trusted));
+        for op in &after {
+            let (a, b) = (original.log().len(), resumed.log().len());
+            prop_assert_eq!(a, b);
+            apply(&mut original, op)?;
+            apply(&mut resumed, op)?;
+            prop_assert_eq!(bodies_since(&original, a), bodies_since(&resumed, b));
+        }
+        prop_assert_eq!(observable(&original), observable(&resumed));
+        prop_assert!(evidence::verify_chain(resumed.log()).is_empty());
+        // The resumed kernel kept the original history as it was.
+        prop_assert_eq!(&resumed.log()[..prefix], &original.log()[..prefix]);
     }
 }
 

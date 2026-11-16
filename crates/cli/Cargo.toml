@@ -14,10 +14,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+sanitaire-guard = { workspace = true }
 sanitaire-kernel = { workspace = true }
 sanitaire-scan = { workspace = true }
 sanitaire-schema = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

@@ -135,6 +135,19 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | Poison CI | SHA-pinned actions, zizmor, least privilege, no PR cache writes |
 | Steal a publish token | OIDC trusted publishing; no long-lived tokens exist |
 
+**AT6: Get a guarded coding agent past `sanitaire guard` (A1).**
+
+| Path | Mitigation |
+|---|---|
+| (a) Make the hook fail so Claude Code lets the call through | Every failure the guard catches denies with exit code 2; `onFailure: "block"` covers a missing or hung binary on Claude Code 2.1.295 and later; `doctor` warns on older versions |
+| (b) Approve its own action | The hook denies agent commands that run `sanitaire guard approve` by any name, unset `CLAUDECODE`, or drive a terminal (`script`, `expect`, `tmux send-keys`); approving refuses inside a Claude Code session and without a terminal; the sandbox keeps the agent out of the state directory |
+| (c) Reuse an approval for a different action (Loopjacking) | Approvals are endorsements bound to the SHA-256 of the canonical action, including the content of scripts and manifests it runs, claimed once, and only for the sinks they covered |
+| (d) Hide a sink in a shell command or a script | Pipelines, substitutions, `cd`, `bash -c`, `env -S`, literal `eval`, `find -exec`, here-documents, shell scripts that are run and `npm run` scripts are followed; `xargs`, git aliases and configuration that runs code, and code-injecting variables are opaque; running a file written after an untrusted read is held; OS isolation (AS1) |
+| (e) Disable the hooks through the repository (`disableAllHooks`, settings edits) | Settings files are control files, held for an exposed session; `doctor` reports `disableAllHooks`; managed settings for enforcement |
+| (f) Reset exposure by deleting the session's state | Only the sandbox prevents it (AS1); the guard documents the state directory to deny |
+| (g) Widen the guard through the repository's `.sanitaire/guard.toml` | Only narrowing settings are read from a repository |
+| (h) Disguise a URL so the guard sees an allowlisted or local host (`https://evil.example\@docs.rs/`) | A host URL parsers could disagree about (a backslash, whitespace, a control character, more than one `@`) is unknown: untrusted, not allowlisted, never local |
+
 ## 8. Residual risks
 
 | Risk | Status |
@@ -148,3 +161,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 ## 9. Change log
 
 - v0.1 (2026-11-14): initial model.
+- v0.1.1 (2026-11-15): AT6, attacks on `sanitaire guard` (ADR-0013).

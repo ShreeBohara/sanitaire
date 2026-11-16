@@ -52,6 +52,12 @@ pub struct EvidenceLog {
 }
 
 impl EvidenceLog {
+    /// A log that continues `entries`. The caller must already have verified them with
+    /// [`verify_chain`].
+    pub(crate) fn continuing(entries: Vec<LogEntry>) -> Self {
+        Self { entries }
+    }
+
     /// Appends `event` and returns its entry.
     ///
     /// # Errors
@@ -108,6 +114,29 @@ pub fn verify_chain(entries: &[LogEntry]) -> Vec<String> {
             Err(error) => problems.push(format!("entry {seq}: {error}")),
         }
         prev.clone_from(&entry.entry_hash);
+    }
+    problems
+}
+
+/// Checks sequence numbers and that each entry names its predecessor's stored hash, without
+/// recomputing any hash. This catches entries that were removed, inserted or reordered, but not
+/// an entry whose content was edited in place; [`verify_chain`] catches that too, at the cost of
+/// one canonical encoding and one SHA-256 per entry. Returns what is wrong.
+#[must_use]
+pub fn verify_links(entries: &[LogEntry]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut prev = GENESIS_HASH;
+    for (position, entry) in entries.iter().enumerate() {
+        let seq = position as u64 + 1;
+        if entry.seq != seq {
+            problems.push(format!("entry {seq}: sequence number is {}", entry.seq));
+        }
+        if entry.prev_hash != prev {
+            problems.push(format!(
+                "entry {seq}: prev_hash does not match the previous entry"
+            ));
+        }
+        prev = &entry.entry_hash;
     }
     problems
 }

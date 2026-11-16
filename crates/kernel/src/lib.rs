@@ -27,4 +27,4 @@ pub mod label;
 pub mod token;
 
 pub use error::KernelError;
-pub use kernel::Kernel;
+pub use kernel::{Evaluation, Kernel, Ruling};

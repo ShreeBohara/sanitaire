@@ -1,0 +1,403 @@
+//! State on disk.
+//!
+//! ```text
+//! $SANITAIRE_HOME/                      (default ~/.sanitaire)
+//!   guard.toml                          the user's configuration
+//!   guard/key                           seed of the kernels' signing keys (mode 0600)
+//!   guard/sessions/<session>/
+//!     log.jsonl                         the evidence log: one entry per line, hash-chained
+//!     session.json                      the guard's bookkeeping
+//!     journal.jsonl                     one line per hook call that changed something
+//!     checkpoint.json                   a signed checkpoint, written when the session ends
+//!     lock                              held while a hook reads and updates the session
+//!   guard/projects/<hash>/taint.jsonl   files written by exposed sessions, across sessions
+//! ```
+//!
+//! The evidence log is the security state: each hook call resumes the session's kernel from it
+//! (`Kernel::resume`) and appends what the call added. `session.json` is replaced atomically, so
+//! a reader without the lock always sees a complete file.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write as _},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use sanitaire_kernel::evidence;
+use sanitaire_schema::LogEntry;
+use serde::{Serialize, de::DeserializeOwned};
+
+/// The state directory.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+/// How long a hook waits for a session's lock before failing closed. Parallel tool calls contend
+/// for it, but each holder keeps it for about a millisecond.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Store {
+    /// A store rooted at `root` (`SANITAIRE_HOME`).
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// The root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn guard(&self) -> PathBuf {
+        self.root.join("guard")
+    }
+
+    /// The seed of the kernels' signing keys, created on first use. It is a secret: it signs the
+    /// checkpoints that make logs tamper-evident.
+    ///
+    /// # Errors
+    /// Fails if the key cannot be read or created.
+    pub fn key_seed(&self) -> Result<String, String> {
+        let path = self.guard().join("key");
+        match fs::read_to_string(&path) {
+            Ok(seed) if seed.trim().len() == 64 => return Ok(seed.trim().to_owned()),
+            Ok(_) => return Err(format!("{} is not a 32-byte hex seed", path.display())),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {error}", path.display()));
+            }
+            Err(_) => {}
+        }
+        fs::create_dir_all(self.guard()).map_err(|error| error.to_string())?;
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).map_err(|error| error.to_string())?;
+        let seed = hex::encode(seed);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(seed.as_bytes())
+                    .map_err(|error| error.to_string())?;
+                Ok(seed)
+            }
+            // Another hook created it first; use theirs.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => self.key_seed(),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    /// The directory of a session. Claude Code's session ids are UUIDs; anything else is hashed
+    /// so it cannot name a path outside the store.
+    #[must_use]
+    pub fn session_dir(&self, session: &str) -> PathBuf {
+        self.guard().join("sessions").join(safe_name(session))
+    }
+
+    /// The directory of a project's cross-session state.
+    #[must_use]
+    pub fn project_dir(&self, project: &str) -> PathBuf {
+        self.guard()
+            .join("projects")
+            .join(&evidence::sha256_hex(project.as_bytes())[..16])
+    }
+
+    /// Locks a session, creating its directory.
+    ///
+    /// # Errors
+    /// Fails if the directory cannot be created or the lock is not acquired within
+    /// [`LOCK_TIMEOUT`].
+    pub fn lock(&self, session: &str) -> Result<Locked, String> {
+        let dir = self.session_dir(session);
+        fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("lock"))
+            .map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Locked { dir, _file: file }),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err("timed out waiting for the session lock".to_owned());
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
+            }
+        }
+    }
+
+    /// Reads a session's bookkeeping without locking it.
+    ///
+    /// # Errors
+    /// Fails if the file exists but cannot be read or parsed.
+    pub fn peek<T: DeserializeOwned>(&self, session: &str) -> Result<Option<T>, String> {
+        read_json(&self.session_dir(session).join("session.json"))
+    }
+
+    /// Every session directory, most recently updated first.
+    #[must_use]
+    pub fn sessions(&self) -> Vec<(String, std::time::SystemTime)> {
+        let Ok(entries) = fs::read_dir(self.guard().join("sessions")) else {
+            return Vec::new();
+        };
+        let mut sessions: Vec<_> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let modified = entry
+                    .path()
+                    .join("session.json")
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok()?;
+                Some((entry.file_name().to_string_lossy().into_owned(), modified))
+            })
+            .collect();
+        sessions.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+        sessions
+    }
+
+    /// Lines of a project's taint ledger.
+    #[must_use]
+    pub fn taint_ledger<T: DeserializeOwned>(&self, project: &str) -> Vec<T> {
+        read_lines(&self.project_dir(project).join("taint.jsonl"))
+    }
+
+    /// Appends to a project's taint ledger.
+    ///
+    /// # Errors
+    /// Fails if the ledger cannot be written.
+    pub fn append_taint<T: Serialize>(&self, project: &str, record: &T) -> Result<(), String> {
+        let dir = self.project_dir(project);
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        append_lines(&dir.join("taint.jsonl"), std::slice::from_ref(record))
+    }
+
+    /// Replaces a project's taint ledger.
+    ///
+    /// # Errors
+    /// Fails if the ledger cannot be written.
+    pub fn write_taints<T: Serialize>(&self, project: &str, records: &[T]) -> Result<(), String> {
+        let dir = self.project_dir(project);
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let mut text = String::new();
+        for record in records {
+            text.push_str(&serde_json::to_string(record).map_err(|error| error.to_string())?);
+            text.push('\n');
+        }
+        write_atomic(&dir.join("taint.jsonl"), text.as_bytes())
+    }
+}
+
+/// A locked session directory. Dropping it releases the lock.
+#[derive(Debug)]
+pub struct Locked {
+    dir: PathBuf,
+    _file: File,
+}
+
+impl Locked {
+    /// The directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The evidence log.
+    ///
+    /// # Errors
+    /// Fails if a line does not parse. A torn last line (from a crash mid-write) is an error too:
+    /// the guard fails closed rather than guess.
+    pub fn read_log(&self) -> Result<Vec<LogEntry>, String> {
+        let path = self.dir.join("log.jsonl");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        BufReader::new(file)
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.as_ref().map_or(true, |line| !line.trim().is_empty()))
+            .map(|(number, line)| {
+                let line = line.map_err(|error| error.to_string())?;
+                serde_json::from_str(&line)
+                    .map_err(|error| format!("log.jsonl line {}: {error}", number + 1))
+            })
+            .collect()
+    }
+
+    /// Appends entries to the evidence log.
+    ///
+    /// # Errors
+    /// Fails if the log cannot be written.
+    pub fn append_log(&self, entries: &[LogEntry]) -> Result<(), String> {
+        append_lines(&self.dir.join("log.jsonl"), entries)
+    }
+
+    /// The bookkeeping, if any.
+    ///
+    /// # Errors
+    /// Fails if the file exists but cannot be parsed.
+    pub fn read_state<T: DeserializeOwned>(&self) -> Result<Option<T>, String> {
+        read_json(&self.dir.join("session.json"))
+    }
+
+    /// Replaces the bookkeeping atomically.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn write_state<T: Serialize>(&self, state: &T) -> Result<(), String> {
+        let text = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
+        write_atomic(&self.dir.join("session.json"), &text)
+    }
+
+    /// Appends a journal record. Journal failures are not fatal: the evidence log is the record.
+    pub fn journal<T: Serialize>(&self, record: &T) {
+        let _ = append_lines(
+            &self.dir.join("journal.jsonl"),
+            std::slice::from_ref(record),
+        );
+    }
+
+    /// Writes a file in the session directory atomically.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn write_file(&self, name: &str, contents: &[u8]) -> Result<(), String> {
+        write_atomic(&self.dir.join(name), contents)
+    }
+}
+
+fn safe_name(session: &str) -> String {
+    let safe = !session.is_empty()
+        && session.len() <= 128
+        && session != "."
+        && session != ".."
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if safe {
+        session.to_owned()
+    } else {
+        format!("h-{}", &evidence::sha256_hex(session.as_bytes())[..32])
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn read_lines<T: DeserializeOwned>(path: &Path) -> Vec<T> {
+    fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn append_lines<T: Serialize>(path: &Path, records: &[T]) -> Result<(), String> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut text = String::new();
+    for record in records {
+        text.push_str(&serde_json::to_string(record).map_err(|error| error.to_string())?);
+        text.push('\n');
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // One write call per batch, so concurrent readers never see half a record from a running
+    // process. No fsync: on macOS it is F_FULLFSYNC, which costs milliseconds on every hook call.
+    // A power failure can lose the newest entries or tear the last line; a torn log fails closed.
+    file.write_all(text.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
+    file.write_all(contents)
+        .map_err(|error| error.to_string())?;
+    drop(file);
+    fs::rename(&temporary, path).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn session_ids_cannot_escape_the_store() {
+        let store = Store::new("/state");
+        assert!(
+            store
+                .session_dir("2b4e-91aa")
+                .ends_with("sessions/2b4e-91aa")
+        );
+        let escaped = store.session_dir("../../etc");
+        assert!(escaped.starts_with("/state/guard/sessions"));
+        assert!(
+            escaped
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("h-")
+        );
+    }
+
+    #[test]
+    fn the_key_is_created_once_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let seed = store.key_seed().unwrap();
+        assert_eq!(seed.len(), 64);
+        assert_eq!(store.key_seed().unwrap(), seed);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("guard/key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn locks_are_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let held = store.lock("s").unwrap();
+        let other = std::thread::spawn({
+            let store = store.clone();
+            move || store.lock("s").map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert!(other.join().unwrap().is_ok());
+    }
+}

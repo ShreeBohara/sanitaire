@@ -43,6 +43,12 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 A decision is a pure function of the facts and the policy, so replaying the same requests from the
 same configuration reproduces the log byte for byte. The property tests check exactly that.
 
+`evaluate` runs steps 1 to 4 and stops: it returns the verdict without recording anything,
+moving any node between compartments or advancing the clock. A caller uses it to ask a human for
+an approval *before* submitting an action. Submitting an exposed subject's unapproved
+high-sensitivity action would make it infected (step 5) before anyone could answer. The property
+tests check that `evaluate` predicts every `decide` exactly and leaves the log untouched.
+
 ## Exposure
 
 Data on an edge is untrusted if its label says so, if it came from a feed, or if it left a node
@@ -80,6 +86,30 @@ Two checks keep the policies honest:
   policy can only distinguish entities it names, and one fresh entity stands for all the others.
   If the schema ever gains entity attributes, the check must move to SMT-based analysis
   (`cedar-policy-symcc`).
+
+## Resuming from the log
+
+The evidence log is enough to rebuild a kernel. `Kernel::resume(config, entries)` verifies the
+chain, then replays each event's effect on state without emitting anything:
+- registered nodes;
+- recorded flows, which recompute exposure;
+- transitions, which must start from the compartment the earlier events produced;
+- allowed credential requests (holdings), endorsements, requested revocations and releases.
+
+New entries continue the same chain, and the clock resumes after the last logged timestamp even if
+the wall clock has stepped backwards. An entry from another kernel or episode, timestamps that do
+not increase, or a transition that contradicts the history refuse to resume: a log edited and
+re-hashed by someone without the checkpoint key still fails if it contradicts itself. Sink
+profiles are configuration, not events, so the caller registers them again.
+
+`Kernel::resume_trusted` checks only sequence numbers and hash links, not each entry's hash. It is
+for a log that only the caller can write and that it verifies fully elsewhere. Recomputing every
+hash dominates the cost of resuming a long log: 1,800 entries take 23 ms to verify and about 3 ms
+to parse and replay. `sanitaire guard` resumes this way on every hook call. A property test
+requires a kernel resumed from another's log, by either method, to reach the same state and
+produce the same effects for every later operation.
+
+Resuming is a Rust API for now. The bindings will gain it when a Python or Node caller needs it.
 
 ## Evidence and tokens
 
@@ -123,7 +153,7 @@ response = kernel.call({"op": "exposure"})
 |---|---|
 | Unit tests | Clock, lattice, graph, gate, evidence and token behavior, including tampering |
 | Exhaustive gate check | Cedar baseline = reference rule on all 240 inputs |
-| Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, the log verifies, replay is byte-identical |
+| Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, `evaluate` predicts `decide`, the log verifies, replay is byte-identical, and a kernel resumed from the log behaves like the original |
 | Non-vacuity witnesses | Random operations really reach every transition, revocations, and allowed high-sensitivity actions, so the properties are not passing vacuously |
 | Conformance vectors | `conformance/vectors/*.json`: the Rust, Python and Node runtimes reproduce every response exactly |
 | Fuzzing | `fuzz/`: API requests, tokens, policies and log entries (`just fuzz <target>`), weekly in CI |
@@ -152,8 +182,10 @@ Measured on an Apple M3 Pro with `just latency`. CI does not gate on these numbe
   size limits are Phase 4 design work.
 - The narrowing check refuses updates that would need more than two million evaluations; such an
   update has to be split.
-- The in-process evidence log grows without bound. Shipping it to the control plane and truncating
-  it after a checkpoint is Phase 7 work.
+- The in-process evidence log grows without bound, and resuming replays all of it. Shipping it to
+  the control plane and truncating it after a checkpoint is Phase 7 work.
+- The kernel loads its Cedar schema from `policy/sanitaire.cedarschema.json`, which parses several
+  times faster than the schema language; a test keeps it equal to `policy/sanitaire.cedarschema`.
 - The Kani proof harness for the gate is not done.
 - **No WebAssembly build yet.** napi-rs 3 can build the same crate for `wasm32-wasip1-threads`, but
   `biscuit-auth` 6.0 (the latest stable release) does not compile for WASI: on any `wasm32` target it

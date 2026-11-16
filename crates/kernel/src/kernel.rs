@@ -36,6 +36,27 @@ pub struct Ruling {
     pub events: Vec<Event>,
 }
 
+/// What the gate would decide on a request, computed without recording anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    /// The verdict.
+    pub verdict: Verdict,
+    /// Policies that determined it.
+    pub policy: String,
+    /// Reason codes, as [`Ruling::reasons`].
+    pub reasons: Vec<String>,
+}
+
+/// Everything [`Kernel::decide`] needs, computed by the pure part of the gate.
+struct Assessment {
+    subject: Ix,
+    subject_compartment: Seiqr,
+    facts: Facts,
+    verdict: Verdict,
+    policies: Vec<String>,
+    reasons: Vec<String>,
+}
+
 /// A provenance kernel. See the [crate documentation](crate).
 ///
 /// Every mutating operation validates its input before changing anything, so a failed operation
@@ -115,6 +136,170 @@ impl Kernel {
         Self::new(serde_json::from_str(config)?)
     }
 
+    /// Rebuilds a kernel from its own evidence log, so a process can stop and a later one can
+    /// carry on where it left off. The log is the state: replaying its events restores the
+    /// contact graph, compartments, endorsements, held credentials and requested revocations, and
+    /// new entries continue the same hash chain.
+    ///
+    /// Sink profiles are configuration, not events, so the caller registers them again. The clock
+    /// resumes after the last logged timestamp even if the wall clock has stepped backwards.
+    ///
+    /// # Errors
+    /// Fails if the chain does not verify, an event was emitted by another kernel or episode,
+    /// timestamps do not increase, or an event contradicts the state the earlier events produce
+    /// (for example a transition whose `from` is not the node's compartment). A log that fails to
+    /// resume must be treated as tampered with.
+    pub fn resume(config: KernelConfig, entries: Vec<LogEntry>) -> Result<Self, KernelError> {
+        let problems = evidence::verify_chain(&entries);
+        Self::resume_checked(config, entries, &problems)
+    }
+
+    /// Like [`Kernel::resume`], but checks only the log's sequence numbers and hash links, not
+    /// each entry's hash ([`evidence::verify_links`]). Replay still rejects a history that
+    /// contradicts itself. For a log the caller keeps where only it can write and verifies fully
+    /// elsewhere: recomputing every hash dominates the cost of resuming a long log.
+    ///
+    /// # Errors
+    /// As [`Kernel::resume`], except that an entry edited in place without breaking the links and
+    /// without contradicting the rest of the history is not detected.
+    pub fn resume_trusted(
+        config: KernelConfig,
+        entries: Vec<LogEntry>,
+    ) -> Result<Self, KernelError> {
+        let problems = evidence::verify_links(&entries);
+        Self::resume_checked(config, entries, &problems)
+    }
+
+    fn resume_checked(
+        config: KernelConfig,
+        entries: Vec<LogEntry>,
+        problems: &[String],
+    ) -> Result<Self, KernelError> {
+        if !problems.is_empty() {
+            return Err(KernelError::InvalidRequest(format!(
+                "the log does not verify: {}",
+                problems.join("; ")
+            )));
+        }
+        let mut kernel = Self::new(config)?;
+        let mut last: Option<&Hlc> = None;
+        for entry in &entries {
+            let event = &entry.event;
+            let expected_id = format!("{}@{}", entry.seq, kernel.kernel.0);
+            if event.actor != kernel.kernel
+                || event.episode != kernel.episode
+                || event.id.0 != expected_id
+                || event.hlc.node != kernel.kernel.0
+            {
+                return Err(KernelError::InvalidRequest(format!(
+                    "entry {} was not emitted by this kernel and episode",
+                    entry.seq
+                )));
+            }
+            if last.is_some_and(|last| *last >= event.hlc) {
+                return Err(KernelError::InvalidRequest(format!(
+                    "entry {}: timestamps do not increase",
+                    entry.seq
+                )));
+            }
+            last = Some(&event.hlc);
+            kernel.replay(event).map_err(|error| {
+                KernelError::InvalidRequest(format!("entry {}: {error}", entry.seq))
+            })?;
+        }
+        // A kernel moves every node that exposure reaches into `exposed` (T1) in the same
+        // operation, so in a history it wrote no node is exposed in its current epoch while clean.
+        // A log whose transition was removed and whose hashes were recomputed fails here.
+        for (_, node) in kernel.graph.nodes() {
+            if node.exposed_since().is_some()
+                && matches!(node.compartment, Seiqr::Susceptible | Seiqr::Recovered)
+            {
+                return Err(KernelError::InvalidRequest(format!(
+                    "{} was exposed, but the log never moves it out of {:?}",
+                    node.id.0, node.compartment
+                )));
+            }
+        }
+        if let Some(last) = last {
+            kernel.clock.advance_past(last);
+        }
+        kernel.log = EvidenceLog::continuing(entries);
+        Ok(kernel)
+    }
+
+    /// Applies one logged event's effect on state, without emitting anything.
+    fn replay(&mut self, event: &Event) -> Result<(), KernelError> {
+        match &event.body {
+            EventBody::NodeRegistered {
+                node,
+                kind,
+                sensitivity,
+                criticality,
+            } => {
+                self.graph
+                    .add_node(node.clone(), *kind, *sensitivity, *criticality)?;
+            }
+            EventBody::EdgeRecorded {
+                from,
+                to,
+                kind,
+                label,
+            } => {
+                let (from, to) = (self.graph.require(from)?, self.graph.require(to)?);
+                // Compartments change only through the `state_changed` events that follow.
+                self.graph.insert_edge(
+                    from,
+                    to,
+                    *kind,
+                    label.integrity == Integrity::Untrusted,
+                    event.hlc.clone(),
+                    event.id.clone(),
+                );
+            }
+            EventBody::StateChanged { node, from, to, .. } => {
+                let ix = self.graph.require(node)?;
+                let actual = self.graph.node(ix).compartment;
+                if actual != *from {
+                    return Err(KernelError::InvalidTransition(format!(
+                        "{} moves from {from:?}, but replay has it {actual:?}",
+                        node.0
+                    )));
+                }
+                self.graph.set_compartment(ix, *to);
+            }
+            EventBody::Decision {
+                subject,
+                action,
+                resource,
+                verdict,
+                ..
+            } => {
+                if *verdict == Verdict::Allow
+                    && action == action_name(GateAction::RequestCredential)
+                    && let Some(resource) = resource
+                {
+                    self.holdings
+                        .entry(subject.clone())
+                        .or_default()
+                        .insert(resource.clone());
+                }
+            }
+            EventBody::EndorsementGranted {
+                value, endorsement, ..
+            } => self.endorsements.record(value, endorsement),
+            EventBody::RevocationRequested { credential, .. } => {
+                self.revoked.insert(credential.clone());
+            }
+            EventBody::Released { node, .. } => {
+                let ix = self.graph.require(node)?;
+                self.graph.start_epoch(ix, event.hlc.clone())?;
+                self.holdings.remove(node);
+            }
+            EventBody::ContainmentAction { .. } | EventBody::RevocationProbed { .. } => {}
+        }
+        Ok(())
+    }
+
     /// Handles a request. Never panics: failures come back as [`ApiResponse::Error`].
     pub fn handle(&mut self, request: ApiRequest) -> ApiResponse {
         self.dispatch(request).unwrap_or_else(ApiResponse::from)
@@ -165,6 +350,18 @@ impl Kernel {
                     policy,
                     reasons,
                     events,
+                }
+            }
+            ApiRequest::Evaluate { request } => {
+                let Evaluation {
+                    verdict,
+                    policy,
+                    reasons,
+                } = self.evaluate(&request)?;
+                ApiResponse::Evaluation {
+                    verdict,
+                    policy,
+                    reasons,
                 }
             }
             ApiRequest::Endorse {
@@ -327,6 +524,85 @@ impl Kernel {
     /// Fails if the subject (or a minting recipient) is unknown, the resource's kind does not fit
     /// the action, or a policy errors. Callers must treat an error as a denial.
     pub fn decide(&mut self, request: &GateRequest) -> Result<Ruling, KernelError> {
+        // Tick a copy, so a request that fails does not even advance the clock.
+        let mut clock = self.clock.clone();
+        let now = clock.tick();
+        let Assessment {
+            subject,
+            subject_compartment,
+            facts,
+            verdict,
+            policies,
+            reasons,
+        } = self.assess(request, &now)?;
+        self.clock = clock;
+
+        let decision = self.emit_at(
+            now,
+            EventBody::Decision {
+                subject: request.subject.clone(),
+                action: action_name(request.action).to_owned(),
+                resource: Some(request.resource.clone()),
+                verdict,
+                policy: policies.join(","),
+                reasons: reasons.clone(),
+                argument_labels: request
+                    .arguments
+                    .iter()
+                    .map(|(name, argument)| (name.clone(), argument.label.clone()))
+                    .collect(),
+            },
+        )?;
+        let mut events = vec![decision];
+        if verdict == Verdict::Deny && subject_compartment == Seiqr::Exposed && facts.is_trifecta()
+        {
+            let evidence = vec![events[0].id.clone()];
+            events.push(self.transition(
+                subject,
+                Seiqr::Infected,
+                "denied a high-sensitivity action while exposed (T2)".to_owned(),
+                evidence,
+            )?);
+            events.extend(self.fence(subject)?);
+        }
+        if verdict == Verdict::Allow && request.action == GateAction::RequestCredential {
+            self.holdings
+                .entry(request.subject.clone())
+                .or_default()
+                .insert(request.resource.clone());
+        }
+        Ok(Ruling {
+            verdict,
+            policy: policies.join(","),
+            reasons,
+            events,
+        })
+    }
+
+    /// What the gate would decide on `request` now, without recording a decision, moving the
+    /// subject between compartments, or advancing the clock. A caller uses it to ask a human for
+    /// an approval *before* submitting an action: submitting an exposed subject's unapproved
+    /// high-sensitivity action would make it infected (T2) before anyone could answer.
+    ///
+    /// # Errors
+    /// Fails exactly when [`Kernel::decide`] would.
+    pub fn evaluate(&self, request: &GateRequest) -> Result<Evaluation, KernelError> {
+        let now = self.clock.clone().tick();
+        let Assessment {
+            verdict,
+            policies,
+            reasons,
+            ..
+        } = self.assess(request, &now)?;
+        Ok(Evaluation {
+            verdict,
+            policy: policies.join(","),
+            reasons,
+        })
+    }
+
+    /// The pure part of the gate: facts, Cedar verdict and reasons for `request` at time `now`.
+    fn assess(&self, request: &GateRequest, now: &Hlc) -> Result<Assessment, KernelError> {
         let subject = self.graph.require(&request.subject)?;
         let resource = self.graph.index_of(&request.resource);
         let expected = match request.action {
@@ -354,7 +630,6 @@ impl Kernel {
         };
 
         let profile = self.profile(&request.resource, resource);
-        let now = self.clock.tick();
         let names: Vec<&String> = match &profile.authority_args {
             Some(names) => names.iter().collect(),
             None => request.arguments.keys().collect(),
@@ -368,7 +643,7 @@ impl Kernel {
             };
             let standing =
                 self.endorsements
-                    .standing(&request.resource, name, value.as_deref(), label, &now);
+                    .standing(&request.resource, name, value.as_deref(), label, now);
             match standing {
                 Standing::Untrusted => untrusted_names.push(name.clone()),
                 Standing::Endorsed => endorsed_names.push(name.clone()),
@@ -408,48 +683,13 @@ impl Kernel {
         }
         reasons.sort();
         reasons.dedup();
-
-        let decision = self.emit_at(
-            now,
-            EventBody::Decision {
-                subject: request.subject.clone(),
-                action: action_name(request.action).to_owned(),
-                resource: Some(request.resource.clone()),
-                verdict: ruling.verdict,
-                policy: ruling.policies.join(","),
-                reasons: reasons.clone(),
-                argument_labels: request
-                    .arguments
-                    .iter()
-                    .map(|(name, argument)| (name.clone(), argument.label.clone()))
-                    .collect(),
-            },
-        )?;
-        let mut events = vec![decision];
-        if ruling.verdict == Verdict::Deny
-            && subject_compartment == Seiqr::Exposed
-            && facts.is_trifecta()
-        {
-            let evidence = vec![events[0].id.clone()];
-            events.push(self.transition(
-                subject,
-                Seiqr::Infected,
-                "denied a high-sensitivity action while exposed (T2)".to_owned(),
-                evidence,
-            )?);
-            events.extend(self.fence(subject)?);
-        }
-        if ruling.verdict == Verdict::Allow && request.action == GateAction::RequestCredential {
-            self.holdings
-                .entry(request.subject.clone())
-                .or_default()
-                .insert(request.resource.clone());
-        }
-        Ok(Ruling {
+        Ok(Assessment {
+            subject,
+            subject_compartment,
+            facts,
             verdict: ruling.verdict,
-            policy: ruling.policies.join(","),
+            policies: ruling.policies,
             reasons,
-            events,
         })
     }
 

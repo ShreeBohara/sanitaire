@@ -125,6 +125,26 @@
         },
         {
           "additionalProperties": false,
+          "description": "What the gate would decide on a request, without recording a decision, changing any\ncompartment or advancing the clock (§6). Callers use it to ask a human for an approval\nbefore submitting an action.",
+          "properties": {
+            "op": {
+              "const": "evaluate",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/GateRequest",
+              "description": "The request."
+            }
+          },
+          "required": [
+            "op",
+            "request"
+          ],
+          "title": "EvaluateOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Record an endorsement produced by a deterministic validator or a bound approval (§5.3).",
           "properties": {
             "approved_by": {
@@ -541,6 +561,39 @@
             "events"
           ],
           "title": "DecisionResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What the gate would decide. Nothing was recorded.",
+          "properties": {
+            "policy": {
+              "description": "Identifiers of the policies that determined the verdict.",
+              "type": "string"
+            },
+            "reasons": {
+              "description": "Reason codes, as in a decision.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "evaluation",
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/Verdict",
+              "description": "The verdict."
+            }
+          },
+          "required": [
+            "result",
+            "verdict",
+            "policy",
+            "reasons"
+          ],
+          "title": "EvaluationResult",
           "type": "object"
         },
         {

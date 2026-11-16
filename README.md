@@ -12,8 +12,22 @@ Sanitaire is an open-source containment layer for AI agent swarms.
   swarm, leaving signed containment receipts.
 
 > **Status: pre-alpha, Phase 3 of 10 (coding agents and CI).** The semantics, formal model and
-> threat model came first; the Rust kernel and its Python and Node bindings implement them, and
-> `sanitaire scan` finds agent attack paths in CI. Nothing is published to a package registry yet.
+> threat model came first; the Rust kernel and its Python and Node bindings implement them.
+> `sanitaire scan` finds agent attack paths in CI, and `sanitaire guard` gates Claude Code sessions
+> by what they have read. Nothing is published to a package registry yet.
+
+## Try the guard
+
+```bash
+cargo install --path crates/cli   # until release binaries exist
+sanitaire guard install           # Claude Code hooks in ~/.claude/settings.json
+sanitaire guard doctor
+```
+
+From then on, a Claude Code session that reads a web page, an issue or an MCP result can't push,
+publish, deploy, send data to a new host or read a credential without your approval. The approval
+is bound to the exact command. Ordinary work is not interrupted. See the
+[guide](docs/guard.md).
 
 ## Why
 
@@ -49,6 +63,7 @@ That is Sanitaire's job.
 | [`docs/adr/`](docs/adr) | Architecture decisions |
 | [`crates/kernel`](crates/kernel) | The provenance kernel: contact graph, compartments, Cedar gate, evidence log, provenance tokens ([guide](docs/kernel.md)) |
 | [`crates/scan`](crates/scan) | `sanitaire scan`: attack paths for AI agents in CI workflows and agent configurations, as text, JSON or SARIF ([guide](docs/scan.md)) |
+| [`crates/guard`](crates/guard) | `sanitaire guard`: Claude Code hooks backed by a per-session kernel, with incident replays of Clinejection, PocketOS and the GitHub and Supabase MCP leaks ([guide](docs/guard.md)) |
 | [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |
 | [`python/sdk`](python/sdk), [`ts/kernel`](ts/kernel) | The kernel in Python (PyO3) and Node (napi-rs), behind one JSON boundary |
 | [`conformance/vectors`](conformance/vectors) | Documents every runtime must reproduce exactly |
@@ -66,6 +81,7 @@ just test         # Rust, Python and TypeScript tests, including the conformance
 just codegen      # regenerate schema, fixtures, conformance expectations, Pydantic and TypeScript types
 just tla          # model-check the cascade protocol
 just latency      # decision-latency percentiles and exposure timings
+just guard-latency  # hook latency, process start included
 just fuzz policies 60   # fuzz a target (needs a nightly toolchain and cargo-fuzz)
 just ci           # everything CI runs
 ```

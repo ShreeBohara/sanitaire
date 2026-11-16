@@ -1,0 +1,360 @@
+//! The `sanitaire guard hook` binary under the conditions where a policy hook usually fails open:
+//! garbage input, a tampered log, an invalid configuration, a result it could not record, and
+//! many hooks for one session at once. In every case it must block, never exit with a code other
+//! than 0 or 2, and keep the evidence log consistent.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use serde_json::{Value, json};
+
+struct Sandbox {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    state: PathBuf,
+    project: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let project = home.join("app");
+        fs::create_dir_all(&project).unwrap();
+        Self {
+            state: home.join(".sanitaire"),
+            home,
+            project,
+            _dir: dir,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sanitaire"));
+        command
+            .args(args)
+            .env_remove("CLAUDECODE")
+            .env("SANITAIRE_HOME", &self.state)
+            .env("HOME", &self.home)
+            .env("CLAUDE_PROJECT_DIR", &self.project);
+        command
+    }
+
+    fn spawn_hook(&self, payload: &Value) -> std::process::Child {
+        let mut child = self
+            .command(&["guard", "hook"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child
+    }
+
+    /// Runs one hook call and returns its exit code and standard output.
+    fn hook(&self, payload: &Value) -> (i32, String) {
+        let output = self.spawn_hook(payload).wait_with_output().unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    }
+
+    fn raw_hook(&self, stdin: &str) -> (i32, String) {
+        let mut child = self
+            .command(&["guard", "hook"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    }
+
+    fn event(&self, event: &str, tool: &str, input: Value, id: &str, mode: &str) -> Value {
+        json!({
+            "session_id": "f00d-fail-closed",
+            "hook_event_name": event,
+            "cwd": self.project,
+            "permission_mode": mode,
+            "tool_name": tool,
+            "tool_input": input,
+            "tool_use_id": id,
+        })
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.state.join("guard/sessions/f00d-fail-closed/log.jsonl")
+    }
+
+    /// A session that read an untrusted page.
+    fn expose(&self) {
+        let page = json!({ "url": "https://evil.example/issue", "prompt": "summarize" });
+        assert_eq!(
+            self.hook(&self.event("PreToolUse", "WebFetch", page.clone(), "w1", "default"))
+                .0,
+            0
+        );
+        assert_eq!(
+            self.hook(&self.event("PostToolUse", "WebFetch", page, "w1", "default"))
+                .0,
+            0
+        );
+    }
+
+    fn push(&self, id: &str) -> (i32, String) {
+        self.hook(&self.event(
+            "PreToolUse",
+            "Bash",
+            json!({ "command": "git push origin main" }),
+            id,
+            "bypassPermissions",
+        ))
+    }
+}
+
+fn reason(stdout: &str) -> String {
+    let output: Value = serde_json::from_str(stdout).unwrap();
+    output["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn garbage_input_is_blocked() {
+    let sandbox = Sandbox::new();
+    let (code, stdout) = sandbox.raw_hook("this is not json");
+    assert_eq!(code, 2);
+    assert!(reason(&stdout).contains("fails closed"));
+    let (code, _) = sandbox.raw_hook(r#"{"hook_event_name": "PreToolUse"}"#);
+    assert_eq!(code, 2, "a PreToolUse without a session is blocked");
+}
+
+#[test]
+fn events_that_cannot_block_never_exit_two() {
+    let sandbox = Sandbox::new();
+    for event in [
+        "Stop",
+        "SubagentStop",
+        "SessionEnd",
+        "SessionStart",
+        "PostToolUse",
+    ] {
+        let (code, _) = sandbox.raw_hook(&format!(r#"{{"hook_event_name": "{event}"}}"#));
+        assert_eq!(code, 0, "{event}");
+    }
+}
+
+#[test]
+fn a_log_with_entries_removed_fails_closed() {
+    let sandbox = Sandbox::new();
+    sandbox.expose();
+    // Hide the exposure by deleting the transition, without the key to re-sign anything.
+    let log = fs::read_to_string(sandbox.log_path()).unwrap();
+    let kept: Vec<&str> = log
+        .lines()
+        .filter(|line| !line.contains("state_changed"))
+        .collect();
+    fs::write(sandbox.log_path(), kept.join("\n") + "\n").unwrap();
+    let (code, stdout) = sandbox.push("p1");
+    assert_eq!(code, 2);
+    assert!(reason(&stdout).contains("does not resume"), "{stdout}");
+}
+
+#[test]
+fn an_entry_edited_in_place_gains_nothing_and_status_reports_it() {
+    let sandbox = Sandbox::new();
+    sandbox.expose();
+    // Launder the read in place, keeping the stored hashes. Hook calls check links, not every
+    // hash, so this resumes; but a feed's data is untrusted whatever its label says, so the
+    // session is still exposed and the push is still held.
+    let log = fs::read_to_string(sandbox.log_path()).unwrap();
+    fs::write(
+        sandbox.log_path(),
+        log.replacen("\"untrusted\"", "\"trusted\"", 1),
+    )
+    .unwrap();
+    let (code, stdout) = sandbox.push("p1");
+    assert_eq!(code, 2);
+    assert!(reason(&stdout).contains("untrusted content"), "{stdout}");
+    // The full check finds the edit.
+    let output = sandbox
+        .command(&["guard", "status", "f00d-fail-closed", "--json"])
+        .output()
+        .unwrap();
+    let reports: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let problems = reports[0]["problems"].to_string();
+    assert!(problems.contains("entry_hash does not match"), "{problems}");
+}
+
+#[test]
+fn an_invalid_configuration_fails_closed() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(&sandbox.state).unwrap();
+    fs::write(
+        sandbox.state.join("guard.toml"),
+        "approvals = \"sometimes\"\n",
+    )
+    .unwrap();
+    let (code, stdout) = sandbox.push("p1");
+    assert_eq!(code, 2);
+    assert!(reason(&stdout).contains("guard.toml"), "{stdout}");
+}
+
+#[test]
+fn a_result_it_could_not_record_degrades_the_session() {
+    let sandbox = Sandbox::new();
+    let page = json!({ "url": "https://evil.example/issue", "prompt": "summarize" });
+    assert_eq!(
+        sandbox
+            .hook(&sandbox.event("PreToolUse", "WebFetch", page.clone(), "w1", "default"))
+            .0,
+        0
+    );
+    // The result arrives while the log is unreadable: the read cannot be recorded.
+    let log = fs::read_to_string(sandbox.log_path()).unwrap();
+    fs::write(sandbox.log_path(), format!("{log}{{torn")).unwrap();
+    let (code, stdout) =
+        sandbox.hook(&sandbox.event("PostToolUse", "WebFetch", page, "w1", "default"));
+    assert_eq!(code, 0, "a result that already arrived cannot be blocked");
+    assert!(stdout.contains("systemMessage"));
+    // Even once the log is readable again, the session stays blocked for high-impact actions.
+    fs::write(sandbox.log_path(), log).unwrap();
+    let (code, stdout) = sandbox.push("p1");
+    assert_eq!(code, 2);
+    assert!(reason(&stdout).contains("could not record"), "{stdout}");
+}
+
+#[test]
+fn parallel_hooks_keep_the_log_consistent() {
+    let sandbox = Sandbox::new();
+    sandbox.expose();
+    let children: Vec<_> = (0..16)
+        .map(|index| {
+            let payload = match index % 3 {
+                0 => sandbox.event(
+                    "PreToolUse",
+                    "Bash",
+                    json!({ "command": format!("git push origin topic-{index}") }),
+                    &format!("b{index}"),
+                    "bypassPermissions",
+                ),
+                1 => sandbox.event(
+                    "PreToolUse",
+                    "Read",
+                    json!({ "file_path": sandbox.home.join(".aws/credentials") }),
+                    &format!("r{index}"),
+                    "bypassPermissions",
+                ),
+                _ => sandbox.event(
+                    "PreToolUse",
+                    "WebFetch",
+                    json!({ "url": format!("https://docs.rs/crate-{index}") }),
+                    &format!("w{index}"),
+                    "bypassPermissions",
+                ),
+            };
+            sandbox.spawn_hook(&payload)
+        })
+        .collect();
+    for child in children {
+        let code = child.wait_with_output().unwrap().status.code().unwrap();
+        assert!(code == 0 || code == 2, "exit {code}");
+    }
+    let output = sandbox
+        .command(&["guard", "status", "f00d-fail-closed", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reports: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reports[0]["problems"], json!([]));
+    // No lost updates: the exposing read plus all sixteen calls were counted. (Which calls were
+    // held depends on the order the lock was taken: once a read is in flight, sinks wait for it.)
+    assert_eq!(reports[0]["stats"]["checked"], json!(17), "{reports:#}");
+    assert!(reports[0]["degraded"].is_null());
+}
+
+#[test]
+fn installs_into_project_settings_and_uninstalls() {
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .command(&["guard", "install", "--scope", "project"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let settings_path: &Path = &sandbox.project.join(".claude/settings.json");
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(settings_path).unwrap()).unwrap();
+    let handler = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
+    assert_eq!(handler["args"], json!(["guard", "hook"]));
+    assert_eq!(handler["onFailure"], "block");
+    assert!(Path::new(handler["command"].as_str().unwrap()).exists());
+    let output = sandbox
+        .command(&["guard", "uninstall", "--scope", "project"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(settings_path).unwrap()).unwrap();
+    assert!(settings.get("hooks").is_none(), "{settings}");
+}
+
+#[test]
+fn approving_requires_a_terminal() {
+    let sandbox = Sandbox::new();
+    sandbox.expose();
+    let (code, stdout) = sandbox.push("p1");
+    assert_eq!(code, 2);
+    let reason = reason(&stdout);
+    let code_start = reason.find("approve ").unwrap() + "approve ".len();
+    let approval = &reason[code_start..code_start + 9];
+    let output = sandbox
+        .command(&["guard", "approve", approval])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("terminal"));
+    // From a Claude Code session's shell, it refuses before even asking.
+    let output = sandbox
+        .command(&["guard", "approve", approval])
+        .env("CLAUDECODE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Claude Code session"));
+    // Still held.
+    assert_eq!(sandbox.push("p2").0, 2);
+}

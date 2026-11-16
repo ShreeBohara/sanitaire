@@ -1,8 +1,10 @@
 //! The `sanitaire` command-line interface.
 //!
-//! `scan` finds attack paths for AI agents in a repository. Schema and conformance tooling serve
-//! code generation. `guard`, `gateway`, `serve`, `verify` and `replay` arrive in later phases (see
-//! `docs/roadmap.md`).
+//! `scan` finds attack paths for AI agents in a repository. `guard` is a provenance guard for
+//! Claude Code, run through its hooks. Schema and conformance tooling serve code generation.
+//! `gateway`, `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
+
+mod guard;
 
 use std::{
     fs,
@@ -28,6 +30,9 @@ struct Cli {
 enum Command {
     /// Find attack paths for AI agents: CI workflows, agent settings and MCP configurations.
     Scan(ScanArgs),
+    /// Guard Claude Code sessions: after an untrusted read, high-impact actions need approval.
+    #[command(subcommand)]
+    Guard(guard::GuardCommand),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -101,6 +106,7 @@ enum SchemaCommand {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Scan(args) => scan(&args),
+        Command::Guard(command) => guard::run(command),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),
