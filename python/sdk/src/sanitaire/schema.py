@@ -688,6 +688,29 @@ class ContainOp(BaseModel):
     """
 
 
+class EvaluationResult(BaseModel):
+    """
+    What the gate would decide. Nothing was recorded.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    policy: str
+    """
+    Identifiers of the policies that determined the verdict.
+    """
+    reasons: list[str]
+    """
+    Reason codes, as in a decision.
+    """
+    result: Literal["evaluation"]
+    verdict: Verdict
+    """
+    The verdict.
+    """
+
+
 class CompartmentResult(BaseModel):
     """
     A node's compartment.
@@ -1337,6 +1360,23 @@ class DecideOp(BaseModel):
     """
 
 
+class EvaluateOp(BaseModel):
+    """
+    What the gate would decide on a request, without recording a decision, changing any
+    compartment or advancing the clock (§6). Callers use it to ask a human for an approval
+    before submitting an action.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["evaluate"]
+    request: GateRequest
+    """
+    The request.
+    """
+
+
 class Event(BaseModel):
     """
     An event in an episode (§3).
@@ -1425,6 +1465,7 @@ type ApiRequest = (
     | RegisterSinkOp
     | RecordEdgeOp
     | DecideOp
+    | EvaluateOp
     | EndorseOp
     | ContainOp
     | ReleaseOp
@@ -1505,6 +1546,7 @@ class LogResult(BaseModel):
 type ApiResponse = (
     EventsResult
     | DecisionResult
+    | EvaluationResult
     | PolicyHashResult
     | CompartmentResult
     | ExposureResult

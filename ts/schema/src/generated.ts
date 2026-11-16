@@ -127,6 +127,7 @@ export type ApiRequest =
   | RegisterSinkOp
   | RecordEdgeOp
   | DecideOp
+  | EvaluateOp
   | EndorseOp
   | ContainOp
   | ReleaseOp
@@ -158,6 +159,7 @@ export type GateAction = "call_tool" | "request_credential" | "mint_credential";
 export type ApiResponse =
   | EventsResult
   | DecisionResult
+  | EvaluationResult
   | PolicyHashResult
   | CompartmentResult
   | ExposureResult
@@ -735,6 +737,15 @@ export interface Argument {
   value?: string | null;
 }
 /**
+ * What the gate would decide on a request, without recording a decision, changing any
+ * compartment or advancing the clock (§6). Callers use it to ask a human for an approval
+ * before submitting an action.
+ */
+export interface EvaluateOp {
+  op: "evaluate";
+  request: GateRequest;
+}
+/**
  * Record an endorsement produced by a deterministic validator or a bound approval (§5.3).
  */
 export interface EndorseOp {
@@ -929,6 +940,21 @@ export interface DecisionResult {
    */
   reasons: string[];
   result: "decision";
+  verdict: Verdict;
+}
+/**
+ * What the gate would decide. Nothing was recorded.
+ */
+export interface EvaluationResult {
+  /**
+   * Identifiers of the policies that determined the verdict.
+   */
+  policy: string;
+  /**
+   * Reason codes, as in a decision.
+   */
+  reasons: string[];
+  result: "evaluation";
   verdict: Verdict;
 }
 /**

@@ -226,6 +226,14 @@ pub enum ApiRequest {
         /// The request.
         request: GateRequest,
     },
+    /// What the gate would decide on a request, without recording a decision, changing any
+    /// compartment or advancing the clock (§6). Callers use it to ask a human for an approval
+    /// before submitting an action.
+    #[schemars(title = "EvaluateOp")]
+    Evaluate {
+        /// The request.
+        request: GateRequest,
+    },
     /// Record an endorsement produced by a deterministic validator or a bound approval (§5.3).
     #[schemars(title = "EndorseOp")]
     Endorse {
@@ -355,6 +363,16 @@ pub enum ApiResponse {
         reasons: Vec<String>,
         /// The decision event and any state change it caused.
         events: Vec<Event>,
+    },
+    /// What the gate would decide. Nothing was recorded.
+    #[schemars(title = "EvaluationResult")]
+    Evaluation {
+        /// The verdict.
+        verdict: Verdict,
+        /// Identifiers of the policies that determined the verdict.
+        policy: String,
+        /// Reason codes, as in a decision.
+        reasons: Vec<String>,
     },
     /// The hash of the policy now in force.
     #[schemars(title = "PolicyHashResult")]

@@ -110,6 +110,18 @@ impl HybridClock {
         Ok(self.current())
     }
 
+    /// Moves the clock past `issued`, a timestamp this clock issued in an earlier run, without
+    /// reading physical time. Used when a kernel resumes from its own log: the next tick is then
+    /// later than every logged event even if the wall clock has since stepped backwards. Unlike
+    /// [`HybridClock::observe`], this applies no skew bound, because the timestamp is the
+    /// kernel's own.
+    pub fn advance_past(&mut self, issued: &Hlc) {
+        if (issued.wall_ms, issued.logical) > (self.wall_ms, self.logical) {
+            self.wall_ms = issued.wall_ms;
+            self.logical = issued.logical;
+        }
+    }
+
     /// The most recent timestamp, without advancing the clock.
     #[must_use]
     pub fn current(&self) -> Hlc {
@@ -162,6 +174,25 @@ mod tests {
         let received = clock.observe(&remote).unwrap();
         assert!(received > remote);
         assert!(clock.tick() > received);
+    }
+
+    #[test]
+    fn a_resumed_clock_ticks_after_its_own_history_even_if_time_went_backwards() {
+        let mut clock = manual(1_000, 0);
+        let issued = Hlc {
+            wall_ms: 5_000,
+            logical: 3,
+            node: "k".into(),
+        };
+        clock.advance_past(&issued);
+        assert!(clock.tick() > issued);
+        // An older timestamp never moves the clock back.
+        clock.advance_past(&Hlc {
+            wall_ms: 10,
+            logical: 0,
+            node: "k".into(),
+        });
+        assert!(clock.current() > issued);
     }
 
     #[test]

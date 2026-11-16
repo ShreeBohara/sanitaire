@@ -11,7 +11,7 @@
     "policies": "",
     "trusted_kernels": []
   },
-  "description": "The sink rule of semantics §6.2: escalation and the confidentiality rule for a clean subject, refined mode for an exposed one, an endorsement bound to one value, and T2 when the same endorsement is replayed for a different value.",
+  "description": "The sink rule of semantics §6.2: escalation and the confidentiality rule for a clean subject, refined mode for an exposed one, an endorsement bound to one value, and T2 when the same endorsement is replayed for a different value; `evaluate` predicts that denial without recording it or infecting the subject.",
   "name": "gate",
   "steps": [
     {
@@ -696,6 +696,62 @@
           "resource": "tool://ci/deploy",
           "subject": "spiffe://example.org/agent/alice"
         }
+      }
+    },
+    {
+      "expect": {
+        "policy": "untrusted-authority",
+        "reasons": [
+          "untrusted_authority:target"
+        ],
+        "result": "evaluation",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "evaluate",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "target": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [
+                  {
+                    "expires": {
+                      "logical": 0,
+                      "node": "spiffe://example.org/sanitaire/kernel",
+                      "wall_ms": 1794086400000
+                    },
+                    "fields": [
+                      "target"
+                    ],
+                    "id": "e-target",
+                    "sink": "tool://ci/deploy",
+                    "validator": "allowlist"
+                  }
+                ],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/page"
+                ]
+              },
+              "value": "sha256:attacker"
+            }
+          },
+          "resource": "tool://ci/deploy",
+          "subject": "spiffe://example.org/agent/alice"
+        }
+      }
+    },
+    {
+      "expect": {
+        "compartment": "exposed",
+        "node": "spiffe://example.org/agent/alice",
+        "result": "compartment"
+      },
+      "request": {
+        "node": "spiffe://example.org/agent/alice",
+        "op": "compartment"
       }
     },
     {
