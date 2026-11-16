@@ -51,7 +51,7 @@ subagent) that made it becomes exposed:
 | MCP writes | MCP tools whose names say they change something (`create_`, `update_`, `send_`, SQL that writes) |
 | Control files | `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json`, `.github/workflows/`, git hooks, shell rc files, package caches |
 | Persistence | `crontab`, `launchctl load`, `systemctl enable` |
-| Opaque commands | `eval`, `bash -c "$X"`, `curl … \| sh`, `python -c`, a command name computed at run time, running a file written after an untrusted read, `xargs` building a command line, programs that drive a terminal (`script`, `expect`, `tmux send-keys`), git configuration that runs code (`-c alias.*`, `GIT_SSH_COMMAND`), git subcommands that are aliases, `LD_PRELOAD` and similar |
+| Opaque commands | `eval`, `bash -c "$X"`, `curl … \| sh`, `python -c`, a command name computed at run time, running a file written after an untrusted read, `xargs` building a command line for anything but read-only tools and formatters, programs that drive a terminal (`script`, `expect`, `tmux send-keys`), git configuration that runs code or loads other configuration (`-c alias.*`, `-c include.path`, `GIT_SSH_COMMAND`, `GIT_CONFIG_GLOBAL`), git subcommands that are aliases, `LD_PRELOAD` and similar |
 
 Three kinds of action are treated more strictly:
 
@@ -266,8 +266,8 @@ snapshot that makes resuming constant-time is planned.
 
 - **Shell parsing is best effort.** The parser follows pipelines, substitutions, `cd`,
   `bash -c`, `env -S`, `eval` of literal strings, `find -exec`, here-documents fed to shells,
-  shell scripts it runs and `npm run` scripts, and checks globs and substitutions for credential
-  paths. It does not run a shell. What it cannot follow is opaque, and an exposed
+  shell scripts it runs and `npm run` scripts, and checks globs, substitutions and `find` searches of
+  the home directory for credential paths. It does not run a shell. What it cannot follow is opaque, and an exposed
   session needs approval to run it. The sandbox is the boundary.
 - **Writes through the shell** are tracked for redirections, `tee`, `cp`, `mv`, `sed -i` and
   `dd`. A build tool that writes files is not seen, so files it writes do not carry exposure.
