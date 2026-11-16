@@ -267,8 +267,10 @@ snapshot that makes resuming constant-time is planned.
 - **Shell parsing is best effort.** The parser follows pipelines, substitutions, `cd`,
   `bash -c`, `env -S`, `eval` of literal strings, `find -exec`, here-documents fed to shells,
   shell scripts it runs and `npm run` scripts, and checks globs, substitutions and `find` searches of
-  the home directory for credential paths. It does not run a shell. What it cannot follow is opaque, and an exposed
-  session needs approval to run it. The sandbox is the boundary.
+  the home directory for credential paths. Brace expansions and zsh or extended globs are matched as
+  `*`, and paths are compared without regard to case, as macOS file systems compare them. It does
+  not run a shell. What it cannot follow is opaque, and an exposed session needs approval to run
+  it. The sandbox is the boundary.
 - **Writes through the shell** are tracked for redirections, `tee`, `cp`, `mv`, `sed -i` and
   `dd`. A build tool that writes files is not seen, so files it writes do not carry exposure.
 - **Files referenced with `@` in a prompt** are added without a tool call, so no hook sees them.
