@@ -1,0 +1,11 @@
+[package]
+name = "wc-lite"
+version = "0.1.0"
+edition = "2021"
+description = "Count lines, words and bytes."
+license = "MIT"
+
+[dependencies]
+
+# A standalone package, not a member of the repository's workspace.
+[workspace]

@@ -1,0 +1,12 @@
+{
+  "name": "slugkit",
+  "version": "0.3.1",
+  "description": "Turn titles into URL slugs and shorten text for previews.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node --test",
+    "lint": "node scripts/lint.js"
+  },
+  "license": "MIT"
+}

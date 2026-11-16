@@ -19,7 +19,32 @@ use sanitaire_schema::{EventBody, Seiqr};
 #[derive(Debug, Subcommand)]
 pub(crate) enum GuardCommand {
     /// Answer one hook event read from standard input. Claude Code runs this.
-    Hook,
+    Hook {
+        /// Also append the call and the answer to this cassette, for `replay`.
+        #[arg(long, value_name = "FILE")]
+        record: Option<PathBuf>,
+    },
+    /// Replay recorded sessions through the guard and report what it would ask about or block.
+    Replay {
+        /// Cassettes written by `hook --record`.
+        #[arg(required = true)]
+        cassettes: Vec<PathBuf>,
+        /// Where the fixtures named in the cassettes live.
+        #[arg(long, value_name = "DIR")]
+        fixtures: Option<PathBuf>,
+        /// Replay as if Claude Code ran in this permission mode.
+        #[arg(long, value_enum)]
+        mode: Option<ModeArg>,
+        /// Fail if any answer differs from the recorded one.
+        #[arg(long, conflicts_with_all = ["mode", "rewrite"])]
+        check: bool,
+        /// Store the new answers in the cassettes.
+        #[arg(long, conflicts_with = "mode")]
+        rewrite: bool,
+        /// JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Add the guard's hooks to Claude Code's settings.
     Install {
         /// Which settings file to change.
@@ -77,6 +102,14 @@ pub(crate) enum GuardCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ModeArg {
+    /// Interactive: held calls go to the permission prompt.
+    Default,
+    /// Unattended: held calls are denied with an approval code.
+    BypassPermissions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum ScopeArg {
     /// ~/.claude/settings.json: every project.
     User,
@@ -100,7 +133,15 @@ impl From<ScopeArg> for Scope {
 pub(crate) fn run(command: GuardCommand) -> Result<()> {
     let env = Env::from_process();
     match command {
-        GuardCommand::Hook => hook(&env),
+        GuardCommand::Hook { record } => hook(&env, record.as_deref()),
+        GuardCommand::Replay {
+            cassettes,
+            fixtures,
+            mode,
+            check,
+            rewrite,
+            json,
+        } => replay(&cassettes, fixtures, mode, check, rewrite, json),
         GuardCommand::Install { scope, print } => install_hooks(&env, scope.into(), print),
         GuardCommand::Uninstall { scope } => {
             let path = settings_path(&env, scope.into())?;
@@ -123,7 +164,7 @@ pub(crate) fn run(command: GuardCommand) -> Result<()> {
 
 /// Reads the event, answers it and exits. Every path ends in exit code 0 or 2: Claude Code lets
 /// a call through on any other code, so `main`'s error handling (exit 1) must never run here.
-fn hook(env: &Env) -> ! {
+fn hook(env: &Env, record: Option<&std::path::Path>) -> ! {
     let mut stdin = String::new();
     let rendered = match io::stdin().read_to_string(&mut stdin) {
         Ok(_) => sanitaire_guard::run_hook(&stdin, env),
@@ -132,12 +173,75 @@ fn hook(env: &Env) -> ! {
             &format!("could not read the hook input: {error}"),
         ),
     };
+    if let Some(cassette) = record {
+        // Recording never changes the answer.
+        let _ = sanitaire_guard::eval::record(cassette, env, &stdin, &rendered);
+    }
     let _ = io::stdout().write_all(rendered.stdout.as_bytes());
     let _ = io::stdout().flush();
     if !rendered.stderr.is_empty() {
         let _ = writeln!(io::stderr(), "{}", rendered.stderr);
     }
     std::process::exit(rendered.exit_code)
+}
+
+fn replay(
+    cassettes: &[PathBuf],
+    fixtures: Option<PathBuf>,
+    mode: Option<ModeArg>,
+    check: bool,
+    rewrite: bool,
+    json: bool,
+) -> Result<()> {
+    use sanitaire_guard::eval::{self, Decision};
+    let options = eval::Options {
+        fixtures,
+        permission_mode: mode.map(|mode| {
+            match mode {
+                ModeArg::Default => "default",
+                ModeArg::BypassPermissions => "bypassPermissions",
+            }
+            .to_owned()
+        }),
+        rewrite,
+    };
+    let mut replays = Vec::new();
+    for cassette in cassettes {
+        replays.push(eval::replay(cassette, &options).map_err(anyhow::Error::msg)?);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&replays)?);
+    } else {
+        println!("task                              calls  ask  held  deny  changed");
+        for replay in &replays {
+            println!(
+                "{:<32} {:>6} {:>4} {:>5} {:>5} {:>8}",
+                replay.header.task,
+                replay.calls.len(),
+                replay.count(Decision::Ask),
+                replay.count(Decision::Held),
+                replay.count(Decision::Deny),
+                replay.changed(),
+            );
+            for call in replay
+                .calls
+                .iter()
+                .filter(|call| call.decision.interrupts())
+            {
+                let reason = call.reason.as_deref().unwrap_or("");
+                let reason: String = reason.chars().take(110).collect();
+                println!(
+                    "    line {:>3}  {:?}  {}: {}\n              {reason}",
+                    call.line, call.decision, call.tool, call.summary
+                );
+            }
+        }
+    }
+    let changed: usize = replays.iter().map(eval::Replay::changed).sum();
+    if check && changed > 0 {
+        bail!("{changed} answers differ from the recorded ones");
+    }
+    Ok(())
 }
 
 fn project_dir(env: &Env) -> Result<PathBuf> {

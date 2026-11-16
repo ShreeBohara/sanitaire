@@ -57,11 +57,16 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   ([guide](/docs/guard), [ADR-0013](/docs/adr/0013-guard-coding-agents-through-hooks-that-fail-closed))
 - [ ] p99 hook overhead < 5 ms: met for ordinary calls (p99 under 3.5 ms); calls that rebuild the
   session's kernel reach p99 5.1–5.8 ms, and long sessions more, until resuming uses a snapshot
-- [ ] False-block rate measured on a 50-task benign coding suite (the benign replays are the
-  start)
+- [ ] False-block rate measured on a 50-task benign coding suite: the suite, the recorder
+  (`sanitaire guard hook --record`), replay and report are built, and 2 of 50 tasks are recorded;
+  the rest need a paid recording run ([evaluation](/docs/eval))
 - [ ] Terminal UI (`sanitaire tui`)
 - [ ] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP
-- [ ] Evaluation harness v0 on an AgentDojo slice, with a nightly regression run
+- [x] Evaluation harness v0: AgentDojo with Sanitaire as the defense against an agent that obeys
+  every injection (worst-case attack success 99.5% → 7.7%, utility 100% → 66%, or 100% with
+  approvals), a bring-your-own-key runner for real models with replayable cassettes, and a nightly
+  regression run that calls no model ([evaluation](/docs/eval))
+- [ ] Real-model AgentDojo runs on one open-weight and one API model (need a key and a budget)
 - [ ] One-command install through Homebrew, cargo, npm and pip
 
 ## How we measure progress

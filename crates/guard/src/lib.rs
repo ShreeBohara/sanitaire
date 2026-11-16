@@ -12,6 +12,7 @@ pub mod classify;
 pub mod config;
 pub mod doctor;
 pub mod engine;
+pub mod eval;
 pub mod hook;
 pub mod install;
 pub mod net;
