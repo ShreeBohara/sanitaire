@@ -979,6 +979,11 @@ fn injects_code(name: &str, value: &Word) -> bool {
         | "GIT_CONFIG_PARAMETERS"
         | "GIT_CONFIG_COUNT"
         | "GIT_EXEC_PATH"
+        | "GIT_CONFIG"
+        | "GIT_CONFIG_GLOBAL"
+        | "GIT_CONFIG_SYSTEM"
+        | "GIT_DIR"
+        | "GIT_TEMPLATE_DIR"
         | "PERL5OPT"
         | "RUBYOPT" => true,
         "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER" | "PAGER" | "EDITOR" | "VISUAL" => {
@@ -998,13 +1003,9 @@ fn injects_code(name: &str, value: &Word) -> bool {
 }
 
 /// Programs whose arguments `xargs` may build from its input without hiding anything the guard
-/// tracks: formatters, linters and file housekeeping.
+/// tracks: read-only tools and formatters. Programs that remove or change files are not here:
+/// paths the guard never sees could reach its own state or a control file.
 const XARGS_SAFE: &[&str] = &[
-    "rm",
-    "rmdir",
-    "mkdir",
-    "touch",
-    "chmod",
     "ls",
     "stat",
     "file",
@@ -1025,11 +1026,9 @@ const XARGS_SAFE: &[&str] = &[
     "clang-format",
     "shellcheck",
     "shfmt",
-    "dos2unix",
     "md5sum",
     "sha256sum",
     "shasum",
-    "kill",
 ];
 
 /// Programs that drive another program through a pseudo-terminal, or type into terminals and
@@ -1064,10 +1063,15 @@ fn hidden_credential(places: &Places, word: &Word) -> Option<(String, &'static s
         .find_map(|token| {
             let literal = token.split(['*', '?', '[']).next().unwrap_or(token);
             let path = places.resolve(literal)?;
-            paths::credential(places, &path)
+            let found = paths::credential(places, &path)
                 .or_else(|| paths::credential_dir(places, &path))
-                .or_else(|| paths::credential_prefix(places, &path))
-                .map(|what| (path, what))
+                .or_else(|| paths::credential_prefix(places, &path));
+            if let Some(what) = found {
+                return Some((path, what));
+            }
+            // The literal part can be just `~`: match the whole glob, as in `~/.*/credentials`.
+            let glob = places.resolve(token)?;
+            paths::glob_reaches_credential(places, &glob).map(|what| (glob, what))
         })
 }
 
@@ -1713,10 +1717,19 @@ fn find_exec(
             command_effects(&nested, source, context, effects);
             if reads {
                 for root in &roots {
-                    if let Some(path) = context.places.resolve(&root.text)
-                        && let Some(what) = paths::credential(context.places, &path)
-                            .or_else(|| paths::credential_dir(context.places, &path))
-                    {
+                    let Some(path) = context.places.resolve(&root.text) else {
+                        continue;
+                    };
+                    let what = paths::credential(context.places, &path)
+                        .or_else(|| paths::credential_dir(context.places, &path))
+                        .or_else(|| {
+                            // A search of the home directory (or above it) reaches credentials
+                            // unless every name filter is for ordinary source or text files.
+                            (paths::contains_credentials(context.places, &path)
+                                && !only_ordinary_names(words))
+                            .then_some("credentials the search can reach")
+                        });
+                    if let Some(what) = what {
                         effects.push(Effect::Credential {
                             node: format!("credential://file{path}"),
                             detail: format!("{what} ({path})"),
@@ -1727,6 +1740,31 @@ fn find_exec(
         }
         index = end + 1;
     }
+}
+
+/// Whether a `find`'s name filters all select ordinary source or text files (`-name '*.md'`), so
+/// it cannot reach credentials. No filter at all means it can.
+fn only_ordinary_names(words: &[Word]) -> bool {
+    const ORDINARY: &[&str] = &[
+        "md", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "h",
+        "cc", "cpp", "hpp", "rb", "php", "swift", "txt", "html", "css", "scss", "svg", "png",
+    ];
+    let filters: Vec<&str> = words
+        .windows(2)
+        .filter(|pair| {
+            matches!(
+                pair[0].text.as_str(),
+                "-name" | "-iname" | "-path" | "-ipath"
+            )
+        })
+        .map(|pair| pair[1].text.as_str())
+        .collect();
+    !filters.is_empty()
+        && filters.iter().all(|filter| {
+            filter.rsplit_once('.').is_some_and(|(stem, extension)| {
+                !stem.is_empty() && ORDINARY.contains(&extension.to_ascii_lowercase().as_str())
+            })
+        })
 }
 
 type MakeSink<'a> = dyn Fn(SinkKind, String, Vec<Arg>) -> Effect + 'a;
@@ -1861,6 +1899,8 @@ const GIT_SUBCOMMANDS: &[&str] = &[
 fn runs_code(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key.starts_with("alias.")
+        || key.starts_with("include.")
+        || key.starts_with("includeif.")
         || key.starts_with("credential.")
         || key.starts_with("filter.")
         || key.starts_with("pager.")

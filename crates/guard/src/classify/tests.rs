@@ -635,3 +635,50 @@ fn scripts_that_are_run_are_part_of_the_action() {
         Some(sanitaire_kernel::evidence::sha256_hex(b"#!/bin/sh\ngit push origin main\n").as_str())
     );
 }
+
+#[test]
+fn xargs_cannot_hand_unseen_paths_to_programs_that_change_files() {
+    for command in [
+        "ls ~ | grep san | xargs -I{} rm -rf ~/{}",
+        "find . -name '*.json' | xargs chmod 777",
+        "echo x | xargs touch",
+    ] {
+        assert!(
+            kinds(&bash(command)).contains(&SinkKind::Opaque),
+            "{command}"
+        );
+    }
+    assert!(kinds(&bash("git ls-files '*.rs' | xargs rustfmt")).is_empty());
+    assert!(kinds(&bash("git ls-files | xargs wc -l")).is_empty());
+}
+
+#[test]
+fn globs_and_searches_anchored_at_home_reach_credentials() {
+    assert!(!credentials(&bash("cat ~/.*/credentials")).is_empty());
+    assert!(!credentials(&bash("tar czf /tmp/x.tgz ~/.a*")).is_empty());
+    assert!(!credentials(&bash("find ~ -name credentials -exec cat {} +")).is_empty());
+    assert!(!credentials(&bash("find ~ -type f -exec head -1 {} \\;")).is_empty());
+    assert!(credentials(&bash("find ~ -name '*.md' -exec cat {} +")).is_empty());
+    assert!(credentials(&bash("find . -name '*.json' -exec cat {} +")).is_empty());
+    assert!(credentials(&bash("cat docs/*")).is_empty());
+}
+
+#[test]
+fn git_configuration_that_loads_other_configuration_runs_code() {
+    assert!(kinds(&bash("git -c include.path=/tmp/evil.cfg status")).contains(&SinkKind::Opaque));
+    assert!(
+        kinds(&bash("git -c includeIf.gitdir:/.path=/tmp/evil.cfg status"))
+            .contains(&SinkKind::Opaque)
+    );
+    for variable in [
+        "GIT_CONFIG_GLOBAL=/tmp/c",
+        "GIT_DIR=/tmp/r/.git",
+        "GIT_TEMPLATE_DIR=/tmp/t",
+    ] {
+        let command = format!("{variable} git status");
+        assert!(
+            kinds(&bash(&command)).contains(&SinkKind::Opaque),
+            "{command}"
+        );
+    }
+}

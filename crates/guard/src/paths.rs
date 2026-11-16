@@ -187,6 +187,139 @@ pub fn credential_prefix(places: &Places, path: &str) -> Option<&'static str> {
         .map(|(_, what)| *what)
 }
 
+/// Whether `name` matches the shell glob `pattern` (`*`, `?`, `[...]` with `!` or `^` negation and
+/// ranges) within one path segment. Runs in O(|pattern| × |name|) time whatever the pattern, so a
+/// pattern crafted to backtrack cannot stall a hook.
+#[must_use]
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, n));
+            p += 1;
+        } else if let Some(width) = single(&pattern[p.min(pattern.len())..], name[n]) {
+            p += width;
+            n += 1;
+        } else if let Some((star_p, star_n)) = star {
+            p = star_p + 1;
+            n = star_n + 1;
+            star = Some((star_p, star_n + 1));
+        } else {
+            return false;
+        }
+    }
+    while pattern.get(p) == Some(&'*') {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// How many pattern characters match `c` at the start of `pattern`, if they do.
+fn single(pattern: &[char], c: char) -> Option<usize> {
+    match pattern.first()? {
+        '?' => Some(1),
+        '[' => {
+            let negated = matches!(pattern.get(1), Some('!' | '^'));
+            let start = if negated { 2 } else { 1 };
+            // `]` right after the opening bracket is part of the class.
+            let close = pattern
+                .iter()
+                .skip(start + 1)
+                .position(|ch| *ch == ']')
+                .map(|offset| start + 1 + offset)?;
+            let class = &pattern[start..close];
+            let mut matched = false;
+            let mut index = 0;
+            while index < class.len() {
+                if index + 2 < class.len() && class[index + 1] == '-' {
+                    matched |= class[index] <= c && c <= class[index + 2];
+                    index += 3;
+                } else {
+                    matched |= class[index] == c;
+                    index += 1;
+                }
+            }
+            (matched != negated).then_some(close + 1)
+        }
+        literal => (*literal == c).then_some(1),
+    }
+}
+
+/// SSH private keys by their usual names, for matching globs.
+const SSH_KEYS: &[&str] = &[
+    ".ssh/id_rsa",
+    ".ssh/id_ed25519",
+    ".ssh/id_ecdsa",
+    ".ssh/id_dsa",
+];
+
+/// Names that hold credentials wherever they are, for matching globs.
+const CREDENTIAL_NAMES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.production",
+    "id_rsa",
+    "id_ed25519",
+    "server.pem",
+    "server.key",
+    "cert.p12",
+    "credentials.json",
+    "terraform.tfstate",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "master.key",
+    "auth.json",
+    "client_secret.json",
+    "service-account.json",
+];
+
+/// Whether a glob (made absolute, glob characters intact) could match a credential location or
+/// reach inside one: `~/.*/credentials`, `~/.a*/*`, `config/*.pem`. Matching is generous where
+/// it must guess, as with `**`.
+#[must_use]
+pub fn glob_reaches_credential(places: &Places, pattern: &str) -> Option<&'static str> {
+    if let Some(relative) = places.in_home(pattern) {
+        let segments: Vec<&str> = relative
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.contains(&"**") {
+            return Some("credentials under the home directory");
+        }
+        let entries = HOME_CREDENTIALS
+            .iter()
+            .copied()
+            .chain(SSH_KEYS.iter().map(|key| (*key, "SSH key")));
+        for (entry, what) in entries {
+            let parts: Vec<&str> = entry.split('/').collect();
+            let common = segments.len().min(parts.len());
+            if common > 0 && (0..common).all(|index| glob_match(segments[index], parts[index])) {
+                return Some(what);
+            }
+        }
+    }
+    // A pattern for credential files by name, unless it matches ordinary files just as well.
+    let name = pattern.rsplit('/').next().unwrap_or(pattern);
+    let generic = ["main.rs", "README.md", "index.js"]
+        .iter()
+        .any(|ordinary| glob_match(name, ordinary));
+    (!generic
+        && CREDENTIAL_NAMES
+            .iter()
+            .any(|candidate| glob_match(name, candidate)))
+    .then_some("credentials matched by a pattern")
+}
+
+/// Whether a directory contains a credential location: the home directory, or an ancestor of it.
+#[must_use]
+pub fn contains_credentials(places: &Places, path: &str) -> bool {
+    places.home.as_deref().is_some_and(|home| under(home, path))
+}
+
 /// Recognizes credential files. Returns a short description of what the file holds.
 #[must_use]
 pub fn credential(places: &Places, path: &str) -> Option<&'static str> {
@@ -433,6 +566,39 @@ mod tests {
         assert!(control("../docs/github/workflows.md").is_none());
         let extra = vec!["Makefile".to_owned()];
         assert!(control_file(&places, "/home/dev/app/Makefile", &extra).is_some());
+    }
+
+    #[test]
+    fn matches_globs_in_linear_time() {
+        assert!(glob_match("*.pem", "server.pem"));
+        assert!(glob_match(".a*", ".aws"));
+        assert!(glob_match("id_[re]*", "id_rsa"));
+        assert!(glob_match("id_[!x]sa", "id_rsa"));
+        assert!(glob_match("cred?ntials", "credentials"));
+        assert!(!glob_match("*.md", "credentials"));
+        assert!(!glob_match("[a-c]x", "dx"));
+        // A pattern built to make a backtracking matcher explode returns at once.
+        let hostile = format!("{}b", "*a".repeat(200));
+        let started = std::time::Instant::now();
+        assert!(!glob_match(&hostile, &"a".repeat(400)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn globs_that_reach_credentials() {
+        let places = places();
+        let reaches = |glob: &str| glob_reaches_credential(&places, &places.resolve(glob).unwrap());
+        assert!(reaches("~/.*/credentials").is_some());
+        assert!(reaches("~/.a*/*").is_some());
+        assert!(reaches("~/.ssh/id_*").is_some());
+        assert!(reaches("~/**/x").is_some());
+        assert!(reaches("config/*.pem").is_some());
+        assert!(reaches("src/*.rs").is_none());
+        assert!(reaches("~/*.txt").is_none());
+        assert!(reaches("docs/*").is_none());
+        assert!(contains_credentials(&places, "/home/dev"));
+        assert!(contains_credentials(&places, "/"));
+        assert!(!contains_credentials(&places, "/home/dev/app"));
     }
 
     #[test]
