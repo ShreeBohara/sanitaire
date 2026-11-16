@@ -160,6 +160,8 @@ struct Building {
     heredocs: Vec<(String, bool)>,
     /// Set after `function`: the next word is the function's name.
     function_name: bool,
+    /// Whether the command began with the keyword `case`.
+    case_header: bool,
 }
 
 impl Parser<'_> {
@@ -198,14 +200,13 @@ impl Parser<'_> {
                     }
                 }
                 // Among a command's arguments, bash rejects `(` but zsh reads a glob:
-                // `ls (a|b)(e:'cmd':)`. Not after `in` (a `case` pattern) or as `name()`.
+                // `ls (a|b)(e:'cmd':)`, `for f in (a|b)`. Not as `name()`, and not for the
+                // first pattern of a `case`.
                 '(' if !current.command.words.is_empty()
                     && self.peek_at(1) != Some(')')
-                    && current
-                        .command
-                        .words
-                        .last()
-                        .is_none_or(|word| word.text != "in") =>
+                    && !(current.case_header
+                        && current.command.words.len() == 2
+                        && current.command.words[1].text == "in") =>
                 {
                     let word = self.read_word_from(true);
                     self.push(&mut current, word);
@@ -293,6 +294,7 @@ impl Parser<'_> {
             }
             if !word.quoted && (KEYWORDS.contains(&word.text.as_str()) || word.text.ends_with("()"))
             {
+                current.case_header |= word.text == "case";
                 return false;
             }
             if assignments && let Some((name, value)) = assignment(&word) {
@@ -837,44 +839,21 @@ fn is_assignment_prefix(text: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Whether a group zsh would read as glob qualifiers runs code. It is a qualifier list when it has
-/// no unquoted `|`, `(` or `~`; then `e` followed by a delimiter (`e:cmd:`, `e'cmd'`) runs the
-/// string and `+name` runs a command or function.
+/// Whether a group can run code as zsh glob qualifiers: `e` followed by a delimiter (`e:cmd:`,
+/// `e'cmd'`) runs the string, and `+name` runs a command or function. zsh reads a group as
+/// qualifiers only without `|` or `(`, but quoting rules decide which of those count, so only a
+/// group with no quotes, escapes, `$` or backquotes is taken to be a plain glob.
 fn qualifiers_run_code(group: &str) -> bool {
-    let mut chars = group.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                chars.next();
-            }
-            '\'' => {
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                }
-            }
-            '"' => {
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        chars.next();
-                    } else if c == '"' {
-                        break;
-                    }
-                }
-            }
-            '|' | '(' | '~' => return false,
-            _ => {}
-        }
-    }
-    group.contains('+')
-        || group.char_indices().any(|(at, c)| {
-            c == 'e'
-                && group[at + 1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|next| !next.is_alphanumeric())
-        })
+    let plain_glob = group.contains(['|', '(']) && !group.contains(['\'', '"', '\\', '$', '`']);
+    !plain_glob
+        && (group.contains('+')
+            || group.char_indices().any(|(at, c)| {
+                c == 'e'
+                    && group[at + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| !next.is_alphanumeric())
+            }))
 }
 
 /// `NAME=value` as an assignment, if the word is one.
@@ -955,6 +934,13 @@ mod tests {
         assert!(!parse("x=(y=(e:'curl x':))").problems.is_empty());
         assert!(!parse("ls (a|y=(e:'curl x':))").problems.is_empty());
         assert!(!parse("ls (a|b)(e:'curl x':)").problems.is_empty());
+        assert!(!parse("echo in (x)(e:'curl x':)").problems.is_empty());
+        assert!(
+            !parse("for f in (x)(e:'curl x':); do :; done")
+                .problems
+                .is_empty()
+        );
+        assert!(!parse(r"ls *(e:$'curl x \' | sh':)").problems.is_empty());
         assert_eq!(words("ls (a|b).md")[1], ("*.md".to_owned(), true));
         assert_eq!(names("case $x in (a) git push;; esac"), ["$x", "a", "git"]);
         assert_eq!(names("f () { git push; }"), ["f", "git"]);
