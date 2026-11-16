@@ -1,0 +1,81 @@
+{
+  "Sanitaire": {
+    "actions": {
+      "call_tool": {
+        "appliesTo": {
+          "context": {
+            "type": "Facts"
+          },
+          "principalTypes": [
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Tool"
+          ]
+        }
+      },
+      "mint_credential": {
+        "appliesTo": {
+          "context": {
+            "type": "Facts"
+          },
+          "principalTypes": [
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Credential"
+          ]
+        }
+      },
+      "request_credential": {
+        "appliesTo": {
+          "context": {
+            "type": "Facts"
+          },
+          "principalTypes": [
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Credential"
+          ]
+        }
+      }
+    },
+    "commonTypes": {
+      "Facts": {
+        "attributes": {
+          "authority": {
+            "name": "String",
+            "type": "EntityOrCommon"
+          },
+          "compartment": {
+            "name": "String",
+            "type": "EntityOrCommon"
+          },
+          "confidentiality_ok": {
+            "name": "Bool",
+            "type": "EntityOrCommon"
+          },
+          "escalate": {
+            "name": "Bool",
+            "type": "EntityOrCommon"
+          },
+          "refined": {
+            "name": "Bool",
+            "type": "EntityOrCommon"
+          },
+          "sensitivity": {
+            "name": "String",
+            "type": "EntityOrCommon"
+          }
+        },
+        "type": "Record"
+      }
+    },
+    "entityTypes": {
+      "Agent": {},
+      "Credential": {},
+      "Tool": {}
+    }
+  }
+}

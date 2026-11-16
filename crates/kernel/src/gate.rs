@@ -19,8 +19,13 @@ use crate::{KernelError, label::Standing};
 /// The baseline policies, embedded at compile time.
 pub const BASELINE_POLICIES: &str = include_str!("../policy/baseline.cedar");
 
-/// The Cedar schema the policies are validated against.
+/// The Cedar schema the policies are validated against, in Cedar's schema language.
 pub const CEDAR_SCHEMA: &str = include_str!("../policy/sanitaire.cedarschema");
+
+/// The same schema in Cedar's JSON format, which is what the kernel loads: it parses several
+/// times faster, which matters to callers that start a kernel per process (`sanitaire guard`
+/// starts one per tool call). A test keeps it equal to [`CEDAR_SCHEMA`].
+pub const CEDAR_SCHEMA_JSON: &str = include_str!("../policy/sanitaire.cedarschema.json");
 
 /// Identifier reported when no policy matched and Cedar denied by default.
 pub const DEFAULT_DENY: &str = "default-deny";
@@ -243,7 +248,7 @@ impl PolicyEngine {
         let mut policies = PolicySet::new();
         add_policies(&mut policies, BASELINE_POLICIES, None)?;
         add_policies(&mut policies, extra, Some("extra:"))?;
-        let (schema, _) = Schema::from_cedarschema_str(CEDAR_SCHEMA)
+        let schema = Schema::from_json_str(CEDAR_SCHEMA_JSON)
             .map_err(|error| KernelError::Policy(error.to_string()))?;
         let validation = Validator::new(schema).validate(&policies, ValidationMode::Strict);
         if !validation.validation_passed() {
@@ -484,6 +489,21 @@ mod tests {
 
     fn subject() -> NodeId {
         NodeId("spiffe://example.org/agent/a".into())
+    }
+
+    #[test]
+    fn the_json_schema_is_the_cedar_schema() {
+        let (fragment, _) =
+            cedar_policy::SchemaFragment::from_cedarschema_str(CEDAR_SCHEMA).unwrap();
+        let from_source: serde_json::Value =
+            serde_json::from_str(&fragment.to_json_string().unwrap()).unwrap();
+        let committed: serde_json::Value = serde_json::from_str(CEDAR_SCHEMA_JSON).unwrap();
+        assert_eq!(
+            committed,
+            from_source,
+            "policy/sanitaire.cedarschema.json is stale; replace it with:\n{}",
+            serde_json::to_string_pretty(&from_source).unwrap()
+        );
     }
 
     fn sink() -> NodeId {
