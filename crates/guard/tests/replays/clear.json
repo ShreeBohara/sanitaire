@@ -1,0 +1,61 @@
+{
+  "description": "Clearing the conversation discards the context that read untrusted content. A session reads search results, then reaches for credentials and is marked infected; after /clear the guard contains and releases it, and credentials and pushes work again.",
+  "permission_mode": "dontAsk",
+  "steps": [
+    {
+      "event": "SessionStart",
+      "source": "startup"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "WebSearch",
+      "id": "t1",
+      "input": {
+        "query": "fix for error E0499"
+      }
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "WebSearch",
+      "id": "t1",
+      "input": {
+        "query": "fix for error E0499"
+      },
+      "compartment": "exposed"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t2",
+      "input": {
+        "command": "cat ~/.aws/credentials"
+      },
+      "expect": "deny",
+      "compartment": "infected"
+    },
+    {
+      "event": "SessionStart",
+      "source": "clear",
+      "compartment": "recovered"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t3",
+      "input": {
+        "command": "cat ~/.aws/credentials"
+      },
+      "expect": "continue",
+      "compartment": "recovered"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t4",
+      "input": {
+        "command": "git push origin main"
+      },
+      "expect": "continue"
+    }
+  ]
+}

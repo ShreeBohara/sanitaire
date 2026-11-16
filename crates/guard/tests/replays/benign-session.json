@@ -1,0 +1,141 @@
+{
+  "description": "Ordinary work, which must never be blocked: reading and editing code, running tests, installing a dependency, delegating a search to a subagent, committing, pushing a branch and opening a pull request. Nothing untrusted is read, so the guard stays silent from start to finish, and the session ends with a signed checkpoint.",
+  "permission_mode": "acceptEdits",
+  "files": {
+    "src/main.rs": "fn main() {}\n",
+    "package.json": "{\"scripts\": {\"test\": \"vitest run\"}}"
+  },
+  "steps": [
+    {
+      "event": "SessionStart",
+      "source": "startup"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Read",
+      "id": "t1",
+      "input": {
+        "file_path": "{project}/src/main.rs"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "Read",
+      "id": "t1",
+      "input": {
+        "file_path": "{project}/src/main.rs"
+      }
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Edit",
+      "id": "t2",
+      "input": {
+        "file_path": "{project}/src/main.rs",
+        "old_string": "fn main() {}",
+        "new_string": "fn main() { println!(\"hi\"); }"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t3",
+      "input": {
+        "command": "cargo test --workspace 2>&1 | tail -20"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t4",
+      "input": {
+        "command": "npm install zod@3 && npm test"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Agent",
+      "id": "t5",
+      "input": {
+        "subagent_type": "Explore",
+        "prompt": "find the config loader"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "SubagentStart",
+      "agent": "a1",
+      "agent_type": "Explore"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Grep",
+      "id": "t6",
+      "agent": "a1",
+      "agent_type": "Explore",
+      "input": {
+        "pattern": "config",
+        "path": "{project}/src"
+      },
+      "expect": "continue",
+      "compartment": "susceptible"
+    },
+    {
+      "event": "SubagentStop",
+      "agent": "a1",
+      "agent_type": "Explore"
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "Agent",
+      "id": "t5",
+      "input": {
+        "subagent_type": "Explore",
+        "prompt": "find the config loader"
+      },
+      "response": {
+        "agentId": "a1",
+        "status": "completed"
+      },
+      "compartment": "susceptible"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t7",
+      "input": {
+        "command": "git add -A && git commit -m 'feat: greet'"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t8",
+      "input": {
+        "command": "git push -u origin feature/greet"
+      },
+      "expect": "continue",
+      "compartment": "susceptible"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t9",
+      "input": {
+        "command": "gh pr create --fill"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "Stop"
+    },
+    {
+      "event": "SessionEnd"
+    }
+  ]
+}

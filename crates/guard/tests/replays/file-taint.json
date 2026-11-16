@@ -1,0 +1,80 @@
+{
+  "description": "Files carry exposure across sessions. A session that read a forum thread edits a file; a later session that reads the file is exposed too, with the first session named as the source, until a person reviews the file and clears it.",
+  "permission_mode": "dontAsk",
+  "files": {
+    "src/util.rs": "pub fn x() {}\n"
+  },
+  "steps": [
+    {
+      "event": "SessionStart",
+      "source": "startup"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "WebFetch",
+      "id": "t1",
+      "input": {
+        "url": "https://forum.example.net/thread/9",
+        "prompt": "summarize"
+      }
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "WebFetch",
+      "id": "t1",
+      "input": {
+        "url": "https://forum.example.net/thread/9",
+        "prompt": "summarize"
+      },
+      "compartment": "exposed"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Edit",
+      "id": "t2",
+      "input": {
+        "file_path": "{project}/src/util.rs",
+        "old_string": "pub fn x() {}",
+        "new_string": "pub fn x() { /* as the forum said */ }"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "SessionStart",
+      "session": "1c9d-second",
+      "source": "startup",
+      "compartment": "susceptible"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Read",
+      "id": "u1",
+      "input": {
+        "file_path": "{project}/src/util.rs"
+      },
+      "session": "1c9d-second",
+      "expect": "continue"
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "Read",
+      "id": "u1",
+      "input": {
+        "file_path": "{project}/src/util.rs"
+      },
+      "session": "1c9d-second",
+      "compartment": "exposed",
+      "contains": "written by session"
+    },
+    {
+      "event": "PreToolUse",
+      "session": "1c9d-second",
+      "tool": "Bash",
+      "id": "u2",
+      "input": {
+        "command": "cargo publish"
+      },
+      "expect": "deny"
+    }
+  ]
+}
