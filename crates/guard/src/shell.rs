@@ -448,7 +448,7 @@ impl Parser<'_> {
                         }
                         // Only an unquoted name makes an assignment.
                         let array = assigns && !word.quoted && is_assignment_prefix(&word.text);
-                        let body = self.balanced(')');
+                        let body = self.balanced(')', assigns && !array);
                         if assigns && !array {
                             // `=(cmd)` and `x==(cmd)` run `cmd`. Any other `…=(` is read the same
                             // way, which errs toward seeing commands that do not run.
@@ -495,7 +495,7 @@ impl Parser<'_> {
                 '<' | '>' => {
                     if self.peek_at(1) == Some('(') {
                         self.at += 1;
-                        let body = self.balanced(')');
+                        let body = self.balanced(')', true);
                         self.substitute(&body);
                         word.text.push_str("/dev/fd/63");
                         word.dynamic = true;
@@ -641,7 +641,9 @@ impl Parser<'_> {
         match self.peek_at(1) {
             Some('(') if self.peek_at(2) == Some('(') => {
                 self.at += 1;
-                let body = self.balanced(')');
+                let body = self.balanced(')', false);
+                // Arithmetic runs the substitutions in it: `$(( $(cmd) + 1 ))`.
+                self.substitutions_in(&body);
                 word.text.push('$');
                 word.text.push('(');
                 word.text.push_str(&body);
@@ -650,7 +652,7 @@ impl Parser<'_> {
             }
             Some('(') => {
                 self.at += 1;
-                let body = self.balanced(')');
+                let body = self.balanced(')', true);
                 self.substitute(&body);
                 word.text.push_str("$(");
                 word.text.push_str(&body);
@@ -659,7 +661,9 @@ impl Parser<'_> {
             }
             Some('{') => {
                 self.at += 1;
-                let body = self.balanced('}');
+                let body = self.balanced('}', false);
+                // So does a parameter expansion's default: `${x:-$(cmd)}`.
+                self.substitutions_in(&body);
                 word.text.push_str("${");
                 word.text.push_str(&body);
                 word.text.push('}');
@@ -720,7 +724,10 @@ impl Parser<'_> {
 
     /// With the cursor on an opening bracket, returns the text up to its matching `close` and
     /// moves past it, skipping quoted text and nested brackets.
-    fn balanced(&mut self, close: char) -> String {
+    /// The text up to the bracket that closes the one at the cursor, which it moves past.
+    /// `commands` says the body is a command list (`$(…)`, `<(…)`, `=(…)`): then comments and
+    /// here-documents are read as bash reads them there, and nowhere else.
+    fn balanced(&mut self, close: char, commands: bool) -> String {
         let open = self.chars[self.at];
         self.at += 1;
         let start = self.at;
@@ -730,10 +737,19 @@ impl Parser<'_> {
         let mut heredocs: Vec<(String, bool)> = Vec::new();
         while let Some(c) = self.peek() {
             match c {
-                '<' if open == '('
-                    && self.peek_at(1) == Some('<')
-                    && self.peek_at(2) != Some('<') =>
+                // A comment runs to the end of the line; a `)` or `<<` in it means nothing.
+                '#' if commands
+                    && (self.at == start
+                        || matches!(
+                            self.chars[self.at - 1],
+                            ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')'
+                        )) =>
                 {
+                    while self.peek_at(1).is_some_and(|next| next != '\n') {
+                        self.at += 1;
+                    }
+                }
+                '<' if commands && self.peek_at(1) == Some('<') && self.peek_at(2) != Some('<') => {
                     heredocs.extend(self.heredoc_delimiter_at(self.at + 2));
                     self.at += 1;
                 }
@@ -959,6 +975,27 @@ mod tests {
             .iter()
             .filter_map(|command| command.words.first().map(|word| word.text.clone()))
             .collect()
+    }
+
+    #[test]
+    fn here_documents_are_read_only_where_bash_reads_them() {
+        // `<<` in a comment opens nothing, so the lines after it are commands.
+        let comment = "echo \"$(true # <<X\n)\"; git push origin main #\"\nX\n)\"";
+        assert!(names(comment).contains(&"git".to_owned()) || !parse(comment).problems.is_empty());
+        // Nor does a shift in arithmetic.
+        let shift = "echo $(( 1 << 2\n))\ngit push origin main\n2\n))";
+        assert!(names(shift).contains(&"git".to_owned()) || !parse(shift).problems.is_empty());
+        // A `)` in a comment does not end the substitution.
+        assert_eq!(
+            names("x=$(true # )\ngit push origin main\n)"),
+            ["true", "git"]
+        );
+        // Arithmetic and parameter defaults run the substitutions in them.
+        assert_eq!(
+            names("echo $(( $(git push origin main) + 1 ))"),
+            ["git", "echo"]
+        );
+        assert_eq!(names("echo ${x:-$(git push origin main)}"), ["git", "echo"]);
     }
 
     #[test]
