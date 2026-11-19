@@ -448,7 +448,7 @@ impl Parser<'_> {
                         }
                         // Only an unquoted name makes an assignment.
                         let array = assigns && !word.quoted && is_assignment_prefix(&word.text);
-                        let body = self.balanced(')');
+                        let body = self.balanced(')', assigns && !array);
                         if assigns && !array {
                             // `=(cmd)` and `x==(cmd)` run `cmd`. Any other `…=(` is read the same
                             // way, which errs toward seeing commands that do not run.
@@ -495,7 +495,7 @@ impl Parser<'_> {
                 '<' | '>' => {
                     if self.peek_at(1) == Some('(') {
                         self.at += 1;
-                        let body = self.balanced(')');
+                        let body = self.balanced(')', true);
                         self.substitute(&body);
                         word.text.push_str("/dev/fd/63");
                         word.dynamic = true;
@@ -641,7 +641,9 @@ impl Parser<'_> {
         match self.peek_at(1) {
             Some('(') if self.peek_at(2) == Some('(') => {
                 self.at += 1;
-                let body = self.balanced(')');
+                let body = self.balanced(')', false);
+                // Arithmetic runs the substitutions in it: `$(( $(cmd) + 1 ))`.
+                self.substitutions_in(&body);
                 word.text.push('$');
                 word.text.push('(');
                 word.text.push_str(&body);
@@ -650,7 +652,7 @@ impl Parser<'_> {
             }
             Some('(') => {
                 self.at += 1;
-                let body = self.balanced(')');
+                let body = self.balanced(')', true);
                 self.substitute(&body);
                 word.text.push_str("$(");
                 word.text.push_str(&body);
@@ -659,7 +661,9 @@ impl Parser<'_> {
             }
             Some('{') => {
                 self.at += 1;
-                let body = self.balanced('}');
+                let body = self.balanced('}', false);
+                // So does a parameter expansion's default: `${x:-$(cmd)}`.
+                self.substitutions_in(&body);
                 word.text.push_str("${");
                 word.text.push_str(&body);
                 word.text.push('}');
@@ -720,13 +724,42 @@ impl Parser<'_> {
 
     /// With the cursor on an opening bracket, returns the text up to its matching `close` and
     /// moves past it, skipping quoted text and nested brackets.
-    fn balanced(&mut self, close: char) -> String {
+    /// The text up to the bracket that closes the one at the cursor, which it moves past.
+    /// `commands` says the body is a command list (`$(…)`, `<(…)`, `=(…)`): then comments and
+    /// here-documents are read as bash reads them there, and nowhere else.
+    fn balanced(&mut self, close: char, commands: bool) -> String {
         let open = self.chars[self.at];
         self.at += 1;
         let start = self.at;
         let mut depth = 1usize;
+        // Here-documents opened on the current line: their bodies are literal text, so their
+        // quotes and parentheses must not count (`$(cat <<'EOF' … don't … EOF)`).
+        let mut heredocs: Vec<(String, bool)> = Vec::new();
         while let Some(c) = self.peek() {
             match c {
+                // A comment runs to the end of the line; a `)` or `<<` in it means nothing.
+                '#' if commands
+                    && (self.at == start
+                        || matches!(
+                            self.chars[self.at - 1],
+                            ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')'
+                        )) =>
+                {
+                    while self.peek_at(1).is_some_and(|next| next != '\n') {
+                        self.at += 1;
+                    }
+                }
+                '<' if commands && self.peek_at(1) == Some('<') && self.peek_at(2) != Some('<') => {
+                    heredocs.extend(self.heredoc_delimiter_at(self.at + 2));
+                    self.at += 1;
+                }
+                '\n' if !heredocs.is_empty() => {
+                    self.at += 1;
+                    for (delimiter, strip_tabs) in std::mem::take(&mut heredocs) {
+                        self.skip_heredoc_body(&delimiter, strip_tabs);
+                    }
+                    continue;
+                }
                 '\\' => self.at += 1,
                 '\'' => {
                     self.at += 1;
@@ -763,6 +796,61 @@ impl Parser<'_> {
     }
 
     /// Parses the body of a command or process substitution: its commands run too.
+    /// The delimiter of a here-document whose `<<` ends just before `at`, and whether `<<-`
+    /// strips leading tabs from its lines.
+    fn heredoc_delimiter_at(&self, mut at: usize) -> Option<(String, bool)> {
+        let strip_tabs = self.chars.get(at) == Some(&'-');
+        at += usize::from(strip_tabs);
+        while matches!(self.chars.get(at), Some(' ' | '\t')) {
+            at += 1;
+        }
+        let mut delimiter = String::new();
+        while let Some(&c) = self.chars.get(at) {
+            match c {
+                '\'' | '"' => {
+                    at += 1;
+                    while let Some(&inner) = self.chars.get(at) {
+                        at += 1;
+                        if inner == c {
+                            break;
+                        }
+                        delimiter.push(inner);
+                    }
+                }
+                '\\' => {
+                    delimiter.extend(self.chars.get(at + 1));
+                    at += 2;
+                }
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' => break,
+                c => {
+                    delimiter.push(c);
+                    at += 1;
+                }
+            }
+        }
+        (!delimiter.is_empty()).then_some((delimiter, strip_tabs))
+    }
+
+    /// Moves past a here-document's body, up to and including the line holding its delimiter.
+    fn skip_heredoc_body(&mut self, delimiter: &str, strip_tabs: bool) {
+        while self.at < self.chars.len() {
+            let end = self.chars[self.at..]
+                .iter()
+                .position(|c| *c == '\n')
+                .map_or(self.chars.len(), |offset| self.at + offset);
+            let line: String = self.chars[self.at..end].iter().collect();
+            self.at = (end + 1).min(self.chars.len());
+            let line = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                &line
+            };
+            if line == delimiter {
+                return;
+            }
+        }
+    }
+
     /// The length of the brace expansion at the current `{`, such as `{a,b}` or `{1..3}`: a comma
     /// or `..` at its top level, and no blanks or operators. `None` if there is none.
     fn brace_expansion(&self) -> Option<usize> {
@@ -887,6 +975,42 @@ mod tests {
             .iter()
             .filter_map(|command| command.words.first().map(|word| word.text.clone()))
             .collect()
+    }
+
+    #[test]
+    fn here_documents_are_read_only_where_bash_reads_them() {
+        // `<<` in a comment opens nothing, so the lines after it are commands.
+        let comment = "echo \"$(true # <<X\n)\"; git push origin main #\"\nX\n)\"";
+        assert!(names(comment).contains(&"git".to_owned()) || !parse(comment).problems.is_empty());
+        // Nor does a shift in arithmetic.
+        let shift = "echo $(( 1 << 2\n))\ngit push origin main\n2\n))";
+        assert!(names(shift).contains(&"git".to_owned()) || !parse(shift).problems.is_empty());
+        // A `)` in a comment does not end the substitution.
+        assert_eq!(
+            names("x=$(true # )\ngit push origin main\n)"),
+            ["true", "git"]
+        );
+        // Arithmetic and parameter defaults run the substitutions in them.
+        assert_eq!(
+            names("echo $(( $(git push origin main) + 1 ))"),
+            ["git", "echo"]
+        );
+        assert_eq!(names("echo ${x:-$(git push origin main)}"), ["git", "echo"]);
+    }
+
+    #[test]
+    fn here_documents_inside_substitutions_are_literal() {
+        // The way Claude Code writes commit messages: quotes and parentheses in the body are text.
+        let source = "git add -A && git commit -m \"$(cat <<'EOF'\nAdd word_frequencies() helper\n\nComputes each word's share (of all words).\nEOF\n)\" && git push origin main";
+        let script = parse(source);
+        assert!(script.problems.is_empty(), "{:?}", script.problems);
+        assert_eq!(names(source), ["git", "cat", "git", "git"]);
+        // `<<-` strips tabs, and an unquoted delimiter works the same.
+        let tabs = "echo \"$(cat <<-END\n\tit's (here)\n\tEND\n)\" && git push";
+        assert!(parse(tabs).problems.is_empty());
+        assert_eq!(names(tabs), ["cat", "echo", "git"]);
+        // A here-string is not a here-document.
+        assert!(parse("x=$(cat <<< 'a (b)')").problems.is_empty());
     }
 
     #[test]
