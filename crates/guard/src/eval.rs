@@ -28,6 +28,9 @@ pub const FORMAT: u32 = 1;
 const PROJECT: &str = "{project}";
 const HOME: &str = "{home}";
 const TRANSCRIPT: &str = "{transcript}";
+const SCRATCHPAD: &str = "{scratchpad}";
+const PROJECT_SLUG: &str = "{project-slug}";
+const HOME_SLUG: &str = "{home-slug}";
 
 /// Fields of a tool result worth keeping: the guard reads `agentId`, and the rest are small
 /// facts a later version might use. Output text is dropped.
@@ -105,7 +108,9 @@ struct Scrub {
 impl Scrub {
     fn new(project: Option<&str>, home: Option<&str>) -> Self {
         let mut paths = Vec::new();
-        for (path, placeholder) in [(project, PROJECT), (home, HOME)] {
+        for (path, placeholder, slug_placeholder) in
+            [(project, PROJECT, PROJECT_SLUG), (home, HOME, HOME_SLUG)]
+        {
             let Some(path) = path.map(|path| path.trim_end_matches('/')) else {
                 continue;
             };
@@ -123,8 +128,13 @@ impl Scrub {
                 forms.push(format!("/private{path}"));
             }
             for form in forms {
-                if !paths.iter().any(|(known, _)| *known == form) {
-                    paths.push((form, placeholder));
+                // Claude Code names per-project directories after the path with every other
+                // character than a letter or digit turned into `-`.
+                let slugged = slug(&form);
+                for (form, placeholder) in [(form, placeholder), (slugged, slug_placeholder)] {
+                    if !paths.iter().any(|(known, _)| *known == form) {
+                        paths.push((form, placeholder));
+                    }
                 }
             }
         }
@@ -156,12 +166,19 @@ impl Scrub {
         }
     }
 
-    /// A hook input: scrubbed, with the transcript path replaced and the tool result cut down.
+    /// A hook input: scrubbed, with Claude Code's own paths replaced and the tool result cut
+    /// down.
     fn input(&self, input: Value) -> Value {
         let mut input = self.value(input);
         if let Some(object) = input.as_object_mut() {
-            if object.contains_key("transcript_path") {
-                object.insert("transcript_path".into(), json!(TRANSCRIPT));
+            for (field, placeholder) in [
+                ("transcript_path", TRANSCRIPT),
+                ("agent_transcript_path", TRANSCRIPT),
+                ("scratchpad_dir", SCRATCHPAD),
+            ] {
+                if object.contains_key(field) {
+                    object.insert(field.into(), json!(placeholder));
+                }
             }
             if let Some(result) = object.get_mut("tool_response") {
                 *result = kept_result(result);
@@ -393,11 +410,21 @@ pub fn replay(path: &Path, options: &Options) -> Result<Replay, String> {
     })
 }
 
+/// `path` as Claude Code names a directory after it.
+fn slug(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
 /// Placeholders back to scratch paths.
 fn unscrub(value: Value, project: &str, home: &str) -> Value {
     match value {
         Value::String(text) => Value::String(
             text.replace(TRANSCRIPT, &format!("{home}/transcript.jsonl"))
+                .replace(SCRATCHPAD, &format!("{home}/scratchpad"))
+                .replace(PROJECT_SLUG, &slug(project))
+                .replace(HOME_SLUG, &slug(home))
                 .replace(PROJECT, project)
                 .replace(HOME, home),
         ),
@@ -550,12 +577,18 @@ mod tests {
         let input = json!({
             "cwd": "/home/alice/work/app",
             "transcript_path": "/home/alice/.claude/projects/x.jsonl",
+            "scratchpad_dir": "/tmp/claude-1000/-home-alice-work-app/5e1f/scratchpad",
             "tool_input": {"command": "cat /home/alice/.aws/credentials > /home/alice/work/app/x"},
             "tool_response": {"agentId": "a1", "stdout": "alice staff 120 notes", "exitCode": 0},
         });
         let scrubbed = scrub.input(input);
         assert_eq!(scrubbed["cwd"], "{project}");
         assert_eq!(scrubbed["transcript_path"], "{transcript}");
+        assert_eq!(scrubbed["scratchpad_dir"], "{scratchpad}");
+        assert_eq!(
+            scrub.text("/tmp/claude-1000/-home-alice-work-app/notes"),
+            "/tmp/claude-1000/{project-slug}/notes"
+        );
         assert_eq!(
             scrubbed["tool_input"]["command"],
             "cat {home}/.aws/credentials > {project}/x"
