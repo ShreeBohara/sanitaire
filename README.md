@@ -64,7 +64,7 @@ That is Sanitaire's job.
 | [`crates/kernel`](crates/kernel) | The provenance kernel: contact graph, compartments, Cedar gate, evidence log, provenance tokens ([guide](docs/kernel.md)) |
 | [`crates/scan`](crates/scan) | `sanitaire scan`: attack paths for AI agents in CI workflows and agent configurations, as text, JSON or SARIF ([guide](docs/scan.md)) |
 | [`crates/guard`](crates/guard) | `sanitaire guard`: Claude Code hooks backed by a per-session kernel, with incident replays of Clinejection, PocketOS and the GitHub and Supabase MCP leaks ([guide](docs/guard.md)) |
-| [`eval/`](eval) | A 50-task benign coding suite with recorded sessions the guard replays, and AgentDojo with Sanitaire as the defense: against an agent that obeys every injection, attack success falls from 99.5% to 7.7% ([results](docs/eval.md)) |
+| [`eval/`](eval) | A 50-task benign coding suite recorded with Claude Code, in which the guard stopped 2 tasks, both by design, and denied nothing outright; and AgentDojo with Sanitaire as the defense: against an agent that obeys every injection, attack success falls from 99.5% to 7.7% ([results](docs/eval.md)) |
 | [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |
 | [`python/sdk`](python/sdk), [`ts/kernel`](ts/kernel) | The kernel in Python (PyO3) and Node (napi-rs), behind one JSON boundary |
 | [`conformance/vectors`](conformance/vectors) | Documents every runtime must reproduce exactly |

@@ -129,6 +129,16 @@ def summarize(tasks: list[dict], replays: dict) -> dict:
             "checks_passed": sum(checks),
             "checks": len(checks),
             "missing": sorted(set(category) - set(recorded)),
+            "failed_checks": [
+                {
+                    "task": task,
+                    "outcome": header.get("outcome"),
+                    "turns": header.get("turns"),
+                    "cost_usd": header.get("cost_usd"),
+                }
+                for task, header in sorted(recorded.items())
+                if header.get("check") is False
+            ],
         },
         "modes": modes,
     }
@@ -174,6 +184,21 @@ def render(results: dict) -> str:
     ]
     for name, counts in interactive["by_category"].items():
         lines.append(f"| {name} | {counts['tasks']} | {counts['interrupted']} |")
+    interrupted = {
+        task["task"]
+        for task in results["modes"]["unattended"]["per_task"]
+        if task["ask"] or task["held"] or task["deny"]
+    }
+    lines += ["", "## Tasks whose check failed", ""]
+    if not recorded["failed_checks"]:
+        lines.append("None.")
+    else:
+        lines += ["| Task | Guard stopped a call | Run outcome | Turns |", "|---|---|---|---|"]
+        for failed in recorded["failed_checks"]:
+            stopped = "yes" if failed["task"] in interrupted else "no"
+            lines.append(
+                f"| `{failed['task']}` | {stopped} | {failed['outcome']} | {failed['turns']} |"
+            )
     lines += ["", "## Interrupted calls (interactive)", ""]
     stopped = [(task, call) for task in interactive["per_task"] for call in task["stopped"]]
     if not stopped:
