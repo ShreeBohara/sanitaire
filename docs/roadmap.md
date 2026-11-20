@@ -55,8 +55,11 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   hash, a per-session kernel rebuilt from its evidence log, subagent and file-borne exposure, and
   hook-level replays of Clinejection, PocketOS, the GitHub MCP leak and the Supabase MCP leak
   ([guide](/docs/guard), [ADR-0013](/docs/adr/0013-guard-coding-agents-through-hooks-that-fail-closed))
-- [ ] p99 hook overhead < 5 ms: met for ordinary calls (p99 under 3.5 ms); calls that rebuild the
-  session's kernel reach p99 5.1–5.8 ms, and long sessions more, until resuming uses a snapshot
+- [x] p99 hook overhead < 5 ms: every call stays under it in quiet runs. Gated calls take p50
+  3.0–3.3 ms and p99 4.0–4.8 ms; a session with 1,803 log entries takes p50 3.2 ms, since it
+  resumes from a verified snapshot ([ADR-0014](/docs/adr/0014-resume-from-a-snapshot-that-is-only-a-cache)).
+  On a busy machine noise lifts every call's tail: in one run of three, two gated scenarios
+  reached 5.6–5.7 ms
 - [x] False-block rate measured on a 50-task benign coding suite: 1 false block in 50 tasks as
   recorded (a parser bug, fixed) and 0 after the fix; 2 more tasks were held by design after reading
   a web page; no hard denials ([evaluation](/docs/eval))

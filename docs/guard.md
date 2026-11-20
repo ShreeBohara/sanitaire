@@ -247,20 +247,23 @@ prompt.
 
 ## Performance
 
-`cargo build --release -p sanitaire-cli --examples && target/release/examples/guard_latency`
-times the hook binary as Claude Code runs it, process start included (Apple M3 Pro, 200 calls
-each):
+`just guard-latency` times the hook binary as Claude Code runs it, process start included. It
+runs the scenarios in turn, 500 calls each, so machine noise falls on all of them alike. Results
+from three runs on an Apple M3 Pro:
 
 | Call | p50 | p99 |
 |---|---|---|
-| An ordinary command or file read (most calls) | 2.2 ms | 2.6–3.4 ms |
-| A push, a held push, or an untrusted read finishing (the session's kernel is rebuilt) | 4.0–4.4 ms | 5.1–5.8 ms |
-| A push in a session whose log has 1,800 entries | 8.6 ms | 13 ms |
+| A no-op: the result of an ordinary tool call | 1.8–1.9 ms | 2.5–3.0 ms |
+| An ordinary command or file read (most calls) | 1.8–1.9 ms | 2.5–3.1 ms |
+| A push, a held push, or an untrusted read finishing (the session's kernel is rebuilt) | 3.0–3.3 ms | 4.0–4.8 ms; 5.6–5.7 ms in the noisiest run |
+| A push in a session whose log has 1,803 entries | 3.2–3.3 ms | 4.4–4.7 ms |
 
-About 1.6 ms of every call is the operating system starting a process, which any command hook
-pays. Gated calls also build a kernel (about 1.3 ms, mostly Cedar). For gated calls the p99 sits
-just above the 5 ms target. Very long sessions cost more, because each call replays the log; a
-snapshot that makes resuming constant-time is planned.
+Most of every call is the operating system starting a process, which any command hook pays.
+Gated calls also build a kernel, mostly Cedar's gate. A session resumes from a snapshot of its
+kernel rather than replaying its whole log, so long sessions cost what short ones do, and policy
+validation is cached by hash ([ADR-0014](/docs/adr/0014-resume-from-a-snapshot-that-is-only-a-cache)).
+The p99 target of 5 ms holds for every call in quiet runs. On a busy machine, noise lifts every
+call's tail, the no-op's included.
 
 ## Limits
 

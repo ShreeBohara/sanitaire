@@ -105,11 +105,28 @@ profiles are configuration, not events, so the caller registers them again.
 `Kernel::resume_trusted` checks only sequence numbers and hash links, not each entry's hash. It is
 for a log that only the caller can write and that it verifies fully elsewhere. Recomputing every
 hash dominates the cost of resuming a long log: 1,800 entries take 23 ms to verify and about 3 ms
-to parse and replay. `sanitaire guard` resumes this way on every hook call. A property test
-requires a kernel resumed from another's log, by either method, to reach the same state and
-produce the same effects for every later operation.
+to parse and replay. A property test requires a kernel resumed from another's log, by either
+method, to reach the same state and produce the same effects for every later operation.
 
-Resuming is a Rust API for now. The bindings will gain it when a Python or Node caller needs it.
+`Kernel::snapshot` serializes the state after the log's latest entry, so that a later process can
+resume from it and replay only the entries after it
+(`KernelBuilder::resume_from_snapshot(snapshot, base, tail)`). A snapshot is a cache, never a
+record. It names the kernel build that wrote it (`Kernel::BUILD`, a hash of the kernel's sources
+and policies) and no other build reads it. It is authenticated with HMAC-SHA256 under a key derived
+from the key seed, and it must follow the given entry: the same sequence number and hash, with a
+tail that continues that entry and replays cleanly. Whatever fails, the caller replays the log. A
+second property test requires a kernel resumed from a snapshot taken anywhere in a random history to
+be the kernel a full replay rebuilds. `sanitaire guard` resumes long sessions this way and short
+ones with `resume_trusted`
+([ADR-0014](/docs/adr/0014-resume-from-a-snapshot-that-is-only-a-cache)).
+
+Validating the policies against the Cedar schema is most of what building a kernel costs in a
+fresh process. `Kernel::policy_key(policies)` names this build's validation of exactly those
+policies. A caller that stores the key passes it to `KernelBuilder::validated_policies`, which skips
+validation when the key matches and validates when it does not.
+
+Resuming, snapshots and policy keys are Rust APIs for now. The bindings will gain them when a
+Python or Node caller needs them.
 
 ## Evidence and tokens
 
@@ -153,7 +170,7 @@ response = kernel.call({"op": "exposure"})
 |---|---|
 | Unit tests | Clock, lattice, graph, gate, evidence and token behavior, including tampering |
 | Exhaustive gate check | Cedar baseline = reference rule on all 240 inputs |
-| Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, `evaluate` predicts `decide`, the log verifies, replay is byte-identical, and a kernel resumed from the log behaves like the original |
+| Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, `evaluate` predicts `decide`, the log verifies, replay is byte-identical, and a kernel resumed from the log or from a snapshot behaves like the original |
 | Non-vacuity witnesses | Random operations really reach every transition, revocations, and allowed high-sensitivity actions, so the properties are not passing vacuously |
 | Conformance vectors | `conformance/vectors/*.json`: the Rust, Python and Node runtimes reproduce every response exactly |
 | Fuzzing | `fuzz/`: API requests, tokens, policies and log entries (`just fuzz <target>`), weekly in CI |
