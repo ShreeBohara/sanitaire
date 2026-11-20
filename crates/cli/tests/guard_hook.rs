@@ -501,3 +501,43 @@ fn a_long_session_resumes_from_its_snapshot() {
     fs::write(sandbox.log_path(), prefix.join("\n") + "\n").unwrap();
     assert!(status(&sandbox).contains("entries may have been removed"));
 }
+
+#[test]
+fn the_tui_needs_a_terminal_but_a_snapshot_does_not() {
+    let sandbox = Sandbox::new();
+    sandbox.expose();
+    // Tests run without a terminal, like an agent's shell.
+    let output = sandbox
+        .command(&["tui"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("needs a terminal"));
+    let svg = sandbox.home.join("tui.svg");
+    let output = sandbox
+        .command(&[
+            "tui",
+            "--snapshot",
+            svg.to_str().unwrap(),
+            "--size",
+            "100x30",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let image = fs::read_to_string(&svg).unwrap();
+    assert!(
+        image.starts_with("<svg") && image.contains("f00d-fai"),
+        "{image}"
+    );
+    let output = sandbox
+        .command(&["tui", "--snapshot", "x.svg", "--size", "20x5"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}

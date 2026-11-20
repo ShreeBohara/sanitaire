@@ -33,12 +33,36 @@ enum Command {
     /// Guard Claude Code sessions: after an untrusted read, high-impact actions need approval.
     #[command(subcommand)]
     Guard(guard::GuardCommand),
+    /// Watch guard sessions live: compartments, actions waiting for you, what was stopped, and why.
+    Tui(TuiArgs),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
     /// Conformance vectors shared by every binding.
     #[command(subcommand)]
     Conformance(ConformanceCommand),
+}
+
+#[derive(Debug, clap::Args)]
+struct TuiArgs {
+    /// Write one frame of the current state as an SVG image instead of opening the UI.
+    #[arg(long, value_name = "FILE")]
+    snapshot: Option<PathBuf>,
+    /// The snapshot's size, as COLUMNSxROWS.
+    #[arg(long, default_value = "120x36", value_parser = parse_size)]
+    size: (u16, u16),
+}
+
+fn parse_size(text: &str) -> std::result::Result<(u16, u16), String> {
+    let (columns, rows) = text
+        .split_once('x')
+        .ok_or("expected COLUMNSxROWS, such as 120x36")?;
+    let parse = |value: &str| value.parse::<u16>().map_err(|error| error.to_string());
+    let size = (parse(columns)?, parse(rows)?);
+    if size.0 < 64 || size.1 < 14 {
+        return Err("the TUI needs at least 64x14".to_owned());
+    }
+    Ok(size)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -107,10 +131,25 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Scan(args) => scan(&args),
         Command::Guard(command) => guard::run(command),
+        Command::Tui(args) => tui(&args),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),
         Command::Conformance(ConformanceCommand::Check { dir }) => check_vectors(&dir),
+    }
+}
+
+fn tui(args: &TuiArgs) -> Result<()> {
+    let env = sanitaire_guard::Env::from_process();
+    match &args.snapshot {
+        Some(path) => {
+            let app = sanitaire_tui::App::new(env, sanitaire_tui::read_only_reason());
+            let svg = sanitaire_tui::snapshot(&app, args.size.0, args.size.1);
+            std::fs::write(path, svg).with_context(|| format!("writing {}", path.display()))?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
+        None => sanitaire_tui::run(env).map_err(anyhow::Error::msg),
     }
 }
 

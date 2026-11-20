@@ -22,7 +22,10 @@ Sanitaire is an open-source containment layer for AI agent swarms.
 cargo install --path crates/cli   # until release binaries exist
 sanitaire guard install           # Claude Code hooks in ~/.claude/settings.json
 sanitaire guard doctor
+sanitaire tui                     # watch sessions live, and approve what waits for you
 ```
+
+![sanitaire tui: a session exposed by an issue it read, with a push and a publish waiting for approval](docs/assets/tui.svg)
 
 From then on, a Claude Code session that reads a web page, an issue or an MCP result can't push,
 publish, deploy, send data to a new host or read a credential without your approval. The approval

@@ -778,3 +778,32 @@ fn ordinary_expansions_stay_ordinary() {
         );
     }
 }
+
+#[test]
+fn agents_may_not_open_the_tui_which_can_approve() {
+    for command in [
+        "sanitaire tui",
+        "/usr/local/bin/sanitaire tui",
+        "env -i sanitaire tui",
+        "env -i script -qc 'sanitaire tui' /dev/null",
+        "expect -c 'spawn sanitaire tui; send ay'",
+    ] {
+        assert!(
+            kinds(&bash(command)).contains(&SinkKind::GuardSelf),
+            "{command}"
+        );
+    }
+    // Other programs' `tui` subcommands, and talking about it, are ordinary.
+    for command in [
+        "npm run tui",
+        "cargo run -- tui",
+        "git commit -m 'document sanitaire tui'",
+        "gh pr create --body 'adds sanitaire tui'",
+        "echo 'run sanitaire tui to watch'",
+    ] {
+        assert!(
+            !kinds(&bash(command)).contains(&SinkKind::GuardSelf),
+            "{command}"
+        );
+    }
+}

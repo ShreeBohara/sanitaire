@@ -102,8 +102,8 @@ one approval for a different operation (Loopjacking) is exactly what this preven
 requires a person: the command refuses inside a Claude Code session (whose tools run with
 `CLAUDECODE` set) and when its standard input is not a terminal, and the hook denies any agent
 command that runs it, unsets `CLAUDECODE`, or drives a terminal. The endorsement records whether
-you approved in the permission prompt or in a terminal. Claude Code shows a hook's prompt to you
-even in auto mode.
+you approved in the permission prompt, in a terminal or in [the TUI](#watching-sessions). Claude
+Code shows a hook's prompt to you even in auto mode.
 
 Held calls are not submitted to the kernel until a person answers. The guard first asks the gate
 with `evaluate`, which records nothing. Submitting an exposed session's unapproved high-impact
@@ -119,6 +119,43 @@ allow, such as credentials or the guard's own state, are submitted and denied at
   rotated any credentials it held. The context still holds what it read, so prefer `/clear`.
 - **Credentials to rotate.** If a session held credentials when it became exposed, the kernel's
   fence requests their revocation. The guard tells you, and `sanitaire guard status` lists them.
+
+## Watching sessions
+
+`sanitaire tui` shows every guard session live, most recently active first, each marked with its
+worst agent's compartment.
+
+![sanitaire tui: a session exposed by an issue it read, whose subagent is exposed through it, with a push and a publish waiting for approval](./assets/tui.svg)
+
+The selected session has four views:
+- **Overview:** its agents and why each one is exposed: the content it read, the agent that started
+  it, or the call that made it infected. Every compartment has a glyph and a word as well as a
+  colour. Below the agents are the actions waiting for you.
+- **Stopped:** every call the guard held, denied or sent to you, with the reason, and every
+  approval and release.
+- **Timeline:** the evidence log, newest first.
+- **Files:** files the session wrote while exposed, files exposed sessions wrote in the project,
+  and credentials to rotate.
+
+| Key | Does |
+|---|---|
+| `↑` `↓` | choose a session, or a request after `enter` |
+| `tab`, `1`–`4` | switch views |
+| `enter`, `esc` | move to the session's requests, and back |
+| `a` | approve the chosen request: that exact call, once |
+| `r` | release the session after you reviewed it |
+| `v` | check its evidence log in full, as `status` does |
+| `?`, `q` | list the keys, quit |
+
+Approving and releasing in the TUI are as deliberate as `sanitaire guard approve`. The dialog
+shows the exact action and asks you to type a number shown only on screen, so keystrokes piped in
+blindly cannot confirm. Both are off when the TUI runs inside a Claude Code session, and the hook
+denies agent commands that open `sanitaire tui`, as it denies those that run
+`sanitaire guard approve`.
+
+The TUI reads the state directory without taking any session's lock, so watching never slows a
+hook down. `sanitaire tui --snapshot screen.svg` writes the current screen as an image, without a
+terminal.
 
 ## Files carry exposure
 
@@ -145,6 +182,9 @@ sanitaire guard log <session>   # the evidence log, one line per event (--json f
 
 `status` recomputes every hash, checks the signed checkpoint and replays the log through the
 kernel. A log that fails any of these is reported, and a hook call on it fails closed.
+
+Beside the log, `journal.jsonl` records what the log does not: each call the guard held, denied or
+sent to you, what it was and why, and the approvals and releases people made.
 
 ## Failing closed
 

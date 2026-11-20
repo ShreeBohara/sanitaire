@@ -239,10 +239,19 @@ pub fn find_approval(env: &Env, code: &str) -> Option<(String, Approval)> {
 /// Fails if no session holds a pending approval with that code, or the session cannot be
 /// updated.
 pub fn approve(env: &Env, code: &str) -> Result<(String, Approval), String> {
+    approve_via(env, code, "terminal")
+}
+
+/// As [`approve`], recording `via` (`terminal`, `tui`) as how the person approved: the
+/// endorsement's validator becomes `human-approval:<via>`.
+///
+/// # Errors
+/// As [`approve`].
+pub fn approve_via(env: &Env, code: &str, via: &str) -> Result<(String, Approval), String> {
     let (session, _) = find_approval(env, code)
         .ok_or_else(|| format!("no pending approval {code} (it may have expired or been used)"))?;
     let mut open = open(env, &session)?;
-    let approval = open.grant(env, code, "terminal")?;
+    let approval = open.grant(env, code, via)?;
     open.commit(
         env,
         json!({ "at_ms": env.now_ms, "event": "approve", "code": code }),

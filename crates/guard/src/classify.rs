@@ -918,6 +918,24 @@ fn guard_command(words: &[Word]) -> bool {
     {
         return true;
     }
+    // `sanitaire tui` can approve and release too, so agents may not open it either. Programs
+    // whose arguments are prose (a commit message, an issue body, text to print) only mention
+    // it; git and gh arguments that run code are caught by their own checks.
+    let prose = texts.first().is_some_and(|program| {
+        matches!(
+            program_of(program).as_str(),
+            "git" | "gh" | "echo" | "printf"
+        )
+    });
+    let opens_tui = |tokens: &[&str]| {
+        !prose
+            && tokens
+                .windows(2)
+                .any(|pair| pair[1] == "tui" && program_of(pair[0]) == "sanitaire")
+    };
+    if opens_tui(&texts) {
+        return true;
+    }
     // `env -u CLAUDECODE …`, `unset CLAUDECODE`: the guard's commands refuse to run inside a
     // Claude Code session, which they recognize by that variable.
     if texts.windows(2).any(|pair| {
@@ -950,14 +968,15 @@ fn guard_command(words: &[Word]) -> bool {
             })
             .filter(|token| !token.is_empty())
             .collect();
-        tokens.iter().enumerate().any(|(index, token)| {
-            index >= 1
-                && *token == "guard"
-                && changes(&tokens, index + 1)
-                && (program_of(tokens[index - 1]) == "sanitaire"
-                    || tokens[index - 1].contains('/')
-                    || tokens.get(index + 2).is_some_and(|next| code_like(next)))
-        })
+        opens_tui(&tokens)
+            || tokens.iter().enumerate().any(|(index, token)| {
+                index >= 1
+                    && *token == "guard"
+                    && changes(&tokens, index + 1)
+                    && (program_of(tokens[index - 1]) == "sanitaire"
+                        || tokens[index - 1].contains('/')
+                        || tokens.get(index + 2).is_some_and(|next| code_like(next)))
+            })
     })
 }
 
