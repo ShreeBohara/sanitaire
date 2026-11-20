@@ -2,10 +2,16 @@
 //! and the server the launcher starts, under a [`Policy`] that can refuse a call or restart the
 //! server first.
 //!
+//! The gate fails closed: every client message except the session's plumbing ([`PLUMBING`]) goes
+//! through the policy, whatever its method (`resources/read` can use a credential as surely as
+//! `tools/call`), and lines that are not one JSON-RPC message (batches, which MCP no longer has,
+//! and anything unparseable) are refused rather than relayed.
+//!
 //! One event loop owns all state; reader threads only turn lines into events. A restart drains the
 //! calls in flight, stops the old server, starts a new one, and replays the client's `initialize`
 //! and `notifications/initialized` to it, swallowing the reply, so the client keeps talking to one
-//! server. Client messages that arrive meanwhile wait and keep their order.
+//! server. Client messages that arrive meanwhile wait and keep their order. When nothing has
+//! happened for [`TICK`], the policy is told, so it can act without a request.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -25,6 +31,20 @@ const HANDSHAKE: Duration = Duration::from_secs(20);
 
 /// How long a server may take to exit once its input is closed.
 const GRACE: Duration = Duration::from_secs(3);
+
+/// How long the relay waits without an event before telling the policy.
+pub const TICK: Duration = Duration::from_secs(2);
+
+/// Client messages that are the session's own plumbing and never reach a credential: the
+/// handshake, liveness, cancellation, roots changing, and listing the tools.
+pub const PLUMBING: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "notifications/cancelled",
+    "notifications/roots/list_changed",
+    "tools/list",
+];
 
 /// A started server.
 pub struct Started {
@@ -65,13 +85,15 @@ pub enum Verdict {
     Restart(Vec<(String, String)>),
 }
 
-/// Decides what the server starts with and which calls reach it.
+/// Decides what the server starts with and which messages reach it.
 pub trait Policy {
-    /// The first server's environment, decided when the client's `initialize` arrives. The
+    /// The first server's environment, decided when the client's first message arrives. The
     /// client waits meanwhile.
     fn first_environment(&mut self) -> Vec<(String, String)>;
-    /// What to do with a `tools/call` request.
-    fn check_call(&mut self, request: &Value) -> Verdict;
+    /// What to do with a client request or notification that is not [`PLUMBING`].
+    fn check(&mut self, message: &Value) -> Verdict;
+    /// Nothing has happened for [`TICK`].
+    fn tick(&mut self) {}
     /// The client has gone; the server is about to be stopped.
     fn finish(&mut self) {}
 }
@@ -152,9 +174,13 @@ pub fn relay(
     loop {
         let event = match relay.waiting.pop_front() {
             Some(event) => event,
-            None => match relay.events.recv() {
+            None => match relay.events.recv_timeout(TICK) {
                 Ok(event) => event,
-                Err(_) => return Ok(0),
+                Err(RecvTimeoutError::Timeout) => {
+                    policy.tick();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
             },
         };
         match event {
@@ -239,12 +265,16 @@ impl Relay<'_> {
         spawner: &mut dyn Spawner,
         policy: &mut dyn Policy,
     ) -> io::Result<()> {
-        let Ok(message) = serde_json::from_str::<Value>(line) else {
-            // Not JSON: the server answers it, as it would without the launcher.
-            if self.server.is_some() {
-                self.write_server(line);
+        // One JSON-RPC message per line, or nothing reaches the server.
+        let message = match serde_json::from_str::<Value>(line) {
+            Ok(message @ Value::Object(_)) => message,
+            Ok(Value::Array(_)) => {
+                return self.reject(
+                    -32600,
+                    "sanitaire: JSON-RPC batches are not part of MCP; send one message per line",
+                );
             }
-            return Ok(());
+            _ => return self.reject(-32700, "sanitaire: a line that is not a JSON-RPC message"),
         };
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id");
@@ -252,27 +282,45 @@ impl Relay<'_> {
             let env = policy.first_environment();
             self.start(spawner, &env)?;
         }
-        match (method, id) {
-            (Some("initialize"), _) => {
-                self.initialize = Some(message.clone());
+        match method {
+            // A response to a request the server made (sampling, elicitation, roots).
+            None if is_response(&message) => {}
+            None => {
+                return self.reject(
+                    -32600,
+                    "sanitaire: not a JSON-RPC request, notification or response",
+                );
             }
-            (Some("notifications/initialized"), None) => self.initialized = true,
-            (Some("tools/call"), Some(id)) => match policy.check_call(&message) {
+            Some("initialize") => self.initialize = Some(message.clone()),
+            Some("notifications/initialized") => self.initialized = true,
+            Some(plumbing) if PLUMBING.contains(&plumbing) => {}
+            Some(method) => match policy.check(&message) {
                 Verdict::Forward => {}
                 Verdict::Refuse(text) => {
-                    let refusal = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": true,
-                        },
-                    });
+                    let Some(id) = id else {
+                        // A notification cannot be answered; it just does not arrive.
+                        return Ok(());
+                    };
+                    let refusal = if method == "tools/call" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": true,
+                            },
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32001, "message": text },
+                        })
+                    };
                     return self.write_client(&refusal.to_string());
                 }
                 Verdict::Restart(env) => self.restart(spawner, &env)?,
             },
-            _ => {}
         }
         if method.is_some()
             && let Some(id) = id
@@ -281,6 +329,16 @@ impl Relay<'_> {
         }
         self.write_server(line);
         Ok(())
+    }
+
+    /// Answers a line that cannot be relayed with a JSON-RPC error that has no id.
+    fn reject(&mut self, code: i64, message: &str) -> io::Result<()> {
+        let error = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": code, "message": message },
+        });
+        self.write_client(&error.to_string())
     }
 
     fn server_line(&mut self, line: &str) -> io::Result<()> {

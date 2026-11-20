@@ -39,18 +39,28 @@ when it runs:
   the session's gate and starts the child with it. If they never agree, the child starts without
   broker credentials and its calls are refused, with the reason. A configuration file that sets a
   different session id cannot place credentials outside the session that is running.
-- **Gate every call, not the tool list.** Before relaying a `tools/call`, the launcher reads the
-  session's record. If any agent in the session is exposed, infected or quarantined, the launcher
-  does not relay the call. It revokes the server's grants through the broker unless the fence
-  already did, then answers `isError` with the reason. The broker's revocation covers a subagent
-  that was exposed while the main agent, which holds the server's credentials, was not.
+- **Gate every message, not the tool list.** Every client message except the session's plumbing
+  goes through the gate, whatever its method: `resources/read` can use a credential as surely as
+  `tools/call`. The plumbing is the handshake, `ping`, cancellation, roots changing and
+  `tools/list`. Lines that are not one JSON-RPC message (batches, which MCP no longer has, and
+  anything unparseable) are refused rather than relayed. The gate reads the session's record, and if
+  any agent in the session is exposed, infected or quarantined, the message is not relayed. The
+  launcher revokes the server's grants through the broker unless the fence already did. It answers
+  a refused call with `isError` and any other refused request with a JSON-RPC error giving the
+  reason; a refused notification simply does not arrive. The broker's revocation covers a subagent
+  that was exposed while the main agent, which holds the server's credentials, was not. When
+  nothing has happened for two seconds, the launcher checks again, so a server nobody is using
+  loses its credentials too.
 - **Fresh credentials for a clean session, through a restart nobody sees.** When the session was
   released, or Claude Code moved on to another session (after `/clear`), the next call revokes
   whatever the server still holds and issues credentials for the session now running. The launcher
   then restarts the child with them and replays the MCP handshake, so the client keeps talking to
   one server. A grant an operator revoked while the session stayed clean is not reissued.
-- **Agents may not run the launcher.** A child that prints its environment would hand the
-  credential to the model, so the guard denies agent commands that run `sanitaire mcp`.
+- **Agents may not run the launcher, or the hook.** A child that prints its environment would hand
+  the credential to the model. So the guard denies agent commands that run `sanitaire mcp run`
+  under the guard's name, from any path, or with `--credential` under any name. It also denies
+  agents `sanitaire guard hook`: fed a forged event, the hook would rewrite which session Claude is
+  running, or reset an exposed session as if `/clear` had happened.
 
 ## Consequences
 - **The credential's life follows the session's cleanliness.** In the GitHub MCP leak pattern,
@@ -62,5 +72,9 @@ when it runs:
 - **A server can still leak what it is given.** A server whose tools run commands can print its own
   environment. Give credentials only to servers that do not.
 - **Startup waits for `SessionStart`**, usually one to two seconds.
+- **The record is only as strong as the guard's command check.** Hooks Claude runs write it, and
+  agents are denied the command that could write it. An agent that `exec`s a renamed copy found on
+  the search path could still forge it. The sandbox, which keeps agents out of the state directory,
+  is the boundary, as for approvals (ADR-0013).
 - **Windows has no parent-process lookup in the standard library**, so the launcher cannot confirm the
   session there. It still withholds the environment, but starts servers without broker credentials.

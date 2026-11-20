@@ -289,7 +289,26 @@ impl Policy for Launcher {
         }
     }
 
-    fn check_call(&mut self, _request: &Value) -> Verdict {
+    fn tick(&mut self) {
+        // An agent may be fenced while nothing is asked of the server: a subagent the fence did
+        // not reach, or a release the guard performed. Revoke without waiting for a request.
+        if self.credentials.is_empty() || self.held.fenced_out || self.live_grants().is_empty() {
+            return;
+        }
+        let Some(current) = self.held.session.clone() else {
+            return;
+        };
+        if let Ok(Some(why)) = ops::fenced(&self.guard, &current) {
+            let outcome = self.revoke_held();
+            self.held.fenced_out = true;
+            log(&format!(
+                "{why}, so {}'s credentials were revoked{outcome}",
+                self.name
+            ));
+        }
+    }
+
+    fn check(&mut self, _message: &Value) -> Verdict {
         if self.credentials.is_empty() {
             return Verdict::Forward;
         }

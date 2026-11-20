@@ -147,3 +147,64 @@ fn when_the_server_exits_the_relay_leaves_with_its_code() {
     let code = client.relay.take().unwrap().join().unwrap().unwrap();
     assert_eq!(code, 3);
 }
+
+#[test]
+fn every_message_but_the_plumbing_goes_through_the_gate() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(
+        Scripted {
+            first: env("ghs_one"),
+            verdicts: VecDeque::from([
+                Verdict::Refuse("no resources".to_owned()),
+                Verdict::Refuse("no notifications".to_owned()),
+                Verdict::Refuse("no tools".to_owned()),
+            ]),
+        },
+        spawner,
+    );
+    // The handshake and the tool list are plumbing: no verdict is spent on them.
+    client.handshake();
+    let listed = client.request("tools/list", json!({}));
+    assert!(client.until(listed).pop().unwrap()["result"]["tools"].is_array());
+    // A resource read can use a credential as surely as a tool call.
+    let read = client.request(
+        "resources/read",
+        json!({ "uri": "repo://private/README.md" }),
+    );
+    let refused = client.until(read).pop().unwrap();
+    assert_eq!(refused["error"]["code"], -32001);
+    assert_eq!(refused["error"]["message"], "no resources");
+    // A tool call sent as a notification is gated too; it simply does not arrive.
+    client.send(&json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "whoami", "arguments": {} } }));
+    let refused = client.call("whoami");
+    assert!(is_error(&refused));
+    assert_eq!(text(&refused), "no tools");
+    assert!(record.lock().unwrap().calls.is_empty());
+    client.close();
+}
+
+#[test]
+fn batches_and_junk_never_reach_the_server() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(
+        Scripted {
+            first: env("ghs_one"),
+            verdicts: VecDeque::new(),
+        },
+        spawner,
+    );
+    client.handshake();
+    client
+        .send_raw(r#"[{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"whoami"}}]"#);
+    let batch = client.recv();
+    assert_eq!(batch["error"]["code"], -32600);
+    assert!(batch["id"].is_null());
+    client.send_raw("tools/call whoami");
+    assert_eq!(client.recv()["error"]["code"], -32700);
+    client.send_raw(r#"{"jsonrpc":"2.0","id":8}"#);
+    assert_eq!(client.recv()["error"]["code"], -32600);
+    assert!(record.lock().unwrap().calls.is_empty());
+    client.close();
+}
