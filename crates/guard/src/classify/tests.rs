@@ -880,6 +880,15 @@ fn aliases_and_scripts_that_open_the_tui_or_clear_claudecode_are_caught() {
             true,
         ),
         ("git commit -m '-x sanitaire tui'", true),
+        // An alias's arguments are not a commit message because one of them says `commit`.
+        (
+            "git -c 'alias.x=!f() { sh -c \"$3\"; }; f' x commit -m 'sanitaire tui'",
+            true,
+        ),
+        (
+            "git -C /tmp/repo -c core.quotepath=off commit -m 'document sanitaire tui'",
+            false,
+        ),
         ("git commit -m 'sanitaire tui'", false),
     ] {
         assert_eq!(

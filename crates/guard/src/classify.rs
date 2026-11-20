@@ -1017,29 +1017,64 @@ fn guard_command(words: &[Word]) -> bool {
 
 /// The positions of words that are only prose: what `echo` and `printf` print, the message of
 /// `git commit`, `tag`, `merge`, `stash` and `notes`, and the title, body or notes of `gh pr`,
-/// `issue`, `release` and `gist`. A word starting with `-` is never prose.
+/// `issue`, `release` and `gist`. The subcommand is the first word after the program's global
+/// options and their values, and it must be one of those builtins, which neither git nor gh lets
+/// an alias shadow. A word starting with `-` is never prose.
 fn prose_words(texts: &[&str]) -> BTreeSet<usize> {
-    let has = |subcommands: &[&str]| texts.iter().skip(1).any(|text| subcommands.contains(text));
-    let flags: &[&str] = match texts.first().map(|program| program_of(program)).as_deref() {
-        Some("echo" | "printf") => {
-            return (1..texts.len())
-                .filter(|index| !texts[*index].starts_with('-'))
-                .collect();
-        }
-        Some("git") if has(&["commit", "tag", "merge", "stash", "notes"]) => &["-m", "--message"],
-        Some("gh") if has(&["pr", "issue", "release", "gist"]) => &[
-            "-t",
-            "--title",
-            "-b",
-            "--body",
-            "-n",
-            "--notes",
-            "--subject",
-        ],
+    let program = texts
+        .first()
+        .map(|program| program_of(program))
+        .unwrap_or_default();
+    if matches!(program.as_str(), "echo" | "printf") {
+        return (1..texts.len())
+            .filter(|index| !texts[*index].starts_with('-'))
+            .collect();
+    }
+    let (with_value, builtins, flags): (&[&str], &[&str], &[&str]) = match program.as_str() {
+        "git" => (
+            &[
+                "-C",
+                "-c",
+                "--git-dir",
+                "--work-tree",
+                "--namespace",
+                "--config-env",
+                "--super-prefix",
+            ],
+            &["commit", "tag", "merge", "stash", "notes"],
+            &["-m", "--message"],
+        ),
+        "gh" => (
+            &["-R", "--repo"],
+            &["pr", "issue", "release", "gist"],
+            &[
+                "-t",
+                "--title",
+                "-b",
+                "--body",
+                "-n",
+                "--notes",
+                "--subject",
+            ],
+        ),
         _ => return BTreeSet::new(),
     };
-    (1..texts.len())
-        .filter(|index| !texts[*index].starts_with('-') && flags.contains(&texts[index - 1]))
+    let mut index = 1;
+    let subcommand = loop {
+        match texts.get(index) {
+            Some(text) if with_value.contains(text) => index += 2,
+            Some(text) if text.starts_with('-') => index += 1,
+            Some(text) => break *text,
+            None => return BTreeSet::new(),
+        }
+    };
+    if !builtins.contains(&subcommand) {
+        return BTreeSet::new();
+    }
+    (index + 1..texts.len())
+        .filter(|position| {
+            !texts[*position].starts_with('-') && flags.contains(&texts[position - 1])
+        })
         .collect()
 }
 
