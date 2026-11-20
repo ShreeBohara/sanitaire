@@ -18,6 +18,7 @@ sanitaire-broker = { workspace = true }
 sanitaire-guard = { workspace = true }
 sanitaire-tui = { workspace = true }
 sanitaire-kernel = { workspace = true }
+sanitaire-mcp = { workspace = true }
 sanitaire-scan = { workspace = true }
 sanitaire-schema = { workspace = true }
 serde_json = { workspace = true }

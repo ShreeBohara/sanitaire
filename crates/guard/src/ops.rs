@@ -638,3 +638,46 @@ pub fn checkpoint_key(env: &Env) -> Result<(String, String), String> {
         .map_err(|error| error.to_string())?;
     Ok((info.checkpoint_key, info.checkpoint_key_id))
 }
+
+/// Why a session may not use credentials it holds: an agent in it is exposed, infected or
+/// quarantined. `None` when every agent is clean; an error when the guard has no such session.
+///
+/// # Errors
+/// Fails if the session's bookkeeping cannot be read.
+pub fn fenced(env: &Env, session: &str) -> Result<Option<String>, String> {
+    let state: State = env
+        .store()
+        .peek(session)?
+        .ok_or_else(|| format!("the guard has no session {session}"))?;
+    let fenced: Vec<(&String, Seiqr)> = state
+        .agents
+        .iter()
+        .filter(|(_, agent)| {
+            matches!(
+                agent.compartment,
+                Seiqr::Exposed | Seiqr::Infected | Seiqr::Quarantined
+            )
+        })
+        .map(|(node, agent)| (node, agent.compartment))
+        .collect();
+    let Some((node, compartment)) = fenced.first() else {
+        return Ok(None);
+    };
+    let who = if *node == &engine::main_agent(session) {
+        "the session".to_owned()
+    } else {
+        "a subagent".to_owned()
+    };
+    let why = state
+        .exposures
+        .iter()
+        .find(|exposure| &exposure.agent == *node)
+        .map(|exposure| format!(" (it read {})", exposure.source))
+        .unwrap_or_default();
+    let state_word = match compartment {
+        Seiqr::Exposed => "has read untrusted content",
+        Seiqr::Infected => "tried a blocked action after reading untrusted content",
+        _ => "is quarantined",
+    };
+    Ok(Some(format!("{who} {state_word}{why}")))
+}

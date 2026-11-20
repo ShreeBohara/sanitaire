@@ -1,6 +1,6 @@
 ---
 title: The authority plane
-description: The broker issues short-lived credentials only to clean agents, revokes a fenced agent's credentials together with everything derived from them, and counts a revocation done only when a probe shows the credential dead.
+description: The broker issues short-lived credentials only to clean agents, the MCP launcher hands them to servers below the model, and a fenced agent's credentials are revoked with everything derived from them, counted done only when a probe shows each one dead.
 ---
 
 The guard (Phase 3) keeps credentials away from a session once it has read untrusted content.
@@ -17,10 +17,11 @@ issues, and can therefore take back:
   Revocations and probes are events in the session's hash-chained evidence log, and the broker writes
   a receipt anyone can check offline.
 
-This page grows with Phase 4. It covers the broker, with OpenBao and GitHub App backends; the MCP
-launcher, AWS STS, delegation tokens and typed declassification come next (see
-[what is not done yet](#what-is-not-done-yet)). The design is
-[ADR-0015](/docs/adr/0015-broker-credentials-below-the-model-and-prove-every-revocation).
+This page grows with Phase 4. It covers the broker, with OpenBao and GitHub App backends, and the
+[MCP launcher](#mcp-servers) that gives servers their credentials. AWS STS, delegation tokens and
+typed declassification come next (see [what is not done yet](#what-is-not-done-yet)). The designs
+are [ADR-0015](/docs/adr/0015-broker-credentials-below-the-model-and-prove-every-revocation) and
+[ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials).
 
 ## Configure it
 
@@ -109,11 +110,12 @@ rotate, and the session's revocations do not count as complete.
 | `sanitaire broker revoke GRANT…` | Revoke grants and everything derived from them, and prove it. People only |
 | `sanitaire broker verify [--session ID]` | Retry revocations not yet verified |
 | `sanitaire broker receipt verify FILE --key KEY` | Check a receipt offline; exits 1 unless it is valid and complete |
+| `sanitaire mcp run [--credential NAME=VAR]… [--env VAR[=VALUE]]… -- COMMAND…` | Run an MCP server behind the launcher: put this in the MCP configuration instead of the server |
 | `sanitaire guard key` | Print the checkpoint public key that logs and receipts are signed with |
 
-The guard denies agents `issue`, `revoke`, `verify` and `doctor`, and `issue` and `revoke` also
-refuse to run unless a person is at a terminal they opened themselves, the check `sanitaire guard
-approve` uses.
+The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp run`. `issue` and
+`revoke` also refuse to run unless a person is at a terminal they opened themselves, the check
+`sanitaire guard approve` uses.
 
 ## How issuing works
 
@@ -177,6 +179,72 @@ Revocation normally happens the moment a session is first exposed. Releasing a s
 credential still held. The CLI's release runs the broker straight away; a release from the terminal
 UI leaves it to the session's next hook call or `sanitaire broker verify`.
 
+## MCP servers
+
+Agents get broker credentials through the MCP servers they use. Put the launcher in the MCP
+configuration in place of the server:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "sanitaire",
+      "args": ["mcp", "run", "--credential", "shop-push=GITHUB_PERSONAL_ACCESS_TOKEN",
+               "--", "github-mcp-server", "stdio"]
+    }
+  }
+}
+```
+
+The launcher starts the real server as its child and relays MCP between them:
+
+- **It withholds the environment.** Claude Code gives every MCP server its whole environment. In our
+  probe that was 81 variables, including tokens belonging to the process that started Claude Code.
+  The server gets only an allowlist (the search path, home, user, shell, locale, terminal, temporary
+  directories, what Windows needs to start a process, and CA bundle paths), plus what `--env VAR`
+  passes through or `--env VAR=VALUE` sets. The names of the variables withheld, never their
+  values, go to standard error. `--keep-env` passes everything through and cannot be combined with
+  `--credential`.
+- **It issues credentials for the session, once it is sure which one.** Claude Code sets
+  `CLAUDE_CODE_SESSION_ID` for the server, and the guard's `SessionStart` hook records which session
+  the Claude process is running. Claude Code starts MCP servers a second or two before
+  `SessionStart`, and waits for them. So the launcher holds the client's `initialize` until the two
+  agree, then issues each credential through the session's gate and starts the server with it. If
+  they do not agree within ten seconds, the server starts without broker credentials, and its calls
+  are refused with the reason.
+- **It gates every call.** Before relaying a `tools/call`, the launcher checks the session. Once any
+  agent in it is exposed, infected or quarantined, the call is refused with `isError` and the
+  reason. The server's credentials are revoked with proof if the fence has not already done it. The
+  fence revokes what the main agent holds, so the launcher is what catches an exposed subagent.
+- **It brings fresh credentials without the client noticing.** When the session is released, or
+  Claude Code moves on to a new session after `/clear`, the next call does three things. It revokes
+  what the server still holds, issues credentials for the session now running, and restarts the
+  server with them, replaying the MCP handshake. A credential an operator revoked while the session
+  stayed clean is not reissued.
+- **It revokes on the way out.** When Claude Code closes the server, its credentials are revoked.
+
+List a credentialed server in `sources.trusted_mcp_servers` only if nobody else can steer its
+results. A GitHub server returns issues anyone can write, and the guard rightly treats its results
+as untrusted reads. That is the defense against the GitHub MCP leak: reading the issue exposes the
+session, and the server's write token is revoked before the call that would leak the repository.
+
+We tested this in a real Claude Code 2.1.283 session, with the guard's hooks installed and an
+OpenBao credential behind the launcher. The first call found its credential held. After the model
+fetched a web page, the hook revoked the token, and a probe saw it dead as soon as it was
+requested. The next call was refused with the reason, which the model passed on. The receipt
+verified, and OpenBao itself refused the token afterwards.
+
+Limits:
+- **A server can still leak what it is given.** A server whose tools run commands can print its own
+  environment. Give credentials only to servers that do not.
+- **Calls are refused; tools are not hidden.** In our probe, Claude Code did not read the tool list
+  again after `notifications/tools/list_changed`.
+- **Run `sanitaire` directly as the server's command.** The launcher confirms the session through
+  its parent process, which must be Claude Code. On Windows it cannot check that, so servers start
+  without broker credentials there, though the environment is still withheld.
+- **The launcher relays whatever protocol version the two sides agree on.** Claude Code 2.1.283
+  speaks MCP 2025-11-25.
+
 ## Receipts
 
 Once nothing is pending, the broker signs a checkpoint over the session's log and writes
@@ -228,11 +296,9 @@ supply, name or override the credential the broker issues.
 
 ## What is not done yet
 
-- **Agents don't get credentials automatically yet.** Today the library issues them, and so does a
-  command a person runs. The MCP launcher (next) starts MCP servers with only the credentials the
-  broker issues, below the model; a git credential helper behind it will cover `git push`. Neither
-  can run inside the agent's sandbox, which cannot read the broker's state, so both need a process
-  outside it.
+- **`git push`.** A git credential helper would issue pushes their own credential, but git runs it
+  inside the agent's sandbox, which cannot read the broker's state. It needs to reach a process
+  outside the sandbox, such as the launcher.
 - **No credentials for exposed sessions, even for an approved action.** A push you approve in an
   exposed session runs with whatever credentials your machine already has. A credential bound to one
   approved action is typed declassification, a later milestone.
@@ -245,8 +311,11 @@ supply, name or override the credential the broker issues.
 
 ## Testing it
 
-`cargo test -p sanitaire-broker` runs the broker against mock GitHub and OpenBao servers that keep
-real state. The mock GitHub checks the App JWT's RS256 signature, and the mocks can misbehave on
+`cargo test -p sanitaire-mcp` runs the launcher against an in-process fake MCP server and the
+broker's mock GitHub, covering restarts, refusals, `/clear`, an exposed subagent and a spoofed
+session id. A test in `crates/cli/tests/mcp_cli.rs` runs the real binary in front of a shell MCP
+server. `cargo test -p sanitaire-broker` runs the broker against mock GitHub and OpenBao servers
+that keep real state. The mock GitHub checks the App JWT's RS256 signature, and the mocks can misbehave on
 purpose: revoke slowly, never revoke, grant more than asked, refuse lookups. CI also runs it
 against a real OpenBao dev server (`crates/broker/tests/openbao_live.rs`). That run sets up the
 role and least-privilege broker token above and requires every revocation to be proven, OpenBao

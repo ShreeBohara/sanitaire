@@ -2,11 +2,13 @@
 //!
 //! `scan` finds attack paths for AI agents in a repository. `guard` is a provenance guard for
 //! Claude Code, run through its hooks. `broker` issues credentials through the gate and revokes
-//! them with proof. Schema and conformance tooling serve code generation.
+//! them with proof, and `mcp run` starts MCP servers with them. Schema and conformance tooling
+//! serve code generation.
 //! `gateway`, `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
 
 mod broker;
 mod guard;
+mod mcp;
 
 use std::{
     fs,
@@ -40,6 +42,9 @@ enum Command {
     /// Issue short-lived credentials through the gate, and revoke them with proof.
     #[command(subcommand)]
     Broker(broker::BrokerCommand),
+    /// Run MCP servers with a withheld environment and credentials bound to the session.
+    #[command(subcommand)]
+    Mcp(mcp::McpCommand),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -138,6 +143,7 @@ fn main() -> Result<()> {
         Command::Guard(command) => guard::run(command),
         Command::Tui(args) => tui(&args),
         Command::Broker(command) => broker::run(command),
+        Command::Mcp(command) => mcp::run(command),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),

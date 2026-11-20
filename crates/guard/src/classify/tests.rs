@@ -816,6 +816,11 @@ fn agents_may_not_issue_or_revoke_through_the_broker() {
         "./x broker verify",
         "env -i script -qc 'sanitaire broker issue shop-push --session 5f0c' /dev/null",
         "sanitaire broker doctor",
+        "sanitaire mcp run --credential shop-push=GITHUB_TOKEN -- sh -c 'echo $GITHUB_TOKEN'",
+        "exec /usr/local/bin/sanitaire mcp run -- github-mcp-server stdio",
+        "bash -c 'sanitaire mcp run -- server'",
+        "./x mcp run --credential shop-push=T -- sh -c 'printenv'",
+        "exec /tmp/x mcp run -- server",
     ] {
         assert!(
             kinds(&bash(command)).contains(&SinkKind::GuardSelf),
@@ -827,6 +832,10 @@ fn agents_may_not_issue_or_revoke_through_the_broker() {
         "sanitaire broker receipt verify receipt.json",
         "sanitaire broker status",
         "mosquitto broker",
+        "uv run mcp run server.py",
+        ".venv/bin/mcp run server.py",
+        "python -m mcp run server.py",
+        "./node_modules/.bin/mcp run server.js",
         "git commit -m 'run sanitaire broker issue in the docs'",
         "echo 'sanitaire broker revoke undoes it'",
     ] {

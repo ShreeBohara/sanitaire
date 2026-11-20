@@ -950,11 +950,25 @@ fn guard_command(words: &[Word]) -> bool {
                 Some(&("issue" | "revoke" | "verify" | "doctor"))
             )
     };
+    // `sanitaire mcp run` starts a server with credentials; run by an agent, the server could
+    // print them. The program must be the guard, or a path that could be a renamed copy of it;
+    // a program named `mcp` is the Python MCP SDK's own `mcp run`.
+    let launches = |tokens: &[&str], index: usize| {
+        let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
+        let program = program_of(before);
+        index >= 1
+            && tokens.get(index) == Some(&"mcp")
+            && tokens.get(index + 1) == Some(&"run")
+            && (program == "sanitaire" || (before.contains('/') && program != "mcp"))
+    };
     let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
     // As separate words, whatever runs them: a renamed copy of the binary, or a wrapper that
     // drives it through a terminal (`script`, `unbuffer`).
     if texts.iter().enumerate().any(|(index, text)| {
-        index >= 1 && ((*text == "guard" && changes(&texts, index + 1)) || brokers(&texts, index))
+        index >= 1
+            && ((*text == "guard" && changes(&texts, index + 1))
+                || brokers(&texts, index)
+                || launches(&texts, index))
     }) {
         return true;
     }
@@ -1014,8 +1028,9 @@ fn guard_command(words: &[Word]) -> bool {
                 && tokens.iter().enumerate().any(|(index, _)| {
                     let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
                     index >= 1
-                        && brokers(&tokens, index)
-                        && (program_of(before) == "sanitaire" || before.contains('/'))
+                        && ((brokers(&tokens, index)
+                            && (program_of(before) == "sanitaire" || before.contains('/')))
+                            || launches(&tokens, index))
                 }))
             || tokens.iter().enumerate().any(|(index, token)| {
                 let before = tokens[index.saturating_sub(1)].trim_start_matches('!');

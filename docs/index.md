@@ -24,7 +24,7 @@ Node bindings now implement them.
 | [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is |
 | [sanitaire scan](/docs/scan) | Attack paths for AI agents in CI and agent configurations, with the rule reference |
 | [sanitaire guard](/docs/guard) | A provenance guard for Claude Code: after an untrusted read, high-impact actions need approval |
-| [The authority plane](/docs/authority) | The broker: credentials issued only to clean agents, revoked with everything derived from them, proven dead by probes |
+| [The authority plane](/docs/authority) | The broker and the MCP launcher: credentials issued only to clean agents and handed to servers below the model, revoked with everything derived from them, proven dead by probes |
 | [Incident replays](/docs/replays) | Clinejection, PocketOS and two MCP leaks in containers, with and without the guard |
 | [Evaluation](/docs/eval) | The coding false-block suite, and Sanitaire as an AgentDojo defense |
 | [Threat model](/docs/threat-model) | Assets, adversaries, trust boundaries, STRIDE, attack trees |

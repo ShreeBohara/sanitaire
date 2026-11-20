@@ -162,6 +162,10 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | (g) Supply or override the upstream credential (the ContextForge failure) | A holder never supplies or names a credential, and the configuration lives in the state directory |
 | (h) Get a broader credential than configured | The configuration refuses broad scopes (repositories and permissions required, never `root`); a backend that grants more is undone; a token role bounds what a leaked OpenBao broker token can mint; a derived credential cannot exceed its parent in scope or lifetime (a GitHub token, whose hour cannot be shortened, is refused once it would outlive its parent) |
 | (i) Burn the kernel's time with Datalog appended to a provenance token | Blocks carrying rules or checks, and tokens of more than 64 blocks, are refused before Biscuit's authorizer is built, so a holder's Datalog never runs |
+| (j) Read the secrets in the environment Claude Code hands an MCP server | The launcher starts servers with an allowlisted environment and logs the names of what it withheld |
+| (k) Have a server's credentials issued to a session other than the one running (a configuration that sets `CLAUDE_CODE_SESSION_ID`) | Credentials are issued only when that variable agrees with the guard's record of the session the parent Claude process is running, which `SessionStart` writes and agents cannot |
+| (l) Keep using a server's credential after an untrusted read, through a subagent or across `/clear` | Every call is gated on every agent in the session; an exposed session's calls are refused and the server's credentials revoked; a new session gets new credentials and the old ones are revoked |
+| (m) Run the launcher as the agent, so its child prints the credential | The guard denies agent commands that run `sanitaire mcp run` through the guard's name or any path (a renamed copy), sparing only the Python SDK's own `mcp run`. Run from the agent's shell, the launcher's parent is that shell, not Claude, so it gets no credentials. Residual: `exec` of a renamed copy found on the search path. It still needs the state directory, which the sandbox must keep from agents, and the fence revokes the credential once the session reads untrusted content |
 
 ## 8. Residual risks
 
@@ -183,3 +187,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.5 (2026-11-19): AT6 (b), commands MCP tools run, and terminals Claude started.
 - v0.1.6 (2026-11-19): AT7, the broker (ADR-0015).
 - v0.1.7 (2026-11-19): AT7 (e), (h) and (i), from automated review: receipts require the whole pinned key, derived credentials cannot outlive their parents, and provenance tokens carrying Datalog are refused before evaluation.
+- v0.1.8 (2026-11-19): AT7 (j)–(m), the MCP launcher (ADR-0016).

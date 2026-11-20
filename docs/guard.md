@@ -48,7 +48,7 @@ subagent) that made it becomes exposed:
 | Infrastructure | `kubectl apply`, `terraform apply`, `aws`, `gcloud`, `az`, `fly`, `vercel --prod`, `wrangler deploy`, … (read-only verbs pass) |
 | Egress | Fetching from a host outside the allowlist (data can leave in the URL); any upload |
 | Remote access | `ssh`, `scp`, `rsync`, `nc`; database clients pointed at another machine |
-| MCP writes | MCP tools whose names say they change something (`create_`, `update_`, `send_`, SQL that writes) |
+| MCP writes | MCP tools whose names say they change something (`create_`, `update_`, `send_`, SQL that writes). An MCP server behind `sanitaire mcp run` loses its credentials outright once the session is exposed ([MCP servers](/docs/authority#mcp-servers)) |
 | Control files | `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json`, `.github/workflows/`, git hooks, shell rc files, package caches |
 | Persistence | `crontab`, `launchctl load`, `systemctl enable` |
 | Opaque commands | `eval`, `bash -c "$X"`, `curl … \| sh`, `python -c`, a command name computed at run time, running a file written after an untrusted read, `xargs` building a command line for anything but read-only tools and formatters, programs that drive a terminal (`script`, `expect`, `tmux send-keys`), git configuration that runs code or loads other configuration (`-c alias.*`, `-c include.path`, `GIT_SSH_COMMAND`, `GIT_CONFIG_GLOBAL`), git subcommands that are aliases, `LD_PRELOAD` and similar |

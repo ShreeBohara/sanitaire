@@ -12,6 +12,7 @@
 //!     revocations.jsonl                 broker credentials queued for revocation (see below)
 //!     lock                              held while a hook reads and updates the session
 //!   guard/projects/<hash>/taint.jsonl   files written by exposed sessions, across sessions
+//!   guard/claude/<pid>                  the session the Claude process <pid> last started
 //! ```
 //!
 //! The evidence log is the security state: each hook call resumes the session's kernel from it
@@ -159,6 +160,27 @@ impl Store {
                 Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
             }
         }
+    }
+
+    /// Records that the Claude process `pid` is running `session`. `SessionStart` writes it, so a
+    /// process Claude started (an MCP server behind `sanitaire mcp run`) can check which session it
+    /// belongs to against something the agent cannot set.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn record_claude_session(&self, pid: u32, session: &str) -> Result<(), String> {
+        let dir = self.guard().join("claude");
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        write_atomic(&dir.join(pid.to_string()), session.as_bytes())
+    }
+
+    /// The session the Claude process `pid` last started, if the guard saw it start one.
+    #[must_use]
+    pub fn claude_session(&self, pid: u32) -> Option<String> {
+        fs::read_to_string(self.guard().join("claude").join(pid.to_string()))
+            .ok()
+            .map(|session| session.trim().to_owned())
+            .filter(|session| !session.is_empty())
     }
 
     /// Whether a session has credentials queued for the broker to revoke. One `stat`, without
