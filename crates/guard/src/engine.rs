@@ -273,23 +273,61 @@ fn pre_tool_use(env: &Env, input: &Input) -> Result<Outcome, String> {
     let mut session = Session::open(env, input, config, places)?;
     let agent = session.agent(input)?;
     let outcome = session.pre_tool_use(env, input, &agent, &tool, &effects)?;
-    let decision = match &outcome.decision {
-        Decision::Continue => "continue",
-        Decision::Deny(_) => "deny",
-        Decision::Ask(_) => "ask",
+    let (decision, reason) = match &outcome.decision {
+        Decision::Continue => ("continue", None),
+        Decision::Deny(reason) => ("deny", Some(reason.clone())),
+        Decision::Ask(reason) => ("ask", Some(reason.clone())),
     };
-    let committed = session.commit(
-        env,
-        json!({
-            "at_ms": env.now_ms,
-            "event": "PreToolUse",
-            "tool": tool,
-            "agent": agent,
-            "decision": decision,
-            "sinks": classify::sink_kinds(&effects).iter().map(|kind| format!("{kind:?}")).collect::<Vec<_>>(),
-        }),
-    )?;
+    let mut journal = json!({
+        "at_ms": env.now_ms,
+        "event": "PreToolUse",
+        "tool": tool,
+        "agent": agent,
+        "decision": decision,
+        "sinks": classify::sink_kinds(&effects).iter().map(|kind| format!("{kind:?}")).collect::<Vec<_>>(),
+    });
+    // What was stopped and why, for `sanitaire tui` and anyone reading the journal.
+    if let (Some(reason), Some(record)) = (reason, journal.as_object_mut()) {
+        record.insert("call".into(), json!(call_summary(&tool, &input.tool_input)));
+        record.insert("reason".into(), json!(reason));
+    }
+    let committed = session.commit(env, journal)?;
     Ok(merge(outcome, committed))
+}
+
+/// A short description of a tool call: the command, path, URL or query it names.
+#[must_use]
+pub fn call_summary(tool: &str, input: &Value) -> String {
+    let named = [
+        "command",
+        "file_path",
+        "url",
+        "query",
+        "pattern",
+        "notebook_path",
+    ]
+    .iter()
+    .find_map(|field| input.get(field).and_then(Value::as_str));
+    let text = match named {
+        Some(text) => text.to_owned(),
+        None if tool == "Agent" || tool == "Task" => format!(
+            "{} {}",
+            input
+                .get("subagent_type")
+                .and_then(Value::as_str)
+                .unwrap_or("subagent"),
+            input
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        ),
+        None => input.to_string(),
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(240) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
 }
 
 /// Whether a call can pass without opening the session: it only reads untainted files, writes
