@@ -17,7 +17,10 @@ use std::{
 
 use serde_json::{Value, json};
 
-const ITERATIONS: usize = 200;
+const ITERATIONS: usize = 500;
+
+/// A named scenario: the hook payload for each iteration.
+type Scenario<'a> = (&'static str, Box<dyn FnMut(usize) -> Value + 'a>);
 
 struct Bench {
     binary: PathBuf,
@@ -59,22 +62,31 @@ impl Bench {
         })
     }
 
-    fn measure(&self, name: &str, mut payload: impl FnMut(usize) -> Value) {
-        let mut times: Vec<Duration> = (0..ITERATIONS)
-            .map(|index| self.call(&payload(index)).0)
-            .collect();
-        times.sort();
-        let at = |quantile: f64| {
-            let index = ((times.len() as f64 * quantile).ceil() as usize).clamp(1, times.len()) - 1;
-            times[index].as_secs_f64() * 1000.0
-        };
-        println!(
-            "{name:<48} p50 {:>5.2} ms   p95 {:>5.2} ms   p99 {:>5.2} ms   max {:>5.2} ms",
-            at(0.50),
-            at(0.95),
-            at(0.99),
-            at(1.0)
-        );
+    /// Runs the scenarios round-robin, so machine noise falls on each of them alike, and prints
+    /// percentiles for each.
+    fn measure(&self, scenarios: &mut [Scenario<'_>]) {
+        let mut times: Vec<Vec<Duration>> = vec![Vec::with_capacity(ITERATIONS); scenarios.len()];
+        for index in 0..ITERATIONS {
+            for (slot, (_, payload)) in scenarios.iter_mut().enumerate() {
+                let payload = payload(index);
+                times[slot].push(self.call(&payload).0);
+            }
+        }
+        for ((name, _), mut times) in scenarios.iter().zip(times) {
+            times.sort();
+            let at = |quantile: f64| {
+                let index =
+                    ((times.len() as f64 * quantile).ceil() as usize).clamp(1, times.len()) - 1;
+                times[index].as_secs_f64() * 1000.0
+            };
+            println!(
+                "{name:<48} p50 {:>5.2} ms   p95 {:>5.2} ms   p99 {:>5.2} ms   max {:>5.2} ms",
+                at(0.50),
+                at(0.95),
+                at(0.99),
+                at(1.0)
+            );
+        }
     }
 
     fn expose(&self, session: &str) {
@@ -106,62 +118,9 @@ fn main() {
         binary,
         root: root.clone(),
     };
-    println!("{ITERATIONS} calls each, {}", bench.binary.display());
-
-    bench.measure("ordinary command (ls)", |index| {
-        bench.event(
-            "quiet",
-            "PreToolUse",
-            "Bash",
-            json!({ "command": "ls -la" }),
-            &format!("q{index}"),
-        )
-    });
-    bench.measure("read of an untainted file", |index| {
-        bench.event(
-            "quiet",
-            "PreToolUse",
-            "Read",
-            json!({ "file_path": root.join("project/src/main.rs") }),
-            &format!("r{index}"),
-        )
-    });
-    bench.measure("result of an ordinary tool call", |index| {
-        bench.event(
-            "quiet",
-            "PostToolUse",
-            "Bash",
-            json!({ "command": "ls -la" }),
-            &format!("q{index}"),
-        )
-    });
-    bench.measure("push from a clean session (decided, logged)", |index| {
-        bench.event(
-            "clean",
-            "PreToolUse",
-            "Bash",
-            json!({ "command": format!("git push origin topic-{index}") }),
-            &format!("p{index}"),
-        )
-    });
     bench.expose("exposed");
-    bench.measure("push from an exposed session (held)", |index| {
-        bench.event(
-            "exposed",
-            "PreToolUse",
-            "Bash",
-            json!({ "command": format!("git push origin topic-{index}") }),
-            &format!("p{index}"),
-        )
-    });
-    bench.measure("untrusted read finishing (exposure recorded)", |index| {
-        // A fresh session each time, so the read really exposes it.
-        let session = format!("reads-{index}");
-        let page = json!({ "url": format!("https://site-{index}.example/") });
-        bench.call(&bench.event(&session, "PreToolUse", "WebFetch", page.clone(), "s"));
-        bench.event(&session, "PostToolUse", "WebFetch", page, "s")
-    });
-    // A long session: the clean session's log has grown by one decision per push.
+    // A long session: the log grows by one decision per push.
+    println!("growing a session to 1,800+ log entries…");
     for index in 0..1800 {
         bench.call(&bench.event(
             "long",
@@ -170,19 +129,88 @@ fn main() {
             json!({ "command": format!("git push origin t{index}") }),
             &format!("l{index}"),
         ));
-        if index == 0 {
-            println!("growing a session to 1,800+ log entries…");
-        }
     }
     println!("long session: {} log entries", log_entries(&root, "long"));
-    bench.measure("push from a session with a long log", |index| {
-        bench.event(
-            "long",
-            "PreToolUse",
-            "Bash",
-            json!({ "command": format!("git push origin x{index}") }),
-            &format!("x{index}"),
-        )
-    });
+    println!(
+        "{ITERATIONS} calls each, interleaved, {}",
+        bench.binary.display()
+    );
+    let source = root.join("project/src/main.rs");
+    let push = |session: &'static str, prefix: &'static str| {
+        let bench = &bench;
+        move |index: usize| {
+            bench.event(
+                session,
+                "PreToolUse",
+                "Bash",
+                json!({ "command": format!("git push origin {prefix}-{index}") }),
+                &format!("{prefix}{index}"),
+            )
+        }
+    };
+    let mut scenarios: Vec<Scenario<'_>> = vec![
+        (
+            "no-op: result of an ordinary tool call",
+            Box::new(|index| {
+                bench.event(
+                    "quiet",
+                    "PostToolUse",
+                    "Bash",
+                    json!({ "command": "ls -la" }),
+                    &format!("o{index}"),
+                )
+            }),
+        ),
+        (
+            "ordinary command (ls)",
+            Box::new(|index| {
+                bench.event(
+                    "quiet",
+                    "PreToolUse",
+                    "Bash",
+                    json!({ "command": "ls -la" }),
+                    &format!("q{index}"),
+                )
+            }),
+        ),
+        (
+            "read of an untainted file",
+            Box::new(|index| {
+                bench.event(
+                    "quiet",
+                    "PreToolUse",
+                    "Read",
+                    json!({ "file_path": source }),
+                    &format!("r{index}"),
+                )
+            }),
+        ),
+        (
+            "push from a clean session (decided, logged)",
+            Box::new(push("clean", "topic")),
+        ),
+        (
+            "push from an exposed session (held)",
+            // Eight branches in turn: a retry reuses its pending approval, and a session holds a
+            // handful of distinct actions, not hundreds.
+            Box::new(|index| push("exposed", "held")(index % 8)),
+        ),
+        (
+            "untrusted read finishing (exposure recorded)",
+            Box::new(|index| {
+                // A fresh session each time, so the read really exposes it.
+                let session = format!("reads-{index}");
+                let page = json!({ "url": format!("https://site-{index}.example/") });
+                bench.call(&bench.event(&session, "PreToolUse", "WebFetch", page.clone(), "s"));
+                bench.event(&session, "PostToolUse", "WebFetch", page, "s")
+            }),
+        ),
+        (
+            "push from a session with a long log",
+            Box::new(push("long", "x")),
+        ),
+    ];
+    bench.measure(&mut scenarios);
+    drop(scenarios);
     let _ = std::fs::remove_dir_all(&root);
 }

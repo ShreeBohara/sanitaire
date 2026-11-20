@@ -19,7 +19,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write as _},
+    io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -53,6 +53,24 @@ impl Store {
 
     fn guard(&self) -> PathBuf {
         self.root.join("guard")
+    }
+
+    /// The key of the policies an earlier build validated ([`sanitaire_kernel::Kernel::policy_key`]),
+    /// if any. A cache: a wrong or stale key only means the policies are validated again.
+    #[must_use]
+    pub fn validated_policies(&self) -> Option<String> {
+        fs::read_to_string(self.guard().join("policies.validated"))
+            .ok()
+            .map(|key| key.trim().to_owned())
+    }
+
+    /// Stores the key of policies a build has just validated.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn write_validated_policies(&self, key: &str) -> Result<(), String> {
+        fs::create_dir_all(self.guard()).map_err(|error| error.to_string())?;
+        write_atomic(&self.guard().join("policies.validated"), key.as_bytes())
     }
 
     /// The seed of the kernels' signing keys, created on first use. It is a secret: it signs the
@@ -180,7 +198,7 @@ impl Store {
     pub fn append_taint<T: Serialize>(&self, project: &str, record: &T) -> Result<(), String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        append_lines(&dir.join("taint.jsonl"), std::slice::from_ref(record))
+        append_lines(&dir.join("taint.jsonl"), std::slice::from_ref(record)).map(|_| ())
     }
 
     /// Replaces a project's taint ledger.
@@ -197,6 +215,17 @@ impl Store {
         }
         write_atomic(&dir.join("taint.jsonl"), text.as_bytes())
     }
+}
+
+/// A snapshot of a session's kernel, and where the log entry it follows sits in `log.jsonl`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct StoredSnapshot {
+    /// The snapshot.
+    pub snapshot: sanitaire_kernel::Snapshot,
+    /// Byte offset where the line of the snapshot's entry starts.
+    pub line_start: u64,
+    /// Byte offset just past that line, where the entries after it start.
+    pub line_end: u64,
 }
 
 /// A locked session directory. Dropping it releases the lock.
@@ -237,12 +266,75 @@ impl Locked {
             .collect()
     }
 
-    /// Appends entries to the evidence log.
+    /// Appends entries to the evidence log. Returns where the last appended line starts and ends,
+    /// for a snapshot taken after it.
     ///
     /// # Errors
     /// Fails if the log cannot be written.
-    pub fn append_log(&self, entries: &[LogEntry]) -> Result<(), String> {
-        append_lines(&self.dir.join("log.jsonl"), entries)
+    pub fn append_log(&self, entries: &[LogEntry]) -> Result<Option<(u64, u64)>, String> {
+        let path = self.dir.join("log.jsonl");
+        let before = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let Some(last_start) = append_lines(&path, entries)? else {
+            return Ok(None);
+        };
+        let after = fs::metadata(&path)
+            .map_err(|error| error.to_string())?
+            .len();
+        Ok(Some((before + last_start, after)))
+    }
+
+    /// The snapshot of the session's kernel, if there is one that parses.
+    #[must_use]
+    pub fn read_snapshot(&self) -> Option<StoredSnapshot> {
+        read_json(&self.dir.join("snapshot.json")).ok().flatten()
+    }
+
+    /// Replaces the snapshot atomically.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn write_snapshot(&self, snapshot: &StoredSnapshot) -> Result<(), String> {
+        let text = serde_json::to_vec(snapshot).map_err(|error| error.to_string())?;
+        write_atomic(&self.dir.join("snapshot.json"), &text)
+    }
+
+    /// The log entry whose line spans `start..end`, and every entry after it, without reading
+    /// the entries before it.
+    ///
+    /// # Errors
+    /// Fails if the log is shorter than `end`, the span is not one whole line holding an entry,
+    /// or a later line does not parse.
+    pub fn read_log_after(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<(LogEntry, Vec<LogEntry>), String> {
+        let path = self.dir.join("log.jsonl");
+        let mut file = File::open(&path).map_err(|error| error.to_string())?;
+        let length = file.metadata().map_err(|error| error.to_string())?.len();
+        if start >= end || end > length {
+            return Err("the snapshot's entry is past the end of the log".to_owned());
+        }
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| error.to_string())?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|error| error.to_string())?;
+        let split = usize::try_from(end - start).map_err(|error| error.to_string())?;
+        let (line, rest) = text
+            .split_at_checked(split)
+            .ok_or("the snapshot's entry does not end on a character boundary")?;
+        let line = line
+            .strip_suffix('\n')
+            .filter(|line| !line.contains('\n'))
+            .ok_or("the snapshot's entry is not one line")?;
+        let base = serde_json::from_str(line).map_err(|error| format!("log.jsonl: {error}"))?;
+        let tail = rest
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).map_err(|error| format!("log.jsonl: {error}")))
+            .collect::<Result<_, String>>()?;
+        Ok((base, tail))
     }
 
     /// The bookkeeping, if any.
@@ -314,12 +406,16 @@ fn read_lines<T: DeserializeOwned>(path: &Path) -> Vec<T> {
         .unwrap_or_default()
 }
 
-fn append_lines<T: Serialize>(path: &Path, records: &[T]) -> Result<(), String> {
+/// Appends one line per record. Returns where the last line starts within what was written, or
+/// `None` when there was nothing to write.
+fn append_lines<T: Serialize>(path: &Path, records: &[T]) -> Result<Option<u64>, String> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut text = String::new();
+    let mut last_start = 0;
     for record in records {
+        last_start = text.len();
         text.push_str(&serde_json::to_string(record).map_err(|error| error.to_string())?);
         text.push('\n');
     }
@@ -332,7 +428,8 @@ fn append_lines<T: Serialize>(path: &Path, records: &[T]) -> Result<(), String> 
     // process. No fsync: on macOS it is F_FULLFSYNC, which costs milliseconds on every hook call.
     // A power failure can lose the newest entries or tear the last line; a torn log fails closed.
     file.write_all(text.as_bytes())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(Some(last_start as u64))
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
