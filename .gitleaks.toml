@@ -8,5 +8,6 @@ description = "fake credentials in sanitaire scan fixtures and sanitaire guard t
 paths = [
   '''crates/scan/tests/fixtures/''',
   '''crates/guard/tests/replays/''',
+  '''eval/incidents/results\.json''',
   '''crates/guard/src/classify/tests\.rs''',
 ]

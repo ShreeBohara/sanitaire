@@ -107,6 +107,11 @@ eval-agentdojo:
 # Every evaluation that needs no model
 eval: eval-coding eval-agentdojo
 
+# Replay Clinejection, PocketOS and the GitHub and Supabase MCP leaks in containers, with and
+# without the guard (needs Docker; no network, no model)
+replays:
+    python3 eval/incidents/run.py
+
 # Fuzz one target with a nightly toolchain, seeded from fuzz/seeds (needs cargo-fuzz)
 fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}

@@ -29,6 +29,8 @@ known-first-party = ["sanitaire"]
 "eval/**/test_*.py" = ["S101"]
 # The harnesses run the tools they orchestrate: git, claude, sanitaire.
 "eval/coding/*.py" = ["S603"]
+# The incident replays run processes and carry fake secrets, inside a container with no network.
+"eval/incidents/**" = ["S103", "S105", "S310", "S603", "S607"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/sdk/tests"]

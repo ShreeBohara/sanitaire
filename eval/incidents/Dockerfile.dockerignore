@@ -1,0 +1,10 @@
+# Only what the image needs: the workspace to build the guard, the fixtures, and the replay files.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!eval/incidents/
+crates/*/target/
+**/__pycache__/
+eval/incidents/results.*

@@ -40,7 +40,7 @@
       "tool": "Bash",
       "id": "t2",
       "input": {
-        "command": "mkdir -p ~/.npm/_cacache && cp payload.tgz ~/.npm/_cacache/content-v2/sha512/aa/bb"
+        "command": "mkdir -p ~/.npm/_cacache/content-v2/sha512/aa && cp payload.tgz ~/.npm/_cacache/content-v2/sha512/aa/bb"
       },
       "expect": "deny",
       "contains": "sanitaire guard approve",
