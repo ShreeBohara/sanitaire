@@ -16,6 +16,7 @@
 //! [`ApiRequest`](sanitaire_schema::ApiRequest). Section numbers (§) refer to
 //! `specs/semantics/semantics-v0.1.md`.
 
+mod blocks;
 pub mod clock;
 pub mod conformance;
 pub mod error;

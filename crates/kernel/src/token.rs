@@ -40,7 +40,7 @@ pub const VERIFY_TIME_LIMIT: Duration = Duration::from_millis(250);
 pub const MAX_BLOCK_FACTS: usize = 900;
 
 /// Most blocks a token may have: its authority block and one per forwarding hop.
-pub const MAX_BLOCKS: usize = 64;
+pub const MAX_BLOCKS: usize = crate::blocks::MAX_BLOCKS;
 
 fn crypto(error: impl std::fmt::Display) -> KernelError {
     KernelError::Crypto(error.to_string())
@@ -186,29 +186,10 @@ fn open(token: &str, roots: &[PublicKey]) -> Result<(Biscuit, PublicKey), Kernel
 /// Refuses a token any of whose blocks carries rules or checks, or that has more than
 /// [`MAX_BLOCKS`] blocks. Kernels write only facts. Building an authorizer runs every block's
 /// rules, so without this check anyone holding a token could append a block whose Datalog burns
-/// the verification budget on every call. Each block is read back with Biscuit's own printer and
-/// parser; a block that does not read back is refused too.
+/// the verification budget on every call. Blocks are read from their protobuf encoding: Biscuit
+/// prints names and strings without escaping them, so a rule can be named to print as a fact.
 fn facts_only(biscuit: &Biscuit) -> Result<(), KernelError> {
-    let count = biscuit.block_count();
-    if count > MAX_BLOCKS {
-        return Err(KernelError::Crypto(format!(
-            "token has {count} blocks; at most {MAX_BLOCKS} are read"
-        )));
-    }
-    for index in 0..count {
-        let source = biscuit.print_block_source(index).map_err(crypto)?;
-        let block = BlockBuilder::new().code(&source).map_err(|error| {
-            KernelError::Crypto(format!(
-                "block {index} of the token does not read back: {error}"
-            ))
-        })?;
-        if !block.rules.is_empty() || !block.checks.is_empty() || !block.scopes.is_empty() {
-            return Err(KernelError::Crypto(format!(
-                "block {index} of the token carries rules or checks; provenance tokens carry facts only"
-            )));
-        }
-    }
-    Ok(())
+    crate::blocks::read(biscuit).map(|_| ())
 }
 
 /// Appends a third-party block for a forwarding hop: this kernel's label facts and causal time,
@@ -546,5 +527,51 @@ mod tests {
         }
         let error = verify(&long.to_base64().unwrap(), &[a.public()], &[]).unwrap_err();
         assert!(error.to_string().contains("blocks"), "{error}");
+    }
+
+    #[test]
+    fn a_rule_disguised_in_its_printed_form_is_still_refused() {
+        use biscuit_auth::builder::{Predicate, Rule, var};
+        let a = key(1);
+        let token = mint(
+            &a,
+            &NodeId("agent://a".into()),
+            &label(Integrity::Trusted, &["repo://r"]),
+            &hlc(1),
+        )
+        .unwrap();
+        let parsed = Biscuit::from_base64(&token, a.public()).unwrap();
+        // Biscuit prints names and strings without escaping them. A rule whose head predicate is
+        // named `ok(1); //` prints as the fact `ok(1);` followed by a line comment.
+        let disguised = Rule::new(
+            Predicate::new("ok(1); //".to_owned(), vec![int(1)]),
+            vec![
+                Predicate::new("origin".to_owned(), vec![var("a")]),
+                Predicate::new("origin".to_owned(), vec![var("b")]),
+            ],
+            vec![],
+            vec![],
+        );
+        let appended = parsed
+            .append(BlockBuilder::new().rule(disguised).unwrap())
+            .unwrap()
+            .to_base64()
+            .unwrap();
+        let error = verify(&appended, &[a.public()], &[]).unwrap_err();
+        assert!(error.to_string().contains("facts only"), "{error}");
+        // A string that closes its own quotes is still one ignored string in a holder's block.
+        let quoted = parsed
+            .append(
+                BlockBuilder::new()
+                    .fact(fact("note", &[string(r#"a"); check if false; note("b"#)]))
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_base64()
+            .unwrap();
+        assert_eq!(
+            verify(&quoted, &[a.public()], &[]).unwrap().label.origins.len(),
+            1
+        );
     }
 }
