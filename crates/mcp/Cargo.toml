@@ -1,0 +1,24 @@
+[package]
+name = "sanitaire-mcp"
+description = "sanitaire mcp: MCP servers started with a withheld environment and credentials bound to the session's cleanliness."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+sanitaire-broker = { workspace = true }
+sanitaire-guard = { workspace = true }
+serde_json = { workspace = true }
+zeroize = "1.8.1"
+
+[dev-dependencies]
+getrandom = "0.2.16"
+hex = "0.4.3"
+ring = "0.17.14"
+sanitaire-schema = { workspace = true }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

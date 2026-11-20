@@ -452,7 +452,20 @@ fn session_start(env: &Env, input: &Input) -> Result<Outcome, String> {
         _ => {}
     }
     let main = main_agent(&input.session_id);
-    session.commit(env, json!({ "at_ms": env.now_ms, "event": "SessionStart", "source": input.source }))
+    let committed = session.commit(
+        env,
+        json!({ "at_ms": env.now_ms, "event": "SessionStart", "source": input.source }),
+    );
+    // Claude Code runs the hook as its own child, as it does MCP servers: once the session exists,
+    // record that this Claude process is running it, for `sanitaire mcp run` to check. Best effort:
+    // without the record the launcher starts servers without broker credentials.
+    #[cfg(unix)]
+    if committed.is_ok() {
+        let _ = env
+            .store()
+            .record_claude_session(std::os::unix::process::parent_id(), &input.session_id);
+    }
+    committed
         .map(|mut outcome| {
             if outcome.context.is_none() && session_compromised(env, input, &main) {
                 outcome.context = Some(

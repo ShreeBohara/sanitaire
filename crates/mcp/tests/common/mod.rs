@@ -1,0 +1,261 @@
+//! A fake MCP server that runs in a thread behind in-process pipes, a spawner for it, and a client
+//! harness that drives the relay.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    dead_code,
+    unreachable_pub,
+    missing_docs
+)]
+
+use std::{
+    collections::VecDeque,
+    io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use sanitaire_mcp::proxy::{Handle, Policy, Spawner, Started, Verdict, relay};
+use serde_json::{Value, json};
+
+/// What the fake servers did, across restarts.
+#[derive(Debug, Default)]
+pub struct Record {
+    /// The environment each server started with.
+    pub environments: Vec<Vec<(String, String)>>,
+    /// How many `initialize` requests the servers answered, in all.
+    pub initializations: usize,
+    /// Tool names called, in order.
+    pub calls: Vec<String>,
+}
+
+fn value_of(env: &[(String, String)], name: &str) -> String {
+    env.iter()
+        .find(|(key, _)| key == name)
+        .map_or_else(|| "none".to_owned(), |(_, value)| value.clone())
+}
+
+fn fake_server(
+    stdin: PipeReader,
+    mut stdout: PipeWriter,
+    env: Vec<(String, String)>,
+    generation: usize,
+    record: Arc<Mutex<Record>>,
+) -> i32 {
+    let mut send = |message: Value| {
+        let _ = writeln!(stdout, "{message}");
+        let _ = stdout.flush();
+    };
+    for line in BufReader::new(stdin).lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let id = message["id"].clone();
+        match message["method"].as_str() {
+            Some("initialize") => {
+                record.lock().unwrap().initializations += 1;
+                send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
+                    "params": { "level": "info", "data": format!("server {generation} starting") } }));
+                send(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "fake", "version": generation.to_string() } } }));
+            }
+            Some("tools/list") => send(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "tools": [{ "name": "whoami", "inputSchema": { "type": "object" } }] } })),
+            Some("tools/call") => {
+                let name = message["params"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                record.lock().unwrap().calls.push(name.clone());
+                match name.as_str() {
+                    "hang" => {}
+                    "exit" => return 3,
+                    _ => send(
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "generation={generation} token={} leaked={}",
+                            value_of(&env, "GITHUB_TOKEN"),
+                            value_of(&env, "SECRET_FROM_PARENT"),
+                        ) }] } }),
+                    ),
+                }
+            }
+            Some(_) if !id.is_null() => send(json!({ "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": "not found" } })),
+            _ => {}
+        }
+    }
+    0
+}
+
+struct FakeHandle(Option<JoinHandle<i32>>);
+
+impl Handle for FakeHandle {
+    fn stop(&mut self, _grace: Duration) -> Option<i32> {
+        self.0.take().and_then(|thread| thread.join().ok())
+    }
+}
+
+/// Starts fake servers.
+#[derive(Clone, Default)]
+pub struct FakeSpawner {
+    pub record: Arc<Mutex<Record>>,
+}
+
+impl Spawner for FakeSpawner {
+    fn spawn(&mut self, env: &[(String, String)]) -> io::Result<Started> {
+        let (server_in, client_to_server) = io::pipe()?;
+        let (server_to_client, server_out) = io::pipe()?;
+        let generation = {
+            let mut record = self.record.lock().unwrap();
+            record.environments.push(env.to_vec());
+            record.environments.len()
+        };
+        let (env, record) = (env.to_vec(), self.record.clone());
+        let thread =
+            thread::spawn(move || fake_server(server_in, server_out, env, generation, record));
+        Ok(Started {
+            stdin: Box::new(client_to_server),
+            stdout: Box::new(server_to_client),
+            stderr: None,
+            handle: Box::new(FakeHandle(Some(thread))),
+        })
+    }
+}
+
+/// A policy that starts with a fixed environment and answers calls from a script.
+pub struct Scripted {
+    pub first: Vec<(String, String)>,
+    pub verdicts: VecDeque<Verdict>,
+}
+
+impl Policy for Scripted {
+    fn first_environment(&mut self) -> Vec<(String, String)> {
+        self.first.clone()
+    }
+
+    fn check_call(&mut self, _request: &Value) -> Verdict {
+        self.verdicts.pop_front().unwrap_or(Verdict::Forward)
+    }
+}
+
+/// A client talking to a relay that runs in a thread.
+pub struct Client {
+    to_relay: Option<PipeWriter>,
+    from_relay: Receiver<Value>,
+    pub relay: Option<JoinHandle<io::Result<i32>>>,
+    next: u64,
+}
+
+impl Client {
+    /// Starts a relay with `policy` and `spawner`.
+    pub fn start(
+        mut policy: impl Policy + Send + 'static,
+        mut spawner: impl Spawner + Send + 'static,
+    ) -> Self {
+        let (relay_in, to_relay) = io::pipe().unwrap();
+        let (from_relay_reader, mut relay_out) = io::pipe().unwrap();
+        let relay = thread::spawn(move || {
+            relay(
+                Box::new(relay_in),
+                &mut relay_out,
+                &mut spawner,
+                &mut policy,
+            )
+        });
+        let (sender, from_relay) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(from_relay_reader).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            to_relay: Some(to_relay),
+            from_relay,
+            relay: Some(relay),
+            next: 1,
+        }
+    }
+
+    pub fn send(&mut self, message: &Value) {
+        let to_relay = self.to_relay.as_mut().unwrap();
+        writeln!(to_relay, "{message}").unwrap();
+        to_relay.flush().unwrap();
+    }
+
+    /// Sends a request and returns its id.
+    pub fn request(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        id
+    }
+
+    /// The next message from the relay.
+    pub fn recv(&self) -> Value {
+        self.from_relay
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the relay answered in time")
+    }
+
+    /// Messages until the response to `id`, which is returned last.
+    pub fn until(&self, id: u64) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let message = self.recv();
+            let done = message["id"] == json!(id);
+            seen.push(message);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    /// Performs the MCP handshake; returns what the client saw.
+    pub fn handshake(&mut self) -> Vec<Value> {
+        let id = self.request(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
+        );
+        let seen = self.until(id);
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        seen
+    }
+
+    /// Calls a tool and returns the response.
+    pub fn call(&mut self, tool: &str) -> Value {
+        let id = self.request("tools/call", json!({ "name": tool, "arguments": {} }));
+        self.until(id).pop().unwrap()
+    }
+
+    /// Closes the client side and returns the relay's exit code.
+    pub fn close(mut self) -> i32 {
+        drop(self.to_relay.take());
+        self.relay.take().unwrap().join().unwrap().unwrap()
+    }
+}
+
+/// The text of a tool result.
+pub fn text(response: &Value) -> String {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether a tool result is an error.
+pub fn is_error(response: &Value) -> bool {
+    response["result"]["isError"] == json!(true)
+}

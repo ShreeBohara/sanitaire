@@ -10,7 +10,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
-| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker and verified revocation |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation and the MCP launcher |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
 | 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
@@ -89,8 +89,11 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   from the log alone (`sanitaire broker receipt verify`)
 - [x] Revocation completeness 100% on the current backends (OpenBao, GitHub App): checked against
   mocks that revoke slowly or never, and in CI against a real OpenBao server
-- [ ] MCP stdio launcher: credentials injected at spawn, below the model, and a git credential
-  helper behind it
+- [x] MCP stdio launcher: the environment withheld, credentials issued at spawn for a session two
+  sources agree on, every call gated, fresh credentials through invisible restarts; tested end to
+  end in Claude Code 2.1.283 ([guide](/docs/authority#mcp-servers),
+  [ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials))
+- [ ] A git credential helper behind the launcher
 - [ ] AWS STS (per-session deny, and a probe the session's policy allows) and 1Password backends
 - [ ] Biscuit on every delegation edge, RFC 8693 `act` chains, SPIFFE node identities
 - [ ] Streamable-HTTP gateway and the AuthZEN decision API; agentgateway and ContextForge plugins
