@@ -128,6 +128,27 @@ validation when the key matches and validates when it does not.
 Resuming, snapshots and policy keys are Rust APIs for now. The bindings will gain them when a
 Python or Node caller needs them.
 
+## Revocation
+
+The fence (§4.3) requests revocation of every high-sensitivity credential a node holds when it
+becomes exposed, infected or quarantined, together with everything derived from it (§8.1). Each
+request is a `revocation_requested` event, numbered within its batch. The order holds across the
+whole batch, not just within each credential's closure: a holder that holds a credential and one
+derived from it gets the parent requested first and the child through the parent's closure, however
+their identifiers sort. A bug where the fence walked a holder's credentials in sort order showed up
+as a flaky ordering failure in the broker's receipt check. The `fence-order` conformance vector now
+pins the behavior for every binding.
+
+Two operations serve a broker (see [the authority plane](/docs/authority)):
+
+| Operation | What it does |
+|---|---|
+| `revoke` (`Kernel::revoke`, `Kernel::revoke_all`) | Requests revocation of credentials and their closures on an operator's or broker's behalf, as one batch, without fencing anyone. Members already requested are skipped, so asking twice records nothing |
+| `record_probe` (`Kernel::record_probe`) | Records what a probe of a revoked credential saw, and whether that proves it dead. Refused unless the credential's revocation was requested; resuming a log rejects a probe that comes before its request |
+
+The kernel never talks to a secret backend. It records what was requested and what was proven, so
+INV-5 (completion only once every revocation is verified) can be checked from the log alone.
+
 ## Evidence and tokens
 
 Every event is appended to a hash chain: `entry_hash = SHA-256(prev_hash ‖ JCS(event))`, with JCS

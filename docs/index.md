@@ -11,7 +11,7 @@ sensitive tools) from anything exposed to untrusted input. When a prompt injecti
 it revokes the derived authority everywhere the exposure spread, verifies the revocation took
 effect, and recovers the swarm, leaving signed containment receipts.
 
-**Status: pre-alpha, Phase 3 of 10 (coding agents and CI).** The semantics, TLA+ model and threat
+**Status: pre-alpha, Phases 3 and 4 of 10 (coding agents and CI; the authority plane).** The semantics, TLA+ model and threat
 model came first so the design could be reviewed before code; the Rust kernel and its Python and
 Node bindings now implement them.
 
@@ -24,6 +24,7 @@ Node bindings now implement them.
 | [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is |
 | [sanitaire scan](/docs/scan) | Attack paths for AI agents in CI and agent configurations, with the rule reference |
 | [sanitaire guard](/docs/guard) | A provenance guard for Claude Code: after an untrusted read, high-impact actions need approval |
+| [The authority plane](/docs/authority) | The broker: credentials issued only to clean agents, revoked with everything derived from them, proven dead by probes |
 | [Incident replays](/docs/replays) | Clinejection, PocketOS and two MCP leaks in containers, with and without the guard |
 | [Evaluation](/docs/eval) | The coding false-block suite, and Sanitaire as an AgentDojo defense |
 | [Threat model](/docs/threat-model) | Assets, adversaries, trust boundaries, STRIDE, attack trees |

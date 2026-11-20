@@ -364,7 +364,15 @@ impl Kernel {
                 self.graph.start_epoch(ix, event.hlc.clone())?;
                 self.holdings.remove(node);
             }
-            EventBody::ContainmentAction { .. } | EventBody::RevocationProbed { .. } => {}
+            EventBody::RevocationProbed { credential, .. } => {
+                if !self.revoked.contains(credential) {
+                    return Err(KernelError::InvalidRequest(format!(
+                        "{} is probed, but its revocation was never requested",
+                        credential.0
+                    )));
+                }
+            }
+            EventBody::ContainmentAction { .. } => {}
         }
         Ok(())
     }
@@ -463,6 +471,16 @@ impl Kernel {
             ApiRequest::DerivationClosure { credential } => ApiResponse::Closure {
                 credentials: self.derivation_closure(&credential)?,
             },
+            ApiRequest::Revoke {
+                credential,
+                backend,
+            } => events(self.revoke(&credential, backend)?),
+            ApiRequest::RecordProbe {
+                credential,
+                probe,
+                observed,
+                verified,
+            } => events(self.record_probe(&credential, probe, observed, verified)?),
             ApiRequest::Checkpoint => ApiResponse::Checkpoint {
                 checkpoint: self.checkpoint()?,
             },
@@ -837,6 +855,86 @@ impl Kernel {
         Ok(events)
     }
 
+    /// Requests revocation of a credential and everything derived from it, parents first (§8),
+    /// on an operator's or a broker's behalf rather than through the fence. Members whose
+    /// revocation was already requested are skipped, so asking twice records nothing new.
+    ///
+    /// # Errors
+    /// Fails if the node is unknown or is not a credential or grant.
+    pub fn revoke(
+        &mut self,
+        credential: &NodeId,
+        backend: String,
+    ) -> Result<Vec<Event>, KernelError> {
+        let root = self.graph.require(credential)?;
+        if !matches!(
+            self.graph.node(root).kind,
+            NodeKind::Credential | NodeKind::Grant
+        ) {
+            return Err(KernelError::InvalidRequest(format!(
+                "{} is not a credential or grant",
+                credential.0
+            )));
+        }
+        self.request_closures(&[root], &backend)
+    }
+
+    /// Like [`Kernel::revoke`] for several credentials at once, in one batch: a credential derived
+    /// from another in the list is requested through that one's closure, after its parent (§8.2).
+    ///
+    /// # Errors
+    /// Fails if a node is unknown or is not a credential or grant.
+    pub fn revoke_all(
+        &mut self,
+        credentials: &[NodeId],
+        backend: String,
+    ) -> Result<Vec<Event>, KernelError> {
+        let mut roots = Vec::new();
+        for credential in credentials {
+            let root = self.graph.require(credential)?;
+            if !matches!(
+                self.graph.node(root).kind,
+                NodeKind::Credential | NodeKind::Grant
+            ) {
+                return Err(KernelError::InvalidRequest(format!(
+                    "{} is not a credential or grant",
+                    credential.0
+                )));
+            }
+            roots.push(root);
+        }
+        self.request_closures(&roots, &backend)
+    }
+
+    /// Records a probe of a revoked credential (§8.3): what was tried, what came back, and
+    /// whether that shows the credential no longer works. Containment counts a revocation as
+    /// done only once a probe with `verified` set is recorded.
+    ///
+    /// # Errors
+    /// Fails if the credential is unknown or its revocation was never requested: a probe means
+    /// nothing without a revocation to check.
+    pub fn record_probe(
+        &mut self,
+        credential: &NodeId,
+        probe: String,
+        observed: String,
+        verified: bool,
+    ) -> Result<Vec<Event>, KernelError> {
+        self.graph.require(credential)?;
+        if !self.revoked.contains(credential) {
+            return Err(KernelError::InvalidRequest(format!(
+                "no revocation of {} was requested",
+                credential.0
+            )));
+        }
+        Ok(vec![self.emit(EventBody::RevocationProbed {
+            credential: credential.clone(),
+            probe,
+            observed,
+            verified,
+        })?])
+    }
+
     /// Releases a quarantined node into a fresh epoch (T4, §9).
     ///
     /// # Errors
@@ -1141,39 +1239,80 @@ impl Kernel {
     fn fence(&mut self, ix: Ix) -> Result<Vec<Event>, KernelError> {
         let holder = self.graph.node(ix).id.clone();
         let held = self.holdings.get(&holder).cloned().unwrap_or_default();
-        let mut events = Vec::new();
+        let roots: Vec<Ix> = held
+            .iter()
+            .filter_map(|credential| {
+                let root = self.graph.index_of(credential)?;
+                (self.profile(credential, Some(root)).sensitivity == Sensitivity::High)
+                    .then_some(root)
+            })
+            .collect();
+        self.request_closures(&roots, UNASSIGNED_BACKEND)
+    }
+
+    /// Requests the closures of `roots` as one batch numbered from 0, parents first across the
+    /// whole batch: a root that another root's closure reaches is requested through that closure,
+    /// after its parent, rather than first because of where it sorts.
+    fn request_closures(&mut self, roots: &[Ix], backend: &str) -> Result<Vec<Event>, KernelError> {
+        let closures: Vec<BTreeSet<Ix>> = roots
+            .iter()
+            .map(|&root| self.graph.derivation_closure(root).into_iter().collect())
+            .collect();
+        // How many other roots reach each root: those reached by none go first. Sorting (not
+        // dropping) keeps a cycle of roots from revoking nothing.
+        let mut ranked: Vec<(usize, usize, Ix)> = roots
+            .iter()
+            .enumerate()
+            .map(|(position, &root)| {
+                let reached_by = closures
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, closure)| *other != position && closure.contains(&root))
+                    .count();
+                (reached_by, position, root)
+            })
+            .collect();
+        ranked.sort_unstable();
         let mut order = 0;
-        for credential in held {
-            let Some(root) = self.graph.index_of(&credential) else {
-                continue;
-            };
-            if self.profile(&credential, Some(root)).sensitivity != Sensitivity::High {
+        let mut events = Vec::new();
+        for (_, _, root) in ranked {
+            events.extend(self.request_closure(root, backend, &mut order)?);
+        }
+        Ok(events)
+    }
+
+    /// Requests revocation of `root`'s derivation closure, parents first, numbering each request
+    /// from `order`. Members already requested are skipped.
+    fn request_closure(
+        &mut self,
+        root: Ix,
+        backend: &str,
+        order: &mut u32,
+    ) -> Result<Vec<Event>, KernelError> {
+        let closure = self.graph.derivation_closure(root);
+        let members = closure.iter().copied().collect::<BTreeSet<_>>();
+        let mut events = Vec::new();
+        for member in closure {
+            let id = self.graph.node(member).id.clone();
+            if !self.revoked.insert(id.clone()) {
                 continue;
             }
-            let closure = self.graph.derivation_closure(root);
-            let members = closure.iter().copied().collect::<BTreeSet<_>>();
-            for member in closure {
-                let id = self.graph.node(member).id.clone();
-                if !self.revoked.insert(id.clone()) {
-                    continue;
-                }
-                let derived_from = (member != root)
-                    .then(|| {
-                        self.graph
-                            .sources(member, EdgeKind::Derives)
-                            .into_iter()
-                            .find(|parent| members.contains(parent))
-                            .map(|parent| self.graph.node(parent).id.clone())
-                    })
-                    .flatten();
-                events.push(self.emit(EventBody::RevocationRequested {
-                    credential: id,
-                    derived_from,
-                    order,
-                    backend: UNASSIGNED_BACKEND.to_owned(),
-                })?);
-                order += 1;
-            }
+            let derived_from = (member != root)
+                .then(|| {
+                    self.graph
+                        .sources(member, EdgeKind::Derives)
+                        .into_iter()
+                        .find(|parent| members.contains(parent))
+                        .map(|parent| self.graph.node(parent).id.clone())
+                })
+                .flatten();
+            events.push(self.emit(EventBody::RevocationRequested {
+                credential: id,
+                derived_from,
+                order: *order,
+                backend: backend.to_owned(),
+            })?);
+            *order += 1;
         }
         Ok(events)
     }

@@ -1,0 +1,454 @@
+{
+  "config": {
+    "clock": {
+      "start_ms": 1795000500000,
+      "step_ms": 1,
+      "type": "manual"
+    },
+    "episode": "conformance",
+    "kernel": "spiffe://example.org/sanitaire/fence-kernel",
+    "key_seed": "0303030303030303030303030303030303030303030303030303030303030303",
+    "policies": "",
+    "trusted_kernels": []
+  },
+  "description": "An agent holds a credential and one derived from it whose node sorts first. When the agent is exposed, the fence still requests the parent first and the child second, derived from it (§8.2); asking to revoke the parent again records nothing new.",
+  "name": "fence-order",
+  "steps": [
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/builder",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500000
+            },
+            "id": "1@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/builder",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "kind": "feed",
+              "node": "feed://forum.example.net/t/1",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500001
+            },
+            "id": "2@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "feed",
+        "node": "feed://forum.example.net/t/1",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "kind": "credential",
+              "node": "credential://broker/deploy/g-f000000000000001",
+              "sensitivity": "high",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500002
+            },
+            "id": "3@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "credential",
+        "node": "credential://broker/deploy/g-f000000000000001",
+        "op": "register_node",
+        "sensitivity": "high"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "kind": "credential",
+              "node": "credential://broker/deploy/g-0000000000000002",
+              "sensitivity": "high",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500003
+            },
+            "id": "4@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "credential",
+        "node": "credential://broker/deploy/g-0000000000000002",
+        "op": "register_node",
+        "sensitivity": "high"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "from": "credential://broker/deploy/g-f000000000000001",
+              "kind": "derives",
+              "label": {
+                "confidentiality": "secret",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              },
+              "to": "credential://broker/deploy/g-0000000000000002",
+              "type": "edge_recorded"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500004
+            },
+            "id": "5@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "from": "credential://broker/deploy/g-f000000000000001",
+        "kind": "derives",
+        "label": {
+          "confidentiality": "secret",
+          "endorsements": [],
+          "integrity": "trusted",
+          "origins": []
+        },
+        "op": "record_edge",
+        "to": "credential://broker/deploy/g-0000000000000002"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "action": "request_credential",
+              "argument_labels": {},
+              "policy": "high-sink",
+              "reasons": [
+                "permitted"
+              ],
+              "resource": "credential://broker/deploy/g-f000000000000001",
+              "subject": "spiffe://example.org/agent/builder",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500005
+            },
+            "id": "6@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "request_credential",
+          "arguments": {},
+          "resource": "credential://broker/deploy/g-f000000000000001",
+          "subject": "spiffe://example.org/agent/builder"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "action": "mint_credential",
+              "argument_labels": {},
+              "policy": "high-sink",
+              "reasons": [
+                "permitted"
+              ],
+              "resource": "credential://broker/deploy/g-0000000000000002",
+              "subject": "spiffe://example.org/agent/builder",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500006
+            },
+            "id": "7@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "mint_credential",
+          "arguments": {},
+          "recipient": "spiffe://example.org/agent/builder",
+          "resource": "credential://broker/deploy/g-0000000000000002",
+          "subject": "spiffe://example.org/agent/builder"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "action": "request_credential",
+              "argument_labels": {},
+              "policy": "high-sink",
+              "reasons": [
+                "permitted"
+              ],
+              "resource": "credential://broker/deploy/g-0000000000000002",
+              "subject": "spiffe://example.org/agent/builder",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500007
+            },
+            "id": "8@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "request_credential",
+          "arguments": {},
+          "resource": "credential://broker/deploy/g-0000000000000002",
+          "subject": "spiffe://example.org/agent/builder"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "from": "feed://forum.example.net/t/1",
+              "kind": "reads",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://forum.example.net/t/1"
+                ]
+              },
+              "to": "spiffe://example.org/agent/builder",
+              "type": "edge_recorded"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500008
+            },
+            "id": "9@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "evidence": [
+                "9@spiffe://example.org/sanitaire/fence-kernel"
+              ],
+              "from": "susceptible",
+              "node": "spiffe://example.org/agent/builder",
+              "reason": "received untrusted data (T1)",
+              "to": "exposed",
+              "type": "state_changed"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500009
+            },
+            "id": "10@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "backend": "unassigned",
+              "credential": "credential://broker/deploy/g-f000000000000001",
+              "order": 0,
+              "type": "revocation_requested"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500010
+            },
+            "id": "11@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "backend": "unassigned",
+              "credential": "credential://broker/deploy/g-0000000000000002",
+              "derived_from": "credential://broker/deploy/g-f000000000000001",
+              "order": 1,
+              "type": "revocation_requested"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500011
+            },
+            "id": "12@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "from": "feed://forum.example.net/t/1",
+        "kind": "reads",
+        "label": {
+          "confidentiality": "public",
+          "endorsements": [],
+          "integrity": "untrusted",
+          "origins": [
+            "feed://forum.example.net/t/1"
+          ]
+        },
+        "op": "record_edge",
+        "to": "spiffe://example.org/agent/builder"
+      }
+    },
+    {
+      "expect": {
+        "events": [],
+        "result": "events"
+      },
+      "request": {
+        "backend": "github-app",
+        "credential": "credential://broker/deploy/g-f000000000000001",
+        "op": "revoke"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/fence-kernel",
+            "body": {
+              "credential": "credential://broker/deploy/g-0000000000000002",
+              "observed": "401 Bad credentials",
+              "probe": "GET https://api.github.com/installation/repositories",
+              "type": "revocation_probed",
+              "verified": true
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/fence-kernel",
+              "wall_ms": 1795000500012
+            },
+            "id": "13@spiffe://example.org/sanitaire/fence-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "credential": "credential://broker/deploy/g-0000000000000002",
+        "observed": "401 Bad credentials",
+        "op": "record_probe",
+        "probe": "GET https://api.github.com/installation/repositories",
+        "verified": true
+      }
+    }
+  ]
+}

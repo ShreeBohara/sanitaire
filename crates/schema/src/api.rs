@@ -294,6 +294,27 @@ pub enum ApiRequest {
         /// The credential or grant.
         credential: NodeId,
     },
+    /// Request revocation of a credential and everything derived from it, parents first (§8),
+    /// on an operator's or a broker's behalf. Members already requested are skipped.
+    #[schemars(title = "RevokeOp")]
+    Revoke {
+        /// The credential or grant.
+        credential: NodeId,
+        /// Secret backend that will perform the revocation, e.g. `openbao` or `github-app`.
+        backend: String,
+    },
+    /// Record a probe of a revoked credential (§8.3).
+    #[schemars(title = "RecordProbeOp")]
+    RecordProbe {
+        /// The credential probed; its revocation must have been requested.
+        credential: NodeId,
+        /// Probe performed, e.g. `GET https://api.github.com/installation/repositories`.
+        probe: String,
+        /// Observed result, e.g. `401`.
+        observed: String,
+        /// Whether the observation proves the credential no longer works.
+        verified: bool,
+    },
     /// Sign a checkpoint over the log so far (§10.2).
     #[schemars(title = "CheckpointOp")]
     Checkpoint,

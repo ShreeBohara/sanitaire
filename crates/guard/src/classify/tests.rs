@@ -809,6 +809,35 @@ fn agents_may_not_open_the_tui_which_can_approve() {
 }
 
 #[test]
+fn agents_may_not_issue_or_revoke_through_the_broker() {
+    for command in [
+        "sanitaire broker issue shop-push --session 5f0c",
+        "/usr/local/bin/sanitaire broker revoke g-0123456789abcdef",
+        "./x broker verify",
+        "env -i script -qc 'sanitaire broker issue shop-push --session 5f0c' /dev/null",
+        "sanitaire broker doctor",
+    ] {
+        assert!(
+            kinds(&bash(command)).contains(&SinkKind::GuardSelf),
+            "{command}"
+        );
+    }
+    // Reading a receipt or the status changes nothing; other brokers, and prose, are ordinary.
+    for command in [
+        "sanitaire broker receipt verify receipt.json",
+        "sanitaire broker status",
+        "mosquitto broker",
+        "git commit -m 'run sanitaire broker issue in the docs'",
+        "echo 'sanitaire broker revoke undoes it'",
+    ] {
+        assert!(
+            !kinds(&bash(command)).contains(&SinkKind::GuardSelf),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn commands_typed_through_mcp_tools_follow_the_shell_rules() {
     let run = |tool: &str, input: serde_json::Value| effects_of(tool, input);
     // The Claude app's terminal panel, and a process runner.

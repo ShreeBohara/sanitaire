@@ -11,10 +11,12 @@ Sanitaire is an open-source containment layer for AI agent swarms.
   everywhere the exposure spread, verifies that the revocation actually took effect, and recovers the
   swarm, leaving signed containment receipts.
 
-> **Status: pre-alpha, Phase 3 of 10 (coding agents and CI).** The semantics, formal model and
-> threat model came first; the Rust kernel and its Python and Node bindings implement them.
-> `sanitaire scan` finds agent attack paths in CI, and `sanitaire guard` gates Claude Code sessions
-> by what they have read. Nothing is published to a package registry yet.
+> **Status: pre-alpha, Phases 3 and 4 of 10 (coding agents and CI; the authority plane).** The
+> semantics, formal model and threat model came first; the Rust kernel and its Python and Node
+> bindings implement them. `sanitaire scan` finds agent attack paths in CI, `sanitaire guard` gates
+> Claude Code sessions by what they have read, and `sanitaire broker` issues credentials only to
+> clean sessions and proves their revocation when a session is exposed. Nothing is published to a
+> package registry yet.
 
 ## Try the guard
 
@@ -67,6 +69,7 @@ That is Sanitaire's job.
 | [`crates/kernel`](crates/kernel) | The provenance kernel: contact graph, compartments, Cedar gate, evidence log, provenance tokens ([guide](docs/kernel.md)) |
 | [`crates/scan`](crates/scan) | `sanitaire scan`: attack paths for AI agents in CI workflows and agent configurations, as text, JSON or SARIF ([guide](docs/scan.md)) |
 | [`crates/guard`](crates/guard) | `sanitaire guard`: Claude Code hooks backed by a per-session kernel, with incident replays of Clinejection, PocketOS and the GitHub and Supabase MCP leaks ([guide](docs/guard.md)) |
+| [`crates/broker`](crates/broker) | `sanitaire broker`: short-lived OpenBao and GitHub App credentials issued through the session's gate, revoked with everything derived from them when the session is exposed, each revocation proven by a probe, and receipts that verify offline ([guide](docs/authority.md)) |
 | [`eval/`](eval) | A 50-task benign coding suite recorded with Claude Code, in which the guard stopped 2 tasks, both by design, and denied nothing outright; and AgentDojo with Sanitaire as the defense: against an agent that obeys every injection, attack success falls from 99.5% to 7.7% ([results](docs/eval.md)) |
 | [`eval/incidents`](eval/incidents) | Clinejection, PocketOS and the GitHub and Supabase MCP leaks replayed in containers: all four land without the guard and are blocked with it ([results](docs/replays.md)) |
 | [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |

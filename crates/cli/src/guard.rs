@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use sanitaire_broker::BrokerRevoker;
 use sanitaire_guard::{
     Env,
     doctor::{self, Status},
@@ -54,6 +55,9 @@ pub(crate) enum GuardCommand {
         #[arg(long)]
         print: bool,
     },
+    /// Print the guard's checkpoint public key: what its logs and the broker's receipts are
+    /// signed with. Pin it where receipts are checked.
+    Key,
     /// Remove the guard's hooks from Claude Code's settings.
     Uninstall {
         /// Which settings file to change.
@@ -159,6 +163,11 @@ pub(crate) fn run(command: GuardCommand) -> Result<()> {
         GuardCommand::Log { session, json } => log(&env, &session, json),
         GuardCommand::Taint { clear, paths } => taint(&env, clear, &paths),
         GuardCommand::Doctor => doctor(&env),
+        GuardCommand::Key => {
+            let (key, id) = ops::checkpoint_key(&env).map_err(anyhow::Error::msg)?;
+            println!("{key}\n{id}");
+            Ok(())
+        }
     }
 }
 
@@ -167,7 +176,7 @@ pub(crate) fn run(command: GuardCommand) -> Result<()> {
 fn hook(env: &Env, record: Option<&std::path::Path>) -> ! {
     let mut stdin = String::new();
     let rendered = match io::stdin().read_to_string(&mut stdin) {
-        Ok(_) => sanitaire_guard::run_hook(&stdin, env),
+        Ok(_) => sanitaire_guard::run_hook_with(&stdin, env, &BrokerRevoker),
         Err(error) => sanitaire_guard::hook::render_failure(
             &sanitaire_guard::hook::Event::Other(String::new()),
             &format!("could not read the hook input: {error}"),
@@ -277,7 +286,7 @@ fn install_hooks(env: &Env, scope: Scope, print: bool) -> Result<()> {
     Ok(())
 }
 
-fn ago(env: &Env, at_ms: u64) -> String {
+pub(crate) fn ago(env: &Env, at_ms: u64) -> String {
     let seconds = env.now_ms.saturating_sub(at_ms) / 1000;
     match seconds {
         0..60 => format!("{seconds}s ago"),
@@ -355,6 +364,15 @@ fn status(env: &Env, session: Option<String>, limit: usize, json: bool) -> Resul
         for credential in &report.revocations {
             println!("  rotate: {credential} (held when the session became exposed)");
         }
+        for (credential, verified) in &report.brokered {
+            if *verified {
+                println!("  revoked by the broker: {credential} (a probe showed it dead)");
+            } else {
+                println!(
+                    "  revoked by the broker: {credential} (NOT verified yet: run `sanitaire broker verify`)"
+                );
+            }
+        }
         for path in &report.taints {
             println!("  untrusted path: {path}");
         }
@@ -387,7 +405,7 @@ fn status(env: &Env, session: Option<String>, limit: usize, json: bool) -> Resul
 /// `CLAUDECODE` set) and when standard input is not a terminal. The hook already denies these
 /// commands to agents; this is the second line, for a command line the hook could not read. The
 /// sandbox, which keeps agents out of the state directory, is the boundary.
-fn confirm(question: &str) -> Result<bool> {
+pub(crate) fn confirm(question: &str) -> Result<bool> {
     if let Some(why) = sanitaire_guard::person::absent_reason() {
         bail!(
             "this must be confirmed by a person at a terminal they opened themselves, outside Claude: {why}"
@@ -445,6 +463,14 @@ fn release(env: &Env, session: &str) -> Result<()> {
     for credential in &report.revocations {
         println!("rotate first: {credential}");
     }
+    for (credential, verified) in &report.brokered {
+        let state = if *verified {
+            "revoked, verified"
+        } else {
+            "revoked, NOT verified yet"
+        };
+        println!("broker credential {credential}: {state}");
+    }
     println!("The session's context still holds what it read; /clear in Claude Code discards it.");
     if !confirm("Release this session?")? {
         println!("not released");
@@ -452,6 +478,10 @@ fn release(env: &Env, session: &str) -> Result<()> {
     }
     let released = ops::release(env, session).map_err(anyhow::Error::msg)?;
     println!("released {} agents", released.len());
+    // Releasing passes through quarantine, whose fence queues the broker's credentials.
+    if let Some(notice) = sanitaire_guard::Revoker::revoke(&BrokerRevoker, env, session) {
+        println!("{notice}");
+    }
     Ok(())
 }
 

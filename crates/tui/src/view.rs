@@ -717,6 +717,38 @@ fn files(view: &SessionView, app: &App, theme: Theme, width: usize) -> Vec<Line<
             width,
         ));
     }
+    let brokered = app
+        .detail
+        .as_ref()
+        .map(|detail| detail.brokered.as_slice())
+        .unwrap_or_default();
+    if !brokered.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(section("Revoked by the broker".to_owned(), theme));
+        for (credential, verified) in brokered {
+            let (mark, color, note) = if *verified {
+                ("  ✓ ", theme.good(), "· a probe showed it dead")
+            } else {
+                (
+                    "  ◌ ",
+                    theme.waiting(),
+                    "· not verified yet: sanitaire broker verify",
+                )
+            };
+            lines.extend(flow(
+                vec![Span::styled(mark, Style::new().fg(color))],
+                vec![
+                    Span::raw(format!(
+                        "{} ",
+                        credential.trim_start_matches("credential://")
+                    )),
+                    Span::styled(note, muted(theme)),
+                ],
+                4,
+                width,
+            ));
+        }
+    }
     lines
 }
 

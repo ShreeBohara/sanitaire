@@ -9,6 +9,7 @@
 //!     session.json                      the guard's bookkeeping
 //!     journal.jsonl                     one line per hook call that changed something
 //!     checkpoint.json                   a signed checkpoint, written when the session ends
+//!     revocations.jsonl                 broker credentials queued for revocation (see below)
 //!     lock                              held while a hook reads and updates the session
 //!   guard/projects/<hash>/taint.jsonl   files written by exposed sessions, across sessions
 //! ```
@@ -16,6 +17,11 @@
 //! The evidence log is the security state: each hook call resumes the session's kernel from it
 //! (`Kernel::resume`) and appends what the call added. `session.json` is replaced atomically, so
 //! a reader without the lock always sees a complete file.
+//!
+//! When the fence requests revocation of credentials the broker issued, the call that requested
+//! it appends them to `revocations.jsonl` right after the log, under the lock. The broker carries
+//! them out afterwards, outside the lock, and removes them once each is verified, so a hook killed
+//! between the two loses no request.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -153,6 +159,13 @@ impl Store {
                 Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
             }
         }
+    }
+
+    /// Whether a session has credentials queued for the broker to revoke. One `stat`, without
+    /// the lock: hooks call it on every event.
+    #[must_use]
+    pub fn has_queued_revocations(&self, session: &str) -> bool {
+        self.session_dir(session).join(REVOCATIONS).exists()
     }
 
     /// Reads a session's bookkeeping without locking it.
@@ -362,6 +375,58 @@ impl Locked {
         );
     }
 
+    /// Queues credentials for the broker to revoke: one line per call that requested any.
+    ///
+    /// # Errors
+    /// Fails if the queue cannot be written.
+    pub fn queue_revocations(&self, credentials: &[&String], at_ms: u64) -> Result<(), String> {
+        append_lines(
+            &self.dir.join(REVOCATIONS),
+            &[serde_json::json!({ "at_ms": at_ms, "credentials": credentials })],
+        )
+        .map(|_| ())
+    }
+
+    /// Credentials queued for revocation, in the order they were requested, each once.
+    #[must_use]
+    pub fn queued_revocations(&self) -> Vec<String> {
+        let mut queued = Vec::new();
+        for line in read_lines::<serde_json::Value>(&self.dir.join(REVOCATIONS)) {
+            for credential in line["credentials"].as_array().into_iter().flatten() {
+                if let Some(credential) = credential.as_str()
+                    && !queued.iter().any(|seen| seen == credential)
+                {
+                    queued.push(credential.to_owned());
+                }
+            }
+        }
+        queued
+    }
+
+    /// Removes `done` from the queue, and the queue itself once it is empty.
+    ///
+    /// # Errors
+    /// Fails if the queue cannot be rewritten.
+    pub fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
+        let path = self.dir.join(REVOCATIONS);
+        let left: Vec<String> = self
+            .queued_revocations()
+            .into_iter()
+            .filter(|credential| !done.contains(credential))
+            .collect();
+        if left.is_empty() {
+            return match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("{}: {error}", path.display()))
+                }
+                _ => Ok(()),
+            };
+        }
+        let line = serde_json::to_string(&serde_json::json!({ "credentials": left }))
+            .map_err(|error| error.to_string())?;
+        write_atomic(&path, format!("{line}\n").as_bytes())
+    }
+
     /// Writes a file in the session directory atomically.
     ///
     /// # Errors
@@ -370,6 +435,9 @@ impl Locked {
         write_atomic(&self.dir.join(name), contents)
     }
 }
+
+/// The revocation queue's file name, in a session directory.
+const REVOCATIONS: &str = "revocations.jsonl";
 
 fn safe_name(session: &str) -> String {
     let safe = !session.is_empty()
@@ -432,7 +500,11 @@ fn append_lines<T: Serialize>(path: &Path, records: &[T]) -> Result<Option<u64>,
     Ok(Some(last_start as u64))
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
+/// Replaces a file atomically: writes a temporary file beside it, then renames it over.
+///
+/// # Errors
+/// Fails if the temporary file cannot be written or renamed.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
     file.write_all(contents)

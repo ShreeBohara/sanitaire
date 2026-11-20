@@ -91,6 +91,53 @@ class DerivationClosureOp(BaseModel):
     op: Literal["derivation_closure"]
 
 
+class RevokeOp(BaseModel):
+    """
+    Request revocation of a credential and everything derived from it, parents first (§8),
+    on an operator's or a broker's behalf. Members already requested are skipped.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    backend: str
+    """
+    Secret backend that will perform the revocation, e.g. `openbao` or `github-app`.
+    """
+    credential: str
+    """
+    The credential or grant.
+    """
+    op: Literal["revoke"]
+
+
+class RecordProbeOp(BaseModel):
+    """
+    Record a probe of a revoked credential (§8.3).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    credential: str
+    """
+    The credential probed; its revocation must have been requested.
+    """
+    observed: str
+    """
+    Observed result, e.g. `401`.
+    """
+    op: Literal["record_probe"]
+    probe: str
+    """
+    Probe performed, e.g. `GET https://api.github.com/installation/repositories`.
+    """
+    verified: bool
+    """
+    Whether the observation proves the credential no longer works.
+    """
+
+
 class CheckpointOp(BaseModel):
     """
     Sign a checkpoint over the log so far (§10.2).
@@ -1473,6 +1520,8 @@ type ApiRequest = (
     | ExposureOp
     | VisibleToolsOp
     | DerivationClosureOp
+    | RevokeOp
+    | RecordProbeOp
     | CheckpointOp
     | LogOp
     | VerifyLogOp

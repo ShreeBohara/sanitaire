@@ -291,11 +291,50 @@ jobs:
       - name: Fail on high or critical findings
         run: cargo run --locked -p sanitaire-cli -- scan . --exclude crates/scan/tests/fixtures --fail-on high
 
+  openbao:
+    name: Broker against OpenBao
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository
+    env:
+      # OpenBao 2.7.3, pinned by digest. Bump it by hand: Dependabot does not read `docker run`.
+      OPENBAO_IMAGE: openbao/openbao@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # A throwaway dev server: in-memory, on loopback, with a root token that exists only here.
+      - name: Start OpenBao in dev mode
+        run: |
+          docker run --rm -d --name openbao -p 127.0.0.1:18200:8200 --cap-add=IPC_LOCK \
+            "${OPENBAO_IMAGE}" server -dev -dev-root-token-id=ci-root -dev-listen-address=0.0.0.0:8200
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:18200/v1/sys/health > /dev/null && exit 0
+            sleep 1
+          done
+          docker logs openbao
+          exit 1
+      # Issues through a token role with a least-privilege broker token, exposes the session,
+      # and requires each revocation to be proven and the receipt to verify.
+      - name: Live broker test
+        env:
+          SANITAIRE_TEST_OPENBAO_ADDR: http://127.0.0.1:18200
+          SANITAIRE_TEST_OPENBAO_ROOT_TOKEN: ci-root
+        run: cargo test --locked -p sanitaire-broker --test openbao_live -- --nocapture
+
   # Single status to require in branch protection instead of every matrix leg.
   ci-ok:
     name: CI OK
     if: always()
-    needs: [rust, python, typescript, codegen, tla, docs, actions-lint, scan]
+    needs: [rust, python, typescript, codegen, tla, docs, actions-lint, scan, openbao]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

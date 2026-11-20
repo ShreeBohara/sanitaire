@@ -338,6 +338,66 @@
         },
         {
           "additionalProperties": false,
+          "description": "Request revocation of a credential and everything derived from it, parents first (§8),\non an operator's or a broker's behalf. Members already requested are skipped.",
+          "properties": {
+            "backend": {
+              "description": "Secret backend that will perform the revocation, e.g. `openbao` or `github-app`.",
+              "type": "string"
+            },
+            "credential": {
+              "description": "The credential or grant.",
+              "type": "string"
+            },
+            "op": {
+              "const": "revoke",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "credential",
+            "backend"
+          ],
+          "title": "RevokeOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Record a probe of a revoked credential (§8.3).",
+          "properties": {
+            "credential": {
+              "description": "The credential probed; its revocation must have been requested.",
+              "type": "string"
+            },
+            "observed": {
+              "description": "Observed result, e.g. `401`.",
+              "type": "string"
+            },
+            "op": {
+              "const": "record_probe",
+              "type": "string"
+            },
+            "probe": {
+              "description": "Probe performed, e.g. `GET https://api.github.com/installation/repositories`.",
+              "type": "string"
+            },
+            "verified": {
+              "description": "Whether the observation proves the credential no longer works.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "op",
+            "credential",
+            "probe",
+            "observed",
+            "verified"
+          ],
+          "title": "RecordProbeOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sign a checkpoint over the log so far (§10.2).",
           "properties": {
             "op": {

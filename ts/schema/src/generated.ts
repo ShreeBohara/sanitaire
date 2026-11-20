@@ -135,6 +135,8 @@ export type ApiRequest =
   | ExposureOp
   | VisibleToolsOp
   | DerivationClosureOp
+  | RevokeOp
+  | RecordProbeOp
   | CheckpointOp
   | LogOp
   | VerifyLogOp
@@ -840,6 +842,43 @@ export interface DerivationClosureOp {
    */
   credential: string;
   op: "derivation_closure";
+}
+/**
+ * Request revocation of a credential and everything derived from it, parents first (§8),
+ * on an operator's or a broker's behalf. Members already requested are skipped.
+ */
+export interface RevokeOp {
+  /**
+   * Secret backend that will perform the revocation, e.g. `openbao` or `github-app`.
+   */
+  backend: string;
+  /**
+   * The credential or grant.
+   */
+  credential: string;
+  op: "revoke";
+}
+/**
+ * Record a probe of a revoked credential (§8.3).
+ */
+export interface RecordProbeOp {
+  /**
+   * The credential probed; its revocation must have been requested.
+   */
+  credential: string;
+  /**
+   * Observed result, e.g. `401`.
+   */
+  observed: string;
+  op: "record_probe";
+  /**
+   * Probe performed, e.g. `GET https://api.github.com/installation/repositories`.
+   */
+  probe: string;
+  /**
+   * Whether the observation proves the credential no longer works.
+   */
+  verified: boolean;
 }
 /**
  * Sign a checkpoint over the log so far (§10.2).

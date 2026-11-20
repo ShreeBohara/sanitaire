@@ -10,7 +10,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
-| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | Planned |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker and verified revocation |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
 | 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
@@ -75,6 +75,27 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   regression run that calls no model ([evaluation](/docs/eval))
 - [ ] Real-model AgentDojo runs on one open-weight and one API model (need a key and a budget)
 - [ ] One-command install through Homebrew, cargo, npm and pip
+
+## Phase 4 progress
+
+- [x] Broker: credentials issued only through the holder's gate, from OpenBao (token roles, by
+  accessor, nothing kept) and GitHub Apps (installation tokens, sealed until revoked), each its own
+  node in the contact graph; calibrated probes; no broader grants than configured
+  ([guide](/docs/authority), [ADR-0015](/docs/adr/0015-broker-credentials-below-the-model-and-prove-every-revocation))
+- [x] Cascading revocation: the fence's requests queued durably by the guard, revoked parents first
+  across the whole batch with the broker's own authority, derived credentials included, and counted
+  only when a probe sees each one dead; zombie windows measured
+- [x] Receipts that verify offline: chain, signature, closure, batch order, INV-1 and verified probes
+  from the log alone (`sanitaire broker receipt verify`)
+- [x] Revocation completeness 100% on the current backends (OpenBao, GitHub App): checked against
+  mocks that revoke slowly or never, and in CI against a real OpenBao server
+- [ ] MCP stdio launcher: credentials injected at spawn, below the model, and a git credential
+  helper behind it
+- [ ] AWS STS (per-session deny, and a probe the session's policy allows) and 1Password backends
+- [ ] Biscuit on every delegation edge, RFC 8693 `act` chains, SPIFFE node identities
+- [ ] Streamable-HTTP gateway and the AuthZEN decision API; agentgateway and ContextForge plugins
+- [ ] Typed declassification and value-level authority binding
+- [ ] Measured on MCPHunt, and the AgentDojo utility delta against agent-level taint
 
 ## How we measure progress
 

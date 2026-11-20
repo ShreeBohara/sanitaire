@@ -350,10 +350,24 @@ On containment, the controller revokes the derivation closure of:
 Parents are revoked before children, so a child cannot be re-minted from a live parent. Each
 revocation records its position in that order.
 
+Revocations are requested in **batches**: one fence, or one request to revoke a list of credentials.
+Each batch numbers its revocations from 0, and the order holds across every closure in the batch.
+When a holder holds a credential and one derived from it, the derived one is requested through its
+parent's closure, after it, wherever its identifier sorts. Across batches a child may come first,
+because its own holder was fenced earlier.
+
 ### 8.3 Verification
 
-A revocation is **verified** only when a probe shows the credential no longer works: the API returns
-401 or 403, or the backend reports it revoked or not found. Probes are defined per backend.
+A revocation is **verified** only when a probe shows the credential no longer works: the API
+refuses it as unauthenticated, or the backend reports it revoked or not found. A refusal with other
+possible causes does not count; GitHub's `403`, for example, is also its rate limit. Probes are
+defined per backend.
+
+A probe counts only if it is **calibrated**: it saw the same credential live when it was issued.
+A probe that fails for a live credential would verify every revocation. Examples are a lookup
+needing a permission the credential lacks, and a call the backend answers regardless of revocation,
+such as AWS `sts:GetCallerIdentity`, which succeeds even under an explicit deny. An issuer whose
+probe cannot see a fresh credential live must not issue it.
 
 - A revocation still unverified after `N` attempts escalates: rotate the parent and alert.
 - **Containment is complete only when every revocation has a `revocation_probed` event with
@@ -412,6 +426,13 @@ A verifier checks that:
 - entries chain to the checkpoint and the signature is valid;
 - every node in C has a `containment_action`;
 - every revocation has a verified probe.
+
+A **revocation receipt** (Phase 4) carries the holder's whole log up to the checkpoint, so it can
+be checked offline with nothing but the signing key. Its cut and actions are empty, because the
+fence revokes without containing anything. The verifier also checks INV-4 and the batch order of
+§8.2 from the log's `derives` edges, and INV-1 for every agent left in E, I or Q. Revocations of
+credentials no issuer can probe (a key file the agent read) are reported for rotation rather than
+as verified.
 
 ## 11. Invariants
 
