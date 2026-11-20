@@ -136,6 +136,18 @@ impl Spawner for FakeSpawner {
 pub struct Scripted {
     pub first: Vec<(String, String)>,
     pub verdicts: VecDeque<Verdict>,
+    /// How many ticks it was told about.
+    pub ticks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Scripted {
+    pub fn new(first: Vec<(String, String)>, verdicts: VecDeque<Verdict>) -> Self {
+        Self {
+            first,
+            verdicts,
+            ticks: Arc::default(),
+        }
+    }
 }
 
 impl Policy for Scripted {
@@ -145,6 +157,10 @@ impl Policy for Scripted {
 
     fn check(&mut self, _message: &Value) -> Verdict {
         self.verdicts.pop_front().unwrap_or(Verdict::Forward)
+    }
+
+    fn tick(&mut self) {
+        self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

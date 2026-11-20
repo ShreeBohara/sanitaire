@@ -48,9 +48,11 @@ when it runs:
   launcher revokes the server's grants through the broker unless the fence already did. It answers
   a refused call with `isError` and any other refused request with a JSON-RPC error giving the
   reason; a refused notification simply does not arrive. The broker's revocation covers a subagent
-  that was exposed while the main agent, which holds the server's credentials, was not. When
-  nothing has happened for two seconds, the launcher checks again, so a server nobody is using
-  loses its credentials too.
+  that was exposed while the main agent, which holds the server's credentials, was not. Every two
+  seconds, by the clock rather than when traffic pauses, the launcher also checks the session the
+  Claude process is running now. A server nobody is using loses its credentials as soon as that
+  session is fenced, as soon as Claude Code has moved on from the session they were issued for, or
+  if the session's record cannot be read.
 - **Fresh credentials for a clean session, through a restart nobody sees.** When the session was
   released, or Claude Code moved on to another session (after `/clear`), the next call revokes
   whatever the server still holds and issues credentials for the session now running. The launcher

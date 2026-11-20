@@ -19,13 +19,7 @@ fn env(token: &str) -> Vec<(String, String)> {
 fn requests_answers_and_server_messages_pass_through() {
     let spawner = FakeSpawner::default();
     let record = spawner.record.clone();
-    let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::new(),
-        },
-        spawner,
-    );
+    let mut client = Client::start(Scripted::new(env("ghs_one"), VecDeque::new()), spawner);
     let seen = client.handshake();
     assert_eq!(
         seen.len(),
@@ -56,10 +50,10 @@ fn a_refused_call_never_reaches_the_server() {
     let spawner = FakeSpawner::default();
     let record = spawner.record.clone();
     let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::from([Verdict::Refuse("no, and here is why".to_owned())]),
-        },
+        Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Refuse("no, and here is why".to_owned())]),
+        ),
         spawner,
     );
     client.handshake();
@@ -77,10 +71,10 @@ fn a_restart_replays_the_handshake_so_the_client_sees_one_server() {
     let spawner = FakeSpawner::default();
     let record = spawner.record.clone();
     let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]),
-        },
+        Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]),
+        ),
         spawner,
     );
     client.handshake();
@@ -113,10 +107,10 @@ fn a_restart_replays_the_handshake_so_the_client_sees_one_server() {
 fn calls_in_flight_at_a_restart_get_an_error_to_retry() {
     let spawner = FakeSpawner::default();
     let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]),
-        },
+        Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]),
+        ),
         spawner,
     );
     client.handshake();
@@ -136,10 +130,7 @@ fn calls_in_flight_at_a_restart_get_an_error_to_retry() {
 #[test]
 fn when_the_server_exits_the_relay_leaves_with_its_code() {
     let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::new(),
-        },
+        Scripted::new(env("ghs_one"), VecDeque::new()),
         FakeSpawner::default(),
     );
     client.handshake();
@@ -153,14 +144,14 @@ fn every_message_but_the_plumbing_goes_through_the_gate() {
     let spawner = FakeSpawner::default();
     let record = spawner.record.clone();
     let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::from([
+        Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([
                 Verdict::Refuse("no resources".to_owned()),
                 Verdict::Refuse("no notifications".to_owned()),
                 Verdict::Refuse("no tools".to_owned()),
             ]),
-        },
+        ),
         spawner,
     );
     // The handshake and the tool list are plumbing: no verdict is spent on them.
@@ -188,13 +179,7 @@ fn every_message_but_the_plumbing_goes_through_the_gate() {
 fn batches_and_junk_never_reach_the_server() {
     let spawner = FakeSpawner::default();
     let record = spawner.record.clone();
-    let mut client = Client::start(
-        Scripted {
-            first: env("ghs_one"),
-            verdicts: VecDeque::new(),
-        },
-        spawner,
-    );
+    let mut client = Client::start(Scripted::new(env("ghs_one"), VecDeque::new()), spawner);
     client.handshake();
     client
         .send_raw(r#"[{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"whoami"}}]"#);
@@ -206,5 +191,26 @@ fn batches_and_junk_never_reach_the_server() {
     client.send_raw(r#"{"jsonrpc":"2.0","id":8}"#);
     assert_eq!(client.recv()["error"]["code"], -32600);
     assert!(record.lock().unwrap().calls.is_empty());
+    client.close();
+}
+
+#[test]
+fn a_busy_relay_still_tells_the_policy_the_time() {
+    let policy = Scripted::new(env("ghs_one"), VecDeque::new());
+    let ticks = policy.ticks.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    // A ping every 300 ms never lets two quiet seconds pass.
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(4_500) {
+        let ping = client.request("ping", json!({}));
+        client.until(ping);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    assert!(
+        ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "ticked {} times",
+        ticks.load(std::sync::atomic::Ordering::SeqCst)
+    );
     client.close();
 }
