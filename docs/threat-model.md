@@ -157,10 +157,11 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | (b) Keep a credential obtained while clean | The fence revokes every high-sensitivity credential the session held, with its closure, parents first, at the end of the call that exposed it. The request is queued with the log entries, under the session's lock, so a hook killed afterwards loses nothing |
 | (c) Keep a derived credential working after its parent is revoked (GitHub has no token hierarchy) | The broker revokes and probes each member of the closure itself; the receipt verifier rejects a revoked set that is not closed under `derives` (INV-4) |
 | (d) Make a revocation look done | It counts only when a probe sees the credential dead, and the probe must have seen it live at issue, so a probe that cannot tell the two apart refuses issuing. A `403` or an error is not a death; a credential still live after twelve probes is reported as a zombie |
-| (e) Forge or trim a receipt | The receipt carries the whole log under a signed checkpoint; the verifier recomputes closure, batch order and INV-1 from the entries. Pin the guard's key, or the receipt shows only that it is consistent |
+| (e) Forge or trim a receipt | The receipt carries the whole log under a signed checkpoint; the verifier recomputes closure, batch order and INV-1 from the entries, and requires the guard's whole public key as a pin (an identifier alone is refused) |
 | (f) Steal secrets from the broker's store (the Composio failure) | OpenBao secrets are never kept (revocation goes by accessor); GitHub tokens are sealed, bound to their grant, and erased once revoked or expired; files are private to the user. Reading the key seed unseals them, so the sandbox must keep agents out of the state directory |
 | (g) Supply or override the upstream credential (the ContextForge failure) | A holder never supplies or names a credential, and the configuration lives in the state directory |
-| (h) Get a broader credential than configured | The configuration refuses broad scopes (repositories and permissions required, never `root`); a backend that grants more is undone; a token role bounds what a leaked OpenBao broker token can mint; a derived credential cannot exceed its parent |
+| (h) Get a broader credential than configured | The configuration refuses broad scopes (repositories and permissions required, never `root`); a backend that grants more is undone; a token role bounds what a leaked OpenBao broker token can mint; a derived credential cannot exceed its parent in scope or lifetime (a GitHub token, whose hour cannot be shortened, is refused once it would outlive its parent) |
+| (i) Burn the kernel's time with Datalog appended to a provenance token | Blocks carrying rules or checks, and tokens of more than 64 blocks, are refused before Biscuit's authorizer is built, so a holder's Datalog never runs |
 
 ## 8. Residual risks
 
@@ -181,3 +182,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.4 (2026-11-19): AT6 (b), approving in `sanitaire tui`.
 - v0.1.5 (2026-11-19): AT6 (b), commands MCP tools run, and terminals Claude started.
 - v0.1.6 (2026-11-19): AT7, the broker (ADR-0015).
+- v0.1.7 (2026-11-19): AT7 (e), (h) and (i), from automated review: receipts require the whole pinned key, derived credentials cannot outlive their parents, and provenance tokens carrying Datalog are refused before evaluation.

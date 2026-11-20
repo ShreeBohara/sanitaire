@@ -50,6 +50,12 @@ const PROBES_KEPT: usize = 8;
 /// Probes after which a credential still seen live is reported as a zombie.
 const ZOMBIE_ATTEMPTS: u32 = 12;
 
+/// How much later than its parent a derived credential may expire: clock skew and rounding.
+const DERIVED_SLACK_MS: u64 = 60_000;
+
+/// GitHub installation tokens always last this long.
+const GITHUB_TOKEN_MS: u64 = 3_600_000;
+
 /// A request to issue a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueRequest {
@@ -294,9 +300,18 @@ impl Broker {
             .transpose()?
             .unwrap_or(default_ttl);
         if let Some(parent) = &parent {
-            ttl_secs = ttl_secs.min(parent.expires_ms.saturating_sub(now) / 1000);
-            if ttl_secs < 60 && backend.kind() == "openbao" {
+            let left_ms = parent.expires_ms.saturating_sub(now);
+            ttl_secs = ttl_secs.min(left_ms / 1000);
+            if ttl_secs < 60 {
                 return Err(format!("{} expires in under a minute", parent.id));
+            }
+            // A child may not outlive its parent, and a GitHub token's hour cannot be shortened.
+            if backend.kind() == "github-app" && left_ms + DERIVED_SLACK_MS < GITHUB_TOKEN_MS {
+                return Err(format!(
+                    "{} has {} min left, and a GitHub token derived from it would last an hour, outliving it: derive within a minute of minting the parent, or issue a fresh credential",
+                    parent.id,
+                    left_ms / 60_000
+                ));
             }
         }
         let id = new_grant_id()?;
@@ -335,6 +350,14 @@ impl Broker {
             };
             Err(format!("{why}; {undone}"))
         };
+        if let Some(parent) = &parent
+            && minted.expires_ms > parent.expires_ms.saturating_add(DERIVED_SLACK_MS)
+        {
+            return undo(format!(
+                "the backend gave the derived credential a life beyond its parent {}",
+                parent.id
+            ));
+        }
         let baseline = if backend.revocable() {
             let probe = backend.probe(held);
             if probe.sight != Sight::Live {

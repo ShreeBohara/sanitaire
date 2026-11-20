@@ -67,9 +67,10 @@ pub(crate) enum ReceiptCommand {
     Verify {
         /// The receipt.
         file: PathBuf,
-        /// The guard's checkpoint key, in hex or as its `ed25519:…` identifier.
-        #[arg(long)]
-        key: Option<String>,
+        /// The guard's checkpoint public key, in hex, as `sanitaire guard key` prints it on the
+        /// machine that wrote the receipt.
+        #[arg(long, required = true)]
+        key: String,
         /// JSON output.
         #[arg(long)]
         json: bool,
@@ -89,7 +90,7 @@ pub(crate) fn run(command: BrokerCommand) -> Result<()> {
         BrokerCommand::Revoke { grants } => revoke(&env, &grants),
         BrokerCommand::Verify { session, budget } => verify(&env, session.as_deref(), budget),
         BrokerCommand::Receipt(ReceiptCommand::Verify { file, key, json }) => {
-            verify_receipt(&file, key.as_deref(), json)
+            verify_receipt(&file, &key, json)
         }
         BrokerCommand::Doctor => doctor(&env),
     }
@@ -263,11 +264,11 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     Ok(())
 }
 
-fn verify_receipt(file: &PathBuf, key: Option<&str>, json: bool) -> Result<()> {
+fn verify_receipt(file: &PathBuf, key: &str, json: bool) -> Result<()> {
     let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let bundle: receipt::Bundle =
         serde_json::from_slice(&text).with_context(|| format!("parsing {}", file.display()))?;
-    let verification = receipt::verify(&bundle, key);
+    let verification = receipt::verify(&bundle, Some(key));
     if json {
         println!("{}", serde_json::to_string_pretty(&verification)?);
     } else {
@@ -295,9 +296,6 @@ fn verify_receipt(file: &PathBuf, key: Option<&str>, json: bool) -> Result<()> {
                 .map(|parent| format!(" (derived from {parent})"))
                 .unwrap_or_default();
             println!("  {}{derived}: {how}", revoked.credential);
-        }
-        for warning in &verification.warnings {
-            println!("warning: {warning}");
         }
         for problem in &verification.problems {
             println!("PROBLEM: {problem}");

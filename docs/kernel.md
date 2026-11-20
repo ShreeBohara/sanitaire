@@ -17,7 +17,7 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 | `label` | The label lattice and the endorsement check | §5 |
 | `gate` | Facts, the Cedar baseline, the reference sink rule, the narrowing check | §6 |
 | `evidence` | RFC 8785 hash chain and Ed25519 checkpoints | §10 |
-| `token` | Biscuit provenance tokens, with a 900-fact cap per block bounding verification and a 250 ms wall-clock backstop | §5.4 |
+| `token` | Biscuit provenance tokens carrying facts only (a block with rules or checks is refused before evaluation), at most 900 facts per block and 64 blocks, with a 250 ms wall-clock backstop | §5.4 |
 | `kernel` | Compartment transitions T1–T4, the fence, the JSON API | §4 |
 | `conformance` | Vectors that pin observable behavior across runtimes | — |
 
@@ -160,8 +160,13 @@ independent.
 A provenance token is a Biscuit. The minting kernel writes the label into the authority block; a
 forwarding kernel appends its own facts as a third-party block signed with its key. Verification
 reads facts only from the authority block and from third-party blocks signed by trusted kernels.
-Anyone holding a token can append ordinary blocks, and those are ignored. That is safe: the facts
-that matter cannot be removed, and an appended block could otherwise forge an endorsement.
+Anyone holding a token can append ordinary blocks, and their facts are ignored. That is safe: the
+facts that matter cannot be removed, and an appended block could otherwise forge an endorsement.
+A block that carries rules or checks makes the whole token invalid, and so do more than 64 blocks.
+Building Biscuit's authorizer runs every block's rules, so before it is built the kernel reads each
+block back with Biscuit's own printer and parser and refuses anything but facts. No Datalog from a
+token's holder ever runs: an automated review caught that the time budget had been the only thing
+bounding it.
 
 ## Bindings: one JSON boundary
 

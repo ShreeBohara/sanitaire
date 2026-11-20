@@ -26,17 +26,21 @@ use crate::KernelError;
 /// A token public key (re-exported so callers need not depend on `biscuit-auth`).
 pub use biscuit_auth::PublicKey;
 
-/// Wall-clock backstop for the Datalog queries that read a token. The fact and iteration limits
-/// (Biscuit's defaults), with the cap on facts per block below, bound the work deterministically;
-/// the clock only guards against a stalled process. Tighter budgets made verification fail
-/// spuriously on a loaded machine or under WebAssembly: Biscuit's default of 1 ms, and 20 ms
-/// while the whole test suite ran beside a binding build. Whether data is trusted should depend on
-/// the token, not on what else the machine is doing.
+/// Wall-clock backstop for the Datalog queries that read a token. Tokens carrying rules or checks
+/// are refused before any Datalog runs (see `facts_only`), so all that runs is the kernel's own
+/// single-predicate queries over at most a thousand facts, which the fact and iteration limits
+/// bound. The clock only guards against a stalled process. Tighter budgets made verification fail
+/// spuriously on a loaded machine or under WebAssembly: Biscuit's default of 1 ms, and 20 ms while
+/// the whole test suite ran beside a binding build. Whether data is trusted should depend on the
+/// token, not on what else the machine is doing.
 pub const VERIFY_TIME_LIMIT: Duration = Duration::from_millis(250);
 
 /// Most facts one block may carry. Biscuit refuses to evaluate more than 1,000 facts, so a label
 /// that would not fit is rejected when the token is minted, not when someone tries to verify it.
 pub const MAX_BLOCK_FACTS: usize = 900;
+
+/// Most blocks a token may have: its authority block and one per forwarding hop.
+pub const MAX_BLOCKS: usize = 64;
 
 fn crypto(error: impl std::fmt::Display) -> KernelError {
     KernelError::Crypto(error.to_string())
@@ -179,6 +183,34 @@ fn open(token: &str, roots: &[PublicKey]) -> Result<(Biscuit, PublicKey), Kernel
     Ok((biscuit, root))
 }
 
+/// Refuses a token any of whose blocks carries rules or checks, or that has more than
+/// [`MAX_BLOCKS`] blocks. Kernels write only facts. Building an authorizer runs every block's
+/// rules, so without this check anyone holding a token could append a block whose Datalog burns
+/// the verification budget on every call. Each block is read back with Biscuit's own printer and
+/// parser; a block that does not read back is refused too.
+fn facts_only(biscuit: &Biscuit) -> Result<(), KernelError> {
+    let count = biscuit.block_count();
+    if count > MAX_BLOCKS {
+        return Err(KernelError::Crypto(format!(
+            "token has {count} blocks; at most {MAX_BLOCKS} are read"
+        )));
+    }
+    for index in 0..count {
+        let source = biscuit.print_block_source(index).map_err(crypto)?;
+        let block = BlockBuilder::new().code(&source).map_err(|error| {
+            KernelError::Crypto(format!(
+                "block {index} of the token does not read back: {error}"
+            ))
+        })?;
+        if !block.rules.is_empty() || !block.checks.is_empty() || !block.scopes.is_empty() {
+            return Err(KernelError::Crypto(format!(
+                "block {index} of the token carries rules or checks; provenance tokens carry facts only"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Appends a third-party block for a forwarding hop: this kernel's label facts and causal time,
 /// signed with its token key.
 ///
@@ -225,6 +257,7 @@ pub fn verify(
     trusted: &[PublicKey],
 ) -> Result<TokenFacts, KernelError> {
     let (biscuit, root) = open(token, roots)?;
+    facts_only(&biscuit)?;
     let limits = AuthorizerLimits {
         max_time: VERIFY_TIME_LIMIT,
         ..AuthorizerLimits::default()
@@ -471,5 +504,47 @@ mod tests {
         .unwrap();
         let ignoring = verify(&forged, &[a.public()], &[b.public()]).unwrap();
         assert_eq!(ignoring.label.origins.len(), 1);
+    }
+
+    #[test]
+    fn datalog_appended_by_a_holder_never_runs() {
+        let a = key(1);
+        let token = mint(
+            &a,
+            &NodeId("agent://a".into()),
+            &label(Integrity::Trusted, &["repo://r"]),
+            &hlc(1),
+        )
+        .unwrap();
+        let parsed = Biscuit::from_base64(&token, a.public()).unwrap();
+        let appended = |code: &str| {
+            parsed
+                .append(BlockBuilder::new().code(code).unwrap())
+                .unwrap()
+                .to_base64()
+                .unwrap()
+        };
+        // Facts a holder appends are ignored, as before.
+        let facts = appended(r#"origin("feed://forged"); integrity("trusted");"#);
+        let read = verify(&facts, &[a.public()], &[]).unwrap();
+        assert_eq!(read.label.origins.len(), 1);
+        // Rules and checks make the token invalid before the authorizer runs them.
+        for code in [
+            r#"expensive($x, $y) <- origin($x), origin($y)"#,
+            r#"check if subject("agent://a")"#,
+            r#"reject if subject("agent://b")"#,
+        ] {
+            let error = verify(&appended(code), &[a.public()], &[]).unwrap_err();
+            assert!(error.to_string().contains("facts only"), "{code}: {error}");
+        }
+        // So do too many blocks.
+        let mut long = parsed;
+        for _ in 0..MAX_BLOCKS {
+            long = long
+                .append(BlockBuilder::new().code(r#"note("x")"#).unwrap())
+                .unwrap();
+        }
+        let error = verify(&long.to_base64().unwrap(), &[a.public()], &[]).unwrap_err();
+        assert!(error.to_string().contains("blocks"), "{error}");
     }
 }

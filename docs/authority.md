@@ -123,6 +123,9 @@ approve` uses.
    nothing is minted.
 2. The backend mints the credential. A derived credential may not ask for more than its parent: no
    policy, repository or permission level the parent lacks, and no life beyond the parent's.
+   OpenBao takes a shorter TTL. GitHub tokens always last an hour, so a GitHub credential can only be
+   derived within a minute of its parent being minted, and a backend that returns a later expiry
+   anyway has the new credential revoked again.
 3. **Calibration.** The broker probes the new credential at once and requires the probe to see it
    live. A probe that cannot tell live from dead would later "prove" every revocation, so if it
    cannot see a fresh credential live, the broker revokes the credential and refuses. We met this
@@ -185,8 +188,9 @@ sanitaire guard key                                  # on the machine that wrote
 sanitaire broker receipt verify receipt.json --key <the key's 64 hex digits>
 ```
 
-`--key` also accepts the key's `ed25519:…` identifier, which is shorter but only 64 bits of a
-hash: pin the full key where it matters.
+`--key` is required, and only the whole key counts. Without a pin, anyone could re-sign a doctored
+log with a key of their own. The `ed25519:…` identifier is only a 64-bit hash, so it is shown for
+recognition but refused as a pin.
 
 Verification needs nothing but the file and the key. It checks that:
 - the hash chain links from the first entry, and the checkpoint signature is valid;
@@ -203,8 +207,7 @@ touched. Share it with whoever you would show that log to.
 A receipt is **valid** when the first three hold, and **complete** when every brokered revocation
 was also proven. Credentials the session held that the broker did not issue (a key file it read, a
 token printed by `gh auth token`) are listed for you to rotate. Nobody probed them, so they do not
-count either way. Without `--key`, the verifier shows only that the receipt is consistent, not who
-signed it.
+count either way.
 
 ## Secrets the broker keeps
 

@@ -199,8 +199,10 @@ the kernel as a third-party block.
 
 The receiving kernel MUST verify the token. On a channel declared to carry provenance, a missing or
 invalid token makes the data `untrusted` (G3). Verification reads label facts only from the
-authority block and from third-party blocks signed by trusted kernels; blocks appended by anyone
-else are ignored, since they could otherwise forge endorsements.
+authority block and from third-party blocks signed by trusted kernels; facts in blocks appended by
+anyone else are ignored, since they could otherwise forge endorsements. Kernels write only facts, so
+a token with a block that carries rules or checks is invalid, refused before any of its Datalog is
+evaluated, and so is one with more blocks than the verifier reads (64).
 
 Labels can only accumulate, because removing a block invalidates the token. The carrier formats for
 MCP `_meta`, A2A extensions and OTel attributes are specified separately in Phase 6.
