@@ -143,7 +143,7 @@ impl Policy for Scripted {
         self.first.clone()
     }
 
-    fn check_call(&mut self, _request: &Value) -> Verdict {
+    fn check(&mut self, _message: &Value) -> Verdict {
         self.verdicts.pop_front().unwrap_or(Verdict::Forward)
     }
 }
@@ -187,6 +187,13 @@ impl Client {
             relay: Some(relay),
             next: 1,
         }
+    }
+
+    /// Sends a raw line.
+    pub fn send_raw(&mut self, line: &str) {
+        let to_relay = self.to_relay.as_mut().unwrap();
+        writeln!(to_relay, "{line}").unwrap();
+        to_relay.flush().unwrap();
     }
 
     pub fn send(&mut self, message: &Value) {

@@ -218,3 +218,59 @@ fn an_operator_revocation_is_not_undone() {
     assert_eq!(fixture.github.live_tokens(), 0);
     client.close();
 }
+
+#[test]
+fn reading_a_resource_after_exposure_is_refused_too() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    fixture.read_web(SESSION);
+    let read = client.request(
+        "resources/read",
+        json!({ "uri": "repo://private/README.md" }),
+    );
+    let refused = client.until(read).pop().unwrap();
+    assert_eq!(refused["error"]["code"], -32001, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("has read untrusted content"),
+        "{refused}"
+    );
+    client.close();
+}
+
+#[test]
+fn an_idle_server_loses_its_credentials_once_a_subagent_is_exposed() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    assert_eq!(fixture.github.live_tokens(), 1);
+    fixture.hook(
+        SESSION,
+        "SubagentStart",
+        &json!({ "agent_id": "b2e9", "agent_type": "Explore" }),
+    );
+    let mut read = json!({
+        "tool_name": "WebFetch",
+        "tool_input": { "url": "https://forum.example.net/t/3", "prompt": "summarize" },
+        "tool_use_id": "t-idle",
+        "agent_id": "b2e9",
+        "agent_type": "Explore",
+    });
+    fixture.hook(SESSION, "PreToolUse", &read);
+    read["tool_response"] = json!({ "result": "ok" });
+    fixture.hook(SESSION, "PostToolUse", &read);
+    // No request reaches the launcher; its idle check revokes the credential anyway.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while fixture.github.live_tokens() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fixture.github.live_tokens(), 0);
+    client.close();
+}

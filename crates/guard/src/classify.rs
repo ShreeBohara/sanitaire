@@ -936,8 +936,10 @@ fn unwrap(words: &[Word]) -> (Vec<Word>, Vec<(String, Word)>, bool) {
 /// Guard subcommands that change what agents may do, and attempts to hide that a command runs
 /// inside Claude Code. No agent may do either.
 fn guard_command(words: &[Word]) -> bool {
+    // `guard hook` too: fed a forged event (a `SessionStart` from `/clear` for its own session),
+    // the hook would reset an exposed session or rewrite which session Claude is running.
     let changes = |tokens: &[&str], index: usize| match tokens.get(index) {
-        Some(&("approve" | "release" | "install" | "uninstall")) => true,
+        Some(&("approve" | "release" | "install" | "uninstall" | "hook")) => true,
         Some(&"taint") => tokens[index..].contains(&"--clear"),
         _ => false,
     };
@@ -951,24 +953,40 @@ fn guard_command(words: &[Word]) -> bool {
             )
     };
     // `sanitaire mcp run` starts a server with credentials; run by an agent, the server could
-    // print them. The program must be the guard, or a path that could be a renamed copy of it;
-    // a program named `mcp` is the Python MCP SDK's own `mcp run`.
+    // print them. The program is the guard, a path that could be a renamed copy of it, or anything
+    // asking for a credential: the Python MCP SDK's own `mcp run` has no `--credential`.
     let launches = |tokens: &[&str], index: usize| {
-        let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
+        let word = tokens.get(index).copied().unwrap_or_default();
+        // At the start the word is the program itself, perhaps a copy renamed `mcp`.
+        let is_mcp = if index == 0 {
+            program_of(word.trim_start_matches('!')) == "mcp"
+        } else {
+            word == "mcp"
+        };
+        if !is_mcp || tokens.get(index + 1) != Some(&"run") {
+            return false;
+        }
+        if tokens[index..]
+            .iter()
+            .any(|token| *token == "--credential" || token.starts_with("--credential="))
+        {
+            return true;
+        }
+        let Some(before) = index
+            .checked_sub(1)
+            .map(|at| tokens[at].trim_start_matches('!'))
+        else {
+            return false;
+        };
         let program = program_of(before);
-        index >= 1
-            && tokens.get(index) == Some(&"mcp")
-            && tokens.get(index + 1) == Some(&"run")
-            && (program == "sanitaire" || (before.contains('/') && program != "mcp"))
+        program == "sanitaire" || (before.contains('/') && program != "mcp")
     };
     let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
     // As separate words, whatever runs them: a renamed copy of the binary, or a wrapper that
     // drives it through a terminal (`script`, `unbuffer`).
     if texts.iter().enumerate().any(|(index, text)| {
-        index >= 1
-            && ((*text == "guard" && changes(&texts, index + 1))
-                || brokers(&texts, index)
-                || launches(&texts, index))
+        (index >= 1 && ((*text == "guard" && changes(&texts, index + 1)) || brokers(&texts, index)))
+            || launches(&texts, index)
     }) {
         return true;
     }
@@ -1027,10 +1045,10 @@ fn guard_command(words: &[Word]) -> bool {
             || (!prose
                 && tokens.iter().enumerate().any(|(index, _)| {
                     let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
-                    index >= 1
-                        && ((brokers(&tokens, index)
-                            && (program_of(before) == "sanitaire" || before.contains('/')))
-                            || launches(&tokens, index))
+                    (index >= 1
+                        && brokers(&tokens, index)
+                        && (program_of(before) == "sanitaire" || before.contains('/')))
+                        || launches(&tokens, index)
                 }))
             || tokens.iter().enumerate().any(|(index, token)| {
                 let before = tokens[index.saturating_sub(1)].trim_start_matches('!');

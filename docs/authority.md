@@ -212,10 +212,14 @@ The launcher starts the real server as its child and relays MCP between them:
   agree, then issues each credential through the session's gate and starts the server with it. If
   they do not agree within ten seconds, the server starts without broker credentials, and its calls
   are refused with the reason.
-- **It gates every call.** Before relaying a `tools/call`, the launcher checks the session. Once any
-  agent in it is exposed, infected or quarantined, the call is refused with `isError` and the
-  reason. The server's credentials are revoked with proof if the fence has not already done it. The
-  fence revokes what the main agent holds, so the launcher is what catches an exposed subagent.
+- **It gates every message.** Everything the client sends except the session's plumbing (the
+  handshake, `ping`, cancellation, roots changing, `tools/list`) goes through the gate:
+  `resources/read` and `prompts/get` can use a credential as surely as `tools/call`. Lines that are
+  not one JSON-RPC message are refused, not relayed. Once any agent in the session is exposed,
+  infected or quarantined, a call is refused with `isError` and the reason, and other requests get
+  an error. The server's credentials are revoked with proof if the fence has not already done it.
+  The fence revokes what the main agent holds, so the launcher is what catches an exposed subagent.
+  It checks every two seconds while the server is idle, too.
 - **It brings fresh credentials without the client noticing.** When the session is released, or
   Claude Code moves on to a new session after `/clear`, the next call does three things. It revokes
   what the server still holds, issues credentials for the session now running, and restarts the

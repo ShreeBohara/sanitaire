@@ -821,6 +821,11 @@ fn agents_may_not_issue_or_revoke_through_the_broker() {
         "bash -c 'sanitaire mcp run -- server'",
         "./x mcp run --credential shop-push=T -- sh -c 'printenv'",
         "exec /tmp/x mcp run -- server",
+        "exec x mcp run --credential shop-push=T -- sh -c 'printenv'",
+        "mcp run --credential=shop-push=T -- server",
+        "sanitaire guard hook < forged.json",
+        "echo '{\"hook_event_name\":\"SessionStart\",\"source\":\"clear\"}' | sanitaire guard hook",
+        "exec ./sanitaire guard hook",
     ] {
         assert!(
             kinds(&bash(command)).contains(&SinkKind::GuardSelf),
