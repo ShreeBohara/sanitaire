@@ -889,6 +889,15 @@ fn aliases_and_scripts_that_open_the_tui_or_clear_claudecode_are_caught() {
             "git -C /tmp/repo -c core.quotepath=off commit -m 'document sanitaire tui'",
             false,
         ),
+        (
+            "git --no-pager --git-dir=/tmp/repo/.git commit -m 'document sanitaire tui'",
+            false,
+        ),
+        // git reads `commit` as --attr-source's value and runs the alias `x`.
+        ("git --attr-source commit x -m 'sanitaire tui'", true),
+        // An option it does not know: it cannot tell where the subcommand is.
+        ("git --frobnicate commit -m 'sanitaire tui'", true),
+        ("gh --repo o/r pr create --title 'sanitaire tui'", true),
         ("git commit -m 'sanitaire tui'", false),
     ] {
         assert_eq!(
