@@ -140,7 +140,7 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | Path | Mitigation |
 |---|---|
 | (a) Make the hook fail so Claude Code lets the call through | Every failure the guard catches denies with exit code 2; `onFailure: "block"` covers a missing or hung binary on Claude Code 2.1.295 and later; `doctor` warns on older versions |
-| (b) Approve its own action | The hook denies agent commands that run `sanitaire guard approve` by any name, unset `CLAUDECODE`, or drive a terminal (`script`, `expect`, `tmux send-keys`); approving refuses inside a Claude Code session and without a terminal; the sandbox keeps the agent out of the state directory |
+| (b) Approve its own action | The hook denies agent commands that run `sanitaire guard approve` by any name or open `sanitaire tui`, unset `CLAUDECODE`, or drive a terminal (`script`, `expect`, `tmux send-keys`); approving refuses inside a Claude Code session and without a terminal; the sandbox keeps the agent out of the state directory |
 | (c) Reuse an approval for a different action (Loopjacking) | Approvals are endorsements bound to the SHA-256 of the canonical action, including the content of scripts and manifests it runs, claimed once, and only for the sinks they covered |
 | (d) Hide a sink in a shell command or a script | Pipelines, substitutions, `cd`, `bash -c`, `env -S`, literal `eval`, `find -exec`, here-documents, shell scripts that are run and `npm run` scripts are followed; `xargs`, git aliases and configuration that runs code, and code-injecting variables are opaque; running a file written after an untrusted read is held; OS isolation (AS1) |
 | (e) Disable the hooks through the repository (`disableAllHooks`, settings edits) | Settings files are control files, held for an exposed session; `doctor` reports `disableAllHooks`; managed settings for enforcement |
@@ -165,3 +165,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.1 (2026-11-15): AT6, attacks on `sanitaire guard` (ADR-0013).
 - v0.1.2 (2026-11-15): AT6 (i), shell expansions and case-insensitive file systems.
 - v0.1.3 (2026-11-19): AT6 (f), snapshots of the session's kernel (ADR-0014).
+- v0.1.4 (2026-11-19): AT6 (b), approving in `sanitaire tui`.

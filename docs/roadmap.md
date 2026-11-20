@@ -63,7 +63,9 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] False-block rate measured on a 50-task benign coding suite: 1 false block in 50 tasks as
   recorded (a parser bug, fixed) and 0 after the fix; 2 more tasks were held by design after reading
   a web page; no hard denials ([evaluation](/docs/eval))
-- [ ] Terminal UI (`sanitaire tui`)
+- [x] Terminal UI (`sanitaire tui`): live compartments, why each agent is exposed, actions waiting
+  for you with approve and release, what the guard stopped, the evidence log, and the files and
+  credentials exposure touched ([guide](/docs/guard#watching-sessions))
 - [x] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP.
   All four land without the guard and are blocked with it, judged from the mock services' state;
   they run nightly ([incident replays](/docs/replays))

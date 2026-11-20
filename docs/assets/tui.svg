@@ -1,0 +1,208 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1008" height="648" viewBox="0 0 1008 648" font-size="14" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<rect width="1008" height="648" rx="6" fill="#0d1117"/>
+<text x="0.0" y="13.5" fill="#7dd3fc" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> sanitaire </text>
+<text x="92.4" y="13.5" fill="#8b949e" textLength="126.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ 4 sessions │ </text>
+<text x="218.4" y="13.5" fill="#f59e0b" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">◌ 1 exposed </text>
+<text x="319.2" y="13.5" fill="#8b949e" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<text x="336.0" y="13.5" fill="#ef4444" textLength="109.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">● 1 infected </text>
+<text x="445.2" y="13.5" fill="#8b949e" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<text x="462.0" y="13.5" fill="#f59e0b" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">2 waiting for you </text>
+<text x="0.0" y="31.5" fill="#7dd3fc" textLength="386.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">╭ Sessions ──────────────────────────────────╮</text>
+<text x="386.4" y="31.5" fill="#8b949e" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">╭ </text>
+<text x="403.2" y="31.5" fill="#f59e0b" textLength="75.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">◌ exposed</text>
+<text x="478.8" y="31.5" fill="#8b949e" textLength="529.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> · session a3f9c2e1 · ~/code/shop ────────────────────────────╮</text>
+<text x="0.0" y="49.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="8.4" y="36.0" width="16.8" height="18" fill="#1e293b"/>
+<text x="8.4" y="49.5" fill="#c9d1d9" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">› </text>
+<rect x="25.2" y="36.0" width="16.8" height="18" fill="#1e293b"/>
+<text x="25.2" y="49.5" fill="#f59e0b" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">◌ </text>
+<rect x="42.0" y="36.0" width="201.6" height="18" fill="#1e293b"/>
+<text x="42.0" y="49.5" fill="#c9d1d9" textLength="201.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">a3f9c2e1  shop          </text>
+<rect x="243.6" y="36.0" width="42.0" height="18" fill="#1e293b"/>
+<text x="243.6" y="49.5" fill="#8b949e" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">3 min</text>
+<rect x="285.6" y="36.0" width="92.4" height="18" fill="#1e293b"/>
+<text x="285.6" y="49.5" fill="#f59e0b" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  2 waiting</text>
+<text x="378.0" y="49.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="49.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="49.5" fill="#7dd3fc" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" text-decoration="underline">1 Overview</text>
+<text x="487.2" y="49.5" fill="#8b949e" textLength="504.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">   2 Stopped   3 Timeline   4 Files                         </text>
+<text x="999.6" y="49.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="67.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="25.2" y="67.5" fill="#ef4444" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">● </text>
+<text x="42.0" y="67.5" fill="#c9d1d9" textLength="285.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">7b21d044  blog                    </text>
+<text x="327.6" y="67.5" fill="#8b949e" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">10 min</text>
+<text x="378.0" y="67.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="67.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="67.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="85.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="25.2" y="85.5" fill="#94a3b8" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">○ </text>
+<text x="42.0" y="85.5" fill="#c9d1d9" textLength="285.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">c41d7e02  sanitaire               </text>
+<text x="327.6" y="85.5" fill="#8b949e" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">16 min</text>
+<text x="378.0" y="85.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="85.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="85.5" fill="#7dd3fc" textLength="268.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Agents, and why they are exposed</text>
+<text x="999.6" y="85.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="103.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="25.2" y="103.5" fill="#2dd4bf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">✓ </text>
+<text x="42.0" y="103.5" fill="#c9d1d9" textLength="285.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">5e8a0b1c  docs                    </text>
+<text x="327.6" y="103.5" fill="#8b949e" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">31 min</text>
+<text x="378.0" y="103.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="103.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="103.5" fill="#f59e0b" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">◌ exposed     </text>
+<text x="520.8" y="103.5" fill="#c9d1d9" textLength="478.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">main                                                     </text>
+<text x="999.6" y="103.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="121.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="121.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="121.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="520.8" y="121.5" fill="#f59e0b" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">↳ read </text>
+<text x="579.6" y="121.5" fill="#c9d1d9" textLength="336.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://github.com/acme/shop/issues/412 </text>
+<text x="915.6" y="121.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="999.6" y="121.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="139.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="139.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="139.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="579.6" y="139.5" fill="#8b949e" textLength="168.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">WebFetch · 6 min ago</text>
+<text x="999.6" y="139.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="157.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="157.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="157.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="157.5" fill="#f59e0b" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">◌ exposed     </text>
+<text x="520.8" y="157.5" fill="#c9d1d9" textLength="478.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">   └ Explore e7d1a9f4                                    </text>
+<text x="999.6" y="157.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="175.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="175.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="175.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="562.8" y="175.5" fill="#f59e0b" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">↳ </text>
+<text x="579.6" y="175.5" fill="#8b949e" textLength="252.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">through main, which started it</text>
+<text x="999.6" y="175.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="193.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="193.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="193.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="193.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="211.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="211.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="211.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="211.5" fill="#7dd3fc" textLength="327.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Waiting for you (2): press a to approve</text>
+<text x="999.6" y="211.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="229.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="229.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="229.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="420.0" y="229.5" fill="#f59e0b" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">446a-13a0  </text>
+<text x="512.4" y="229.5" fill="#c9d1d9" textLength="235.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">npm publish --access public </text>
+<text x="747.6" y="229.5" fill="#8b949e" textLength="218.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">· Bash · expires in 11 min</text>
+<text x="999.6" y="229.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="247.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="247.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="247.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="247.5" fill="#8b949e" textLength="294.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">this session read untrusted content</text>
+<text x="999.6" y="247.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="265.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="265.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="265.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="265.5" fill="#8b949e" textLength="420.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">(https://github.com/acme/shop/issues/412), and npm</text>
+<text x="999.6" y="265.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="283.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="283.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="283.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="283.5" fill="#8b949e" textLength="403.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">publish --access public is publishing a package.</text>
+<text x="999.6" y="283.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="301.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="301.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="301.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="420.0" y="301.5" fill="#f59e0b" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">d041-d082  </text>
+<text x="512.4" y="301.5" fill="#c9d1d9" textLength="294.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">git push origin fix/checkout-total </text>
+<text x="806.4" y="301.5" fill="#8b949e" textLength="184.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">· Bash · expires in 11</text>
+<text x="999.6" y="301.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="319.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="319.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="319.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="319.5" fill="#8b949e" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">min</text>
+<text x="999.6" y="319.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="337.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="337.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="337.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="337.5" fill="#8b949e" textLength="294.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">this session read untrusted content</text>
+<text x="999.6" y="337.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="355.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="355.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="355.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="355.5" fill="#8b949e" textLength="462.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">(https://github.com/acme/shop/issues/412), and git push</text>
+<text x="999.6" y="355.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="373.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="373.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="373.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="512.4" y="373.5" fill="#8b949e" textLength="445.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">origin fix/checkout-total is pushing to a git remote.</text>
+<text x="999.6" y="373.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="391.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="391.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="391.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="391.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="409.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="409.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="409.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="409.5" fill="#8b949e" textLength="571.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">4 calls checked · 2 held or denied · 0 sent to you · 0 approved · 17</text>
+<text x="999.6" y="409.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="427.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="427.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="427.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="403.2" y="427.5" fill="#8b949e" textLength="226.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">entries in the evidence log</text>
+<text x="999.6" y="427.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="445.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="445.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="445.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="445.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="463.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="463.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="463.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="463.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="481.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="481.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="481.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="481.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="499.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="499.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="499.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="499.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="517.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="517.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="517.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="517.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="535.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="535.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="535.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="535.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="553.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="553.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="553.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="553.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="571.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="571.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="571.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="571.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="589.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="589.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="589.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="589.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="607.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="378.0" y="607.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="386.4" y="607.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="999.6" y="607.5" fill="#8b949e" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0.0" y="625.5" fill="#7dd3fc" textLength="386.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">╰────────────────────────────────────────────╯</text>
+<text x="386.4" y="625.5" fill="#8b949e" textLength="621.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">╰────────────────────────────────────────────────────────────────────────╯</text>
+<text x="8.4" y="643.5" fill="#7dd3fc" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">↑↓</text>
+<text x="25.2" y="643.5" fill="#8b949e" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> session   </text>
+<text x="117.6" y="643.5" fill="#7dd3fc" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">tab</text>
+<text x="142.8" y="643.5" fill="#8b949e" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> view   </text>
+<text x="210.0" y="643.5" fill="#7dd3fc" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">enter</text>
+<text x="252.0" y="643.5" fill="#8b949e" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> requests   </text>
+<text x="352.8" y="643.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">a</text>
+<text x="361.2" y="643.5" fill="#8b949e" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> approve   </text>
+<text x="453.6" y="643.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">r</text>
+<text x="462.0" y="643.5" fill="#8b949e" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> release   </text>
+<text x="554.4" y="643.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">v</text>
+<text x="562.8" y="643.5" fill="#8b949e" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> verify   </text>
+<text x="646.8" y="643.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">?</text>
+<text x="655.2" y="643.5" fill="#8b949e" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> help   </text>
+<text x="722.4" y="643.5" fill="#7dd3fc" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">q</text>
+<text x="730.8" y="643.5" fill="#8b949e" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> quit   </text>
+</svg>
