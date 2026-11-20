@@ -1015,11 +1015,60 @@ fn guard_command(words: &[Word]) -> bool {
     })
 }
 
+/// git's global options, before the subcommand: those that take no value, those whose value may
+/// be the next word, and those whose value can only follow `=`.
+const GIT_FLAGS: &[&str] = &[
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+    "--exec-path",
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-advice",
+    "--bare",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+];
+const GIT_VALUED: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--super-prefix",
+    "--attr-source",
+];
+const GIT_EQUALS: &[&str] = &["--exec-path", "--list-cmds"];
+
+/// Where a program's subcommand and its prose are: global options with no value, with a value
+/// that may be the next word, and with a value only after `=`; the builtins whose flags carry
+/// prose; and those flags.
+struct Grammar {
+    no_value: &'static [&'static str],
+    valued: &'static [&'static str],
+    equals: &'static [&'static str],
+    builtins: &'static [&'static str],
+    flags: &'static [&'static str],
+}
+
 /// The positions of words that are only prose: what `echo` and `printf` print, the message of
 /// `git commit`, `tag`, `merge`, `stash` and `notes`, and the title, body or notes of `gh pr`,
 /// `issue`, `release` and `gist`. The subcommand is the first word after the program's global
 /// options and their values, and it must be one of those builtins, which neither git nor gh lets
-/// an alias shadow. A word starting with `-` is never prose.
+/// an alias shadow. At an option it does not know, it cannot tell where the subcommand is, so
+/// nothing is prose. A word starting with `-` is never prose.
 fn prose_words(texts: &[&str]) -> BTreeSet<usize> {
     let program = texts
         .first()
@@ -1030,24 +1079,21 @@ fn prose_words(texts: &[&str]) -> BTreeSet<usize> {
             .filter(|index| !texts[*index].starts_with('-'))
             .collect();
     }
-    let (with_value, builtins, flags): (&[&str], &[&str], &[&str]) = match program.as_str() {
-        "git" => (
-            &[
-                "-C",
-                "-c",
-                "--git-dir",
-                "--work-tree",
-                "--namespace",
-                "--config-env",
-                "--super-prefix",
-            ],
-            &["commit", "tag", "merge", "stash", "notes"],
-            &["-m", "--message"],
-        ),
-        "gh" => (
-            &["-R", "--repo"],
-            &["pr", "issue", "release", "gist"],
-            &[
+    let grammar = match program.as_str() {
+        "git" => Grammar {
+            no_value: GIT_FLAGS,
+            valued: GIT_VALUED,
+            equals: GIT_EQUALS,
+            builtins: &["commit", "tag", "merge", "stash", "notes"],
+            flags: &["-m", "--message"],
+        },
+        // gh takes no options before its command but these.
+        "gh" => Grammar {
+            no_value: &["-h", "--help", "--version"],
+            valued: &[],
+            equals: &[],
+            builtins: &["pr", "issue", "release", "gist"],
+            flags: &[
                 "-t",
                 "--title",
                 "-b",
@@ -1056,14 +1102,27 @@ fn prose_words(texts: &[&str]) -> BTreeSet<usize> {
                 "--notes",
                 "--subject",
             ],
-        ),
+        },
         _ => return BTreeSet::new(),
+    };
+    let Grammar {
+        no_value,
+        valued,
+        equals,
+        builtins,
+        flags,
+    } = grammar;
+    let joined = |text: &str| {
+        text.split_once('=').is_some_and(|(option, _)| {
+            option.starts_with("--") && (valued.contains(&option) || equals.contains(&option))
+        })
     };
     let mut index = 1;
     let subcommand = loop {
         match texts.get(index) {
-            Some(text) if with_value.contains(text) => index += 2,
-            Some(text) if text.starts_with('-') => index += 1,
+            Some(text) if valued.contains(text) => index += 2,
+            Some(text) if no_value.contains(text) || joined(text) => index += 1,
+            Some(text) if text.starts_with('-') => return BTreeSet::new(),
             Some(text) => break *text,
             None => return BTreeSet::new(),
         }
