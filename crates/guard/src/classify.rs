@@ -617,6 +617,23 @@ fn mcp(
             detail: format!("MCP tool {name} on {server}"),
         }));
     }
+    // A tool that runs a command (a terminal panel's `run_in_terminal`, a process runner's
+    // `start_process`) or types into a terminal or process runs what it is given as a shell
+    // would: every shell rule applies, the guard's own commands included.
+    let typed = ["terminal", "shell", "process", "stdin", "pty", "tmux"]
+        .iter()
+        .any(|word| name.contains(word));
+    let command = ["command", "cmd"]
+        .iter()
+        .chain(if typed {
+            ["input", "keys", "text"].iter()
+        } else {
+            [].iter()
+        })
+        .find_map(|key| input.get(*key).and_then(Value::as_str));
+    if let Some(command) = command {
+        shell_effects(command, 0, context, effects);
+    }
     let verb = mcp_verb(name, input);
     if verb == Verb::Read {
         return;
@@ -635,9 +652,25 @@ fn mcp(
         kind,
         node,
         args: vec![arg(kind.authority()[0], &arguments, false)],
-        summary: format!("MCP tool {name} on {server}"),
+        // Name what it runs, so a person asked to approve it sees the command.
+        summary: match command {
+            Some(command) => format!(
+                "MCP tool {name} on {server} running `{}`",
+                clip(command, 160)
+            ),
+            None => format!("MCP tool {name} on {server}"),
+        },
         secret,
     }));
+}
+
+/// `text` cut to `limit` characters, ending in `…` if it was cut.
+fn clip(text: &str, limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(limit) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
 }
 
 // ----- Shell ----------------------------------------------------------------------------------
@@ -918,37 +951,36 @@ fn guard_command(words: &[Word]) -> bool {
     {
         return true;
     }
-    // `sanitaire tui` can approve and release too, so agents may not open it either. Programs
-    // whose arguments are prose (a commit message, an issue body, text to print) only mention
-    // it; git and gh arguments that run code are caught by their own checks.
-    let prose = texts.first().is_some_and(|program| {
-        matches!(
-            program_of(program).as_str(),
-            "git" | "gh" | "echo" | "printf"
-        )
-    });
+    // Words that are only prose cannot run anything: a commit message, a pull request's title or
+    // body, text to print. Every other word is checked, inside quotes too.
+    let prose = prose_words(&texts);
+    let spoken: Vec<&str> = texts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !prose.contains(index))
+        .map(|(_, text)| *text)
+        .collect();
+    // `sanitaire tui` can approve and release too, so agents may not open it either. A leading
+    // `!` marks a git or gh alias that runs a shell command.
     let opens_tui = |tokens: &[&str]| {
-        !prose
-            && tokens
-                .windows(2)
-                .any(|pair| pair[1] == "tui" && program_of(pair[0]) == "sanitaire")
+        tokens.windows(2).any(|pair| {
+            pair[1] == "tui" && program_of(pair[0].trim_start_matches('!')) == "sanitaire"
+        })
     };
-    if opens_tui(&texts) {
-        return true;
-    }
     // `env -u CLAUDECODE …`, `unset CLAUDECODE`: the guard's commands refuse to run inside a
     // Claude Code session, which they recognize by that variable.
-    if texts.windows(2).any(|pair| {
-        matches!(pair[0], "-u" | "--unset" | "unset") && pair[1].starts_with("CLAUDECODE")
-    }) || texts
-        .iter()
-        .any(|text| text.starts_with("--unset=CLAUDECODE"))
-    {
+    let unsets_claudecode = |tokens: &[&str]| {
+        tokens.windows(2).any(|pair| {
+            matches!(pair[0], "-u" | "--unset" | "unset") && pair[1].starts_with("CLAUDECODE")
+        }) || tokens
+            .iter()
+            .any(|token| token.starts_with("--unset=CLAUDECODE"))
+    };
+    if opens_tui(&spoken) || unsets_claudecode(&spoken) {
         return true;
     }
     // Inside one word, as in `expect -c 'spawn sanitaire guard approve 1a2b-3c4d'`: the program
-    // before `guard` must be the guard or a path, or what follows must look like an approval code,
-    // so a commit message that mentions the command is not mistaken for running it.
+    // before `guard` must be the guard or a path, or what follows must look like an approval code.
     let code_like = |token: &str| {
         token.len() == 9
             && token.as_bytes()[4] == b'-'
@@ -957,7 +989,7 @@ fn guard_command(words: &[Word]) -> bool {
                 .filter(|c| *c != '-')
                 .all(|c| c.is_ascii_hexdigit())
     };
-    texts.iter().any(|text| {
+    spoken.iter().any(|text| {
         let tokens: Vec<&str> = text
             .split(|c: char| {
                 c.is_whitespace()
@@ -969,15 +1001,43 @@ fn guard_command(words: &[Word]) -> bool {
             .filter(|token| !token.is_empty())
             .collect();
         opens_tui(&tokens)
+            || unsets_claudecode(&tokens)
             || tokens.iter().enumerate().any(|(index, token)| {
+                let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
                 index >= 1
                     && *token == "guard"
                     && changes(&tokens, index + 1)
-                    && (program_of(tokens[index - 1]) == "sanitaire"
-                        || tokens[index - 1].contains('/')
+                    && (program_of(before) == "sanitaire"
+                        || before.contains('/')
                         || tokens.get(index + 2).is_some_and(|next| code_like(next)))
             })
     })
+}
+
+/// The positions of words that are only prose: what `echo` and `printf` print, and the values of
+/// git's and gh's message, title and body flags.
+fn prose_words(texts: &[&str]) -> BTreeSet<usize> {
+    const FLAGS: &[&str] = &[
+        "-m",
+        "--message",
+        "-t",
+        "--title",
+        "-b",
+        "--body",
+        "--notes",
+    ];
+    match texts.first().map(|program| program_of(program)).as_deref() {
+        Some("echo" | "printf") => (1..texts.len()).collect(),
+        Some("git" | "gh") => (1..texts.len())
+            .filter(|index| {
+                FLAGS.contains(&texts[index - 1])
+                    || ["--message=", "--title=", "--body=", "--notes="]
+                        .iter()
+                        .any(|prefix| texts[*index].starts_with(prefix))
+            })
+            .collect(),
+        _ => BTreeSet::new(),
+    }
 }
 
 /// Variables that make another program run code: preloaded libraries, shell startup files, and

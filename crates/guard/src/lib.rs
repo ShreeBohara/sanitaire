@@ -18,6 +18,7 @@ pub mod install;
 pub mod net;
 pub mod ops;
 pub mod paths;
+pub mod person;
 pub mod session;
 pub mod shell;
 pub mod store;
