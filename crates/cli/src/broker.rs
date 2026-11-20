@@ -37,6 +37,14 @@ pub(crate) enum BrokerCommand {
         #[arg(long, value_name = "GRANT")]
         from: Option<String>,
     },
+    /// Exchange a delegation token for a credential (OAuth 2.0 Token Exchange, RFC 8693). Reads
+    /// the form-encoded request from standard input and prints the JSON response; exits 1 with
+    /// RFC 8693's error response if the exchange is refused. Only a person can run this.
+    Exchange {
+        /// The Claude Code session of the token's current actor.
+        #[arg(long)]
+        session: String,
+    },
     /// Revoke grants and everything derived from them, parents first, and probe each until it is
     /// shown dead. Only a person can run this.
     Revoke {
@@ -87,6 +95,7 @@ pub(crate) fn run(command: BrokerCommand) -> Result<()> {
             agent,
             from,
         } => issue(&env, credential, session, agent, from),
+        BrokerCommand::Exchange { session } => exchange(&env, &session),
         BrokerCommand::Revoke { grants } => revoke(&env, &grants),
         BrokerCommand::Verify { session, budget } => verify(&env, session.as_deref(), budget),
         BrokerCommand::Receipt(ReceiptCommand::Verify { file, key, json }) => {
@@ -183,6 +192,7 @@ fn issue(
             session,
             holder: agent,
             parent: from,
+            delegation: None,
         })
         .map_err(anyhow::Error::msg)?;
     eprintln!(
@@ -200,6 +210,27 @@ fn issue(
     );
     println!("{}", issued.secret.as_str());
     Ok(())
+}
+
+fn exchange(env: &Env, session: &str) -> Result<()> {
+    require_person("exchanging a token for a credential")?;
+    let broker = open(env)?;
+    let mut body = String::new();
+    let limit = u64::try_from(sanitaire_broker::exchange::MAX_REQUEST_BYTES + 1)?;
+    std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), limit), &mut body)
+        .context("reading the request from standard input")?;
+    let outcome = sanitaire_broker::exchange::ExchangeRequest::from_form(&body)
+        .and_then(|request| broker.exchange(session, &request));
+    match outcome {
+        Ok(response) => {
+            println!("{}", serde_json::to_string(&response)?);
+            Ok(())
+        }
+        Err(error) => {
+            println!("{}", serde_json::to_string(&error)?);
+            bail!("the exchange was refused: {error}");
+        }
+    }
 }
 
 fn print_report(report: &sanitaire_broker::CascadeReport) {

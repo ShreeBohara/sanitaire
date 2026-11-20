@@ -26,6 +26,24 @@ pub struct Agent {
     pub parent: Option<String>,
     /// Its compartment after the last hook call.
     pub compartment: Seiqr,
+    /// The authority it was delegated (§5.5 of the semantics): from you for the main
+    /// conversation, from its parent for a subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
+}
+
+/// A delegation an agent holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// The delegation token.
+    pub token: String,
+    /// When it expires, in milliseconds since the Unix epoch.
+    pub expires_ms: u64,
+    /// Every actor from the main conversation through this agent.
+    pub chain: Vec<String>,
+    /// Whether an agent was exposed, infected or quarantined when it handed this authority on.
+    #[serde(default)]
+    pub exposed: bool,
 }
 
 /// Why an agent is exposed.

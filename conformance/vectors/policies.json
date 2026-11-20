@@ -128,7 +128,7 @@
     },
     {
       "expect": {
-        "policy_hash": "sha256:96ea593cc134dbb490493aa1a5fa12d6379bb808913b3d677f37ab07b26431de",
+        "policy_hash": "sha256:6d456dab72cec604857ab10d282e2355b16276fa2119cef5b8c89c92c90f44e3",
         "result": "policy_hash"
       },
       "request": {
@@ -144,7 +144,7 @@
     },
     {
       "expect": {
-        "policy_hash": "sha256:f17f0583ec05d1f3d818cf61728e3c64103356d78dac4608ad6648abad0432f9",
+        "policy_hash": "sha256:2bea393b269a310e109642235bca2d5cc18f804351897c5ae54857cf185fd2cf",
         "result": "policy_hash"
       },
       "request": {
@@ -358,11 +358,11 @@
         "narrows": false,
         "result": "narrowing",
         "widened": [
-          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Trusted, confidentiality_ok: true, escalate: false }: Escalate -> Allow",
-          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Trusted, confidentiality_ok: true, escalate: true }: Escalate -> Allow",
-          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: true, authority: Trusted, confidentiality_ok: true, escalate: false }: Escalate -> Allow",
-          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: true, authority: Trusted, confidentiality_ok: true, escalate: true }: Escalate -> Allow",
-          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Endorsed, confidentiality_ok: true, escalate: false }: Escalate -> Allow"
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Trusted, confidentiality_ok: true, escalate: false, in_scope: true }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Trusted, confidentiality_ok: true, escalate: true, in_scope: true }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: true, authority: Trusted, confidentiality_ok: true, escalate: false, in_scope: true }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: true, authority: Trusted, confidentiality_ok: true, escalate: true, in_scope: true }: Escalate -> Allow",
+          "sanitaire:fresh-subject call_tool tool://ci/deploy with Facts { compartment: Susceptible, sensitivity: Low, refined: false, authority: Endorsed, confidentiality_ok: true, escalate: false, in_scope: true }: Escalate -> Allow"
         ]
       },
       "request": {

@@ -62,6 +62,19 @@ pub struct Hlc {
     pub node: String,
 }
 
+/// One grant of delegated authority (§5.5): an action and the resources it covers.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    /// `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+    pub action: String,
+    /// A node identifier, or a prefix followed by `*` for every node whose identifier starts with
+    /// it. `*` alone covers every resource.
+    pub resource: String,
+}
+
 /// Kind of node in the contact graph (§2.1): `principal` (a human or accountable owner — the root
 /// of trust), `agent`, `tool`, `mcp_server`, `memory` (vector stores, notes, persistence files),
 /// `repo`, `file`, `ci_cache`, `artifact`, `package`, `credential`, `grant` (OAuth grants and other
@@ -332,6 +345,34 @@ pub enum EventBody {
         observed: String,
         /// Whether the observation proves the credential no longer works.
         verified: bool,
+    },
+    /// Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`
+    /// until `expires_ms`, and ends early if any of `revocation_ids` is revoked.
+    #[schemars(title = "Delegated")]
+    Delegated {
+        /// The principal on whose behalf the agent acts.
+        principal: NodeId,
+        /// Who handed the authority on: the principal, or the previous actor.
+        delegator: NodeId,
+        /// The agent that received it.
+        actor: NodeId,
+        /// The authority it received, after every hop narrowed it.
+        grants: Vec<Grant>,
+        /// When it expires, in milliseconds since the Unix epoch.
+        expires_ms: u64,
+        /// How many more times the agent may hand it on.
+        depth_left: u32,
+        /// Revocation identifiers of the delegation token's blocks, in hex, the agent's own last.
+        revocation_ids: Vec<String>,
+    },
+    /// A delegation block was revoked (§8.4): every token that contains it is refused, and every
+    /// agent whose authority came through it loses that authority.
+    #[schemars(title = "DelegationRevoked")]
+    DelegationRevoked {
+        /// The block's revocation identifier, in hex.
+        revocation_id: String,
+        /// Why it was revoked.
+        reason: String,
     },
     /// A quarantined node was released after meeting the release criteria (§9).
     #[schemars(title = "Released")]

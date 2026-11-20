@@ -20,7 +20,9 @@ namespace Sanitaire {
     // Whether every argument's confidentiality is accepted by the sink.
     confidentiality_ok: Bool,
     // Whether the sink escalates untrusted authority for clean subjects.
-    escalate: Bool
+    escalate: Bool,
+    // Whether the action is within the authority delegated to the subject.
+    in_scope: Bool
   };
 
   action call_tool appliesTo { principal: [Agent], resource: [Tool], context: Facts };

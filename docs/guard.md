@@ -36,7 +36,7 @@ subagent) that made it becomes exposed:
 | Clones and downloads | `git clone`, `gh repo clone`, `curl -o`; files under them are untrusted when read later |
 | MCP servers | Every MCP tool's result, unless the server is listed in `trusted_mcp_servers` |
 | Untrusted files | Paths in `untrusted_paths`; files an exposed session wrote, in this or any later session |
-| Other agents | A subagent's report to its parent; a parent's task to a subagent |
+| Other agents | A subagent's report to its parent; a parent's task to a subagent, whose delegation token says whether the parent was exposed ([delegation](/docs/authority#delegation-and-token-exchange)) |
 
 **Sinks** act on the world. An exposed session's call to one is held for approval:
 

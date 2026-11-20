@@ -10,6 +10,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
 libfuzzer-sys = "0.4.13"
 sanitaire-kernel = { path = "../crates/kernel" }
 sanitaire-schema = { path = "../crates/schema" }
@@ -29,6 +30,13 @@ bench = false
 [[bin]]
 name = "verify_token"
 path = "fuzz_targets/verify_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_delegation"
+path = "fuzz_targets/verify_delegation.rs"
 test = false
 doc = false
 bench = false

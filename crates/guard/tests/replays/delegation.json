@@ -1,0 +1,114 @@
+{
+  "description": "Authority follows delegation. The session starts with your delegation to the conversation; each subagent gets a hop from its parent, which the guard's kernel co-signs with the parent's compartment. A subagent started after the conversation read a web page holds a token that says so. After /clear the old delegations are revoked with the context that held them, every agent gets a fresh one, and credentials work again.",
+  "permission_mode": "dontAsk",
+  "steps": [
+    {
+      "event": "SessionStart",
+      "source": "startup",
+      "chain": [
+        "main"
+      ],
+      "delegation_exposed": false
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Agent",
+      "id": "t1",
+      "input": {
+        "subagent_type": "Explore",
+        "prompt": "look around"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "SubagentStart",
+      "agent": "e1",
+      "agent_type": "Explore",
+      "compartment": "susceptible",
+      "chain": [
+        "main",
+        "e1"
+      ],
+      "delegation_exposed": false
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "WebFetch",
+      "id": "t2",
+      "input": {
+        "url": "https://example.org/post",
+        "prompt": "summarize"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "PostToolUse",
+      "tool": "WebFetch",
+      "id": "t2",
+      "input": {
+        "url": "https://example.org/post",
+        "prompt": "summarize"
+      },
+      "compartment": "exposed"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Agent",
+      "id": "t3",
+      "input": {
+        "subagent_type": "researcher",
+        "prompt": "dig deeper"
+      },
+      "expect": "continue"
+    },
+    {
+      "event": "SubagentStart",
+      "agent": "r2",
+      "agent_type": "researcher",
+      "compartment": "exposed",
+      "chain": [
+        "main",
+        "r2"
+      ],
+      "delegation_exposed": true,
+      "note": "the hop carries the conversation's exposure"
+    },
+    {
+      "event": "SessionStart",
+      "source": "clear",
+      "compartment": "recovered",
+      "chain": [
+        "main"
+      ],
+      "delegation_exposed": false,
+      "note": "a fresh delegation for the cleared context"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t4",
+      "input": {
+        "command": "cat ~/.aws/credentials"
+      },
+      "expect": "continue",
+      "compartment": "recovered"
+    },
+    {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "id": "t5",
+      "agent": "e1",
+      "agent_type": "Explore",
+      "input": {
+        "command": "git push origin main"
+      },
+      "expect": "continue",
+      "chain": [
+        "main",
+        "e1"
+      ],
+      "delegation_exposed": false,
+      "note": "re-delegated from the fresh conversation"
+    }
+  ]
+}

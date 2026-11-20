@@ -8,6 +8,25 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class ActorClaim(BaseModel):
+    """
+    An actor claim as RFC 8693 defines it (§5.5): `sub` names an actor and `act` the actor before
+    it. The outermost claim is the current actor; nested ones are the history of the delegation.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    act: ActorClaim | None = None
+    """
+    The actor that delegated to it, if any.
+    """
+    sub: str
+    """
+    The actor.
+    """
+
+
 class ReleaseOp(BaseModel):
     """
     Release a quarantined node (§9).
@@ -192,6 +211,57 @@ class VerifyTokenOp(BaseModel):
     token: str
     """
     The token, as base64url.
+    """
+
+
+class VerifyDelegationOp(BaseModel):
+    """
+    Verify a delegation token and return the facts it carries (§5.5).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["verify_delegation"]
+    token: str
+    """
+    The token, as base64url.
+    """
+
+
+class AcceptDelegationOp(BaseModel):
+    """
+    Accept a delegation token from another kernel (§5.5): record the `delegates` edge into the
+    current actor, carrying the exposure the chain reports, and bound the actor's authority by
+    the token.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["accept_delegation"]
+    token: str
+    """
+    The token, as base64url.
+    """
+
+
+class RevokeDelegationOp(BaseModel):
+    """
+    Revoke a delegation block (§8.4): every token that contains it is refused from now on.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["revoke_delegation"]
+    reason: str
+    """
+    Why it is revoked.
+    """
+    revocation_id: str
+    """
+    The block's revocation identifier, in hex.
     """
 
 
@@ -431,6 +501,26 @@ class RevocationProbed(BaseModel):
     """
 
 
+class DelegationRevoked(BaseModel):
+    """
+    A delegation block was revoked (§8.4): every token that contains it is refused, and every
+    agent whose authority came through it loses that authority.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    reason: str
+    """
+    Why it was revoked.
+    """
+    revocation_id: str
+    """
+    The block's revocation identifier, in hex.
+    """
+    type: Literal["delegation_revoked"]
+
+
 class Released(BaseModel):
     """
     A quarantined node was released after meeting the release criteria (§9).
@@ -463,6 +553,25 @@ class GateAction(StrEnum):
     call_tool = "call_tool"
     request_credential = "request_credential"
     mint_credential = "mint_credential"
+
+
+class Grant(BaseModel):
+    """
+    One grant of delegated authority (§5.5): an action and the resources it covers.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    action: str
+    """
+    `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+    """
+    resource: str
+    """
+    A node identifier, or a prefix followed by `*` for every node whose identifier starts with
+    it. `*` alone covers every resource.
+    """
 
 
 class Hlc(BaseModel):
@@ -528,6 +637,12 @@ class KernelConfig(BaseModel):
     """
     Extra Cedar policies. They are evaluated together with the baseline sink rule, whose `forbid`
     policies always win, so extra policies can only narrow what the baseline permits (§6.6).
+    """
+    trust_domains: dict[str, list[str]] | None = None
+    """
+    Token public keys, in hex, of the kernels that may co-sign delegation hops for each SPIFFE
+    trust domain (§5.5). A hop whose delegator belongs to a listed trust domain counts only if
+    one of that domain's keys signed it; any other hop needs a trusted kernel's key.
     """
     trusted_kernels: list[str] | None = []
     """
@@ -735,6 +850,71 @@ class ContainOp(BaseModel):
     """
 
 
+class MintDelegationOp(BaseModel):
+    """
+    Delegate a principal's authority to an agent, and mint the delegation token that carries
+    it (§5.5). Records a `delegates` edge from the principal.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    actor: str
+    """
+    The agent receiving it.
+    """
+    grants: list[Grant]
+    """
+    What the agent may do; at least one grant.
+    """
+    max_depth: Annotated[int, Field(ge=0)]
+    """
+    How many times the authority may be handed on after this.
+    """
+    op: Literal["mint_delegation"]
+    principal: str
+    """
+    The principal delegating its authority.
+    """
+    ttl_ms: Annotated[int, Field(ge=0)]
+    """
+    How long the delegation lasts, in milliseconds.
+    """
+
+
+class DelegateOp(BaseModel):
+    """
+    Hand the authority a delegation token carries on to another agent, optionally narrowing it
+    (§5.5). The token's current actor is the delegator. Records a `delegates` edge and appends
+    a hop co-signed with the delegator's compartment.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    grants: Annotated[list[Grant] | None, Field(validate_default=True)] = []
+    """
+    Narrower grants. Empty keeps the delegator's authority as it is.
+    """
+    max_depth: Annotated[int | None, Field(ge=0)] = None
+    """
+    A lower limit on further delegation.
+    """
+    op: Literal["delegate"]
+    to: str
+    """
+    The agent receiving the authority.
+    """
+    token: str
+    """
+    The delegator's token.
+    """
+    ttl_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    A shorter lifetime, in milliseconds.
+    """
+
+
 class EvaluationResult(BaseModel):
     """
     What the gate would decide. Nothing was recorded.
@@ -823,6 +1003,36 @@ class Checkpoint(BaseModel):
     signature: str
     """
     Signature over `entry_hash`, in hex.
+    """
+
+
+class DelegationHop(BaseModel):
+    """
+    One hop of a delegation chain, co-signed by the kernel that saw it happen (§5.5).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    actor: str
+    """
+    The actor that received it.
+    """
+    compartment: Seiqr
+    """
+    The delegator's compartment at the hop, as the co-signing kernel knew it.
+    """
+    delegator: str
+    """
+    The actor that handed its authority on.
+    """
+    hlc: Hlc
+    """
+    The co-signing kernel's causal time at the hop.
+    """
+    signer: str
+    """
+    Token public key, in hex, of the kernel that co-signed the hop.
     """
 
 
@@ -967,6 +1177,46 @@ class ContainmentAction(BaseModel):
     Node being contained.
     """
     type: Literal["containment_action"]
+
+
+class Delegated(BaseModel):
+    """
+    Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`
+    until `expires_ms`, and ends early if any of `revocation_ids` is revoked.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    actor: str
+    """
+    The agent that received it.
+    """
+    delegator: str
+    """
+    Who handed the authority on: the principal, or the previous actor.
+    """
+    depth_left: Annotated[int, Field(ge=0)]
+    """
+    How many more times the agent may hand it on.
+    """
+    expires_ms: Annotated[int, Field(ge=0)]
+    """
+    When it expires, in milliseconds since the Unix epoch.
+    """
+    grants: list[Grant]
+    """
+    The authority it received, after every hop narrowed it.
+    """
+    principal: str
+    """
+    The principal on whose behalf the agent acts.
+    """
+    revocation_ids: list[str]
+    """
+    Revocation identifiers of the delegation token's blocks, in hex, the agent's own last.
+    """
+    type: Literal["delegated"]
 
 
 class ExposedNode(BaseModel):
@@ -1280,6 +1530,65 @@ class Argument(BaseModel):
     """
 
 
+class DelegationFacts(BaseModel):
+    """
+    Facts a delegation token carries, after verification (§5.5).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    act: ActorClaim
+    """
+    The chain as an RFC 8693 `act` claim, the current actor outermost.
+    """
+    actor: str
+    """
+    The current actor, the only one whose authority a decision uses.
+    """
+    chain: list[str]
+    """
+    Every actor, from the one the principal delegated to through the current one.
+    """
+    depth_left: Annotated[int, Field(ge=0)]
+    """
+    How many more times the current actor may hand the authority on.
+    """
+    expires_ms: Annotated[int, Field(ge=0)]
+    """
+    When the delegation expires, in milliseconds since the Unix epoch: the earliest expiry any
+    block set.
+    """
+    exposed: bool
+    """
+    Whether any delegator in the chain was exposed, infected or quarantined when it delegated.
+    """
+    grants: list[Grant]
+    """
+    The authority left after every hop narrowed it.
+    """
+    hops: list[DelegationHop]
+    """
+    The hops after the first actor, in order.
+    """
+    issued: Hlc
+    """
+    The minting kernel's causal time.
+    """
+    issuer: str
+    """
+    Token public key, in hex, of the kernel that minted the token.
+    """
+    principal: str
+    """
+    The principal on whose behalf every actor acts: RFC 8693's `sub`.
+    """
+    revocation_ids: list[str]
+    """
+    Revocation identifiers, one per block, in hex.
+    """
+
+
 class EdgeRecorded(BaseModel):
     """
     Data flowed along an edge, carrying a label (§2.2).
@@ -1355,6 +1664,8 @@ type EventBody = (
     | ContainmentAction
     | RevocationRequested
     | RevocationProbed
+    | Delegated
+    | DelegationRevoked
     | Released
 )
 """
@@ -1422,6 +1733,21 @@ class EvaluateOp(BaseModel):
     """
     The request.
     """
+
+
+class DelegationFactsResult(BaseModel):
+    """
+    The facts a verified delegation token carries.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    facts: DelegationFacts
+    """
+    The facts.
+    """
+    result: Literal["delegation_facts"]
 
 
 class Event(BaseModel):
@@ -1528,6 +1854,11 @@ type ApiRequest = (
     | CheckPoliciesOp
     | MintTokenOp
     | VerifyTokenOp
+    | MintDelegationOp
+    | DelegateOp
+    | VerifyDelegationOp
+    | AcceptDelegationOp
+    | RevokeDelegationOp
     | InfoOp
 )
 """
@@ -1592,6 +1923,29 @@ class LogResult(BaseModel):
     result: Literal["log"]
 
 
+class DelegationResult(BaseModel):
+    """
+    A delegation token, the facts it carries, and the events that recorded it.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    events: list[Event]
+    """
+    The events the delegation emitted.
+    """
+    facts: DelegationFacts
+    """
+    The facts it carries.
+    """
+    result: Literal["delegation"]
+    token: str
+    """
+    The token, as base64url.
+    """
+
+
 type ApiResponse = (
     EventsResult
     | DecisionResult
@@ -1607,6 +1961,8 @@ type ApiResponse = (
     | NarrowingResult
     | TokenResult
     | TokenFactsResult
+    | DelegationResult
+    | DelegationFactsResult
     | InfoResult
     | ErrorResult
 )
@@ -1651,3 +2007,6 @@ class SchemaBundle(BaseModel):
     """
     A kernel API response.
     """
+
+
+ActorClaim.model_rebuild()

@@ -62,6 +62,12 @@ struct Step {
     /// Text the reason or notice must contain.
     #[serde(default)]
     contains: Option<String>,
+    /// The acting agent's delegation chain after the step: `main`, then subagent ids.
+    #[serde(default)]
+    chain: Option<Vec<String>>,
+    /// Whether the acting agent's delegation says an exposed agent handed it on.
+    #[serde(default)]
+    delegation_exposed: Option<bool>,
 }
 
 const SESSION: &str = "0b7f3c2e-replay";
@@ -216,6 +222,41 @@ fn run(path: &Path) {
                 "{label}: {message:?} lacks {text:?}"
             );
         }
+        if step.chain.is_some() || step.delegation_exposed.is_some() {
+            let state: State = sandbox
+                .env
+                .store()
+                .peek(session)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: no session"));
+            let main = engine::main_agent(session);
+            let node = match &step.agent {
+                Some(agent) => format!("{main}/{agent}"),
+                None => main.clone(),
+            };
+            let held = state
+                .agents
+                .get(&node)
+                .and_then(|agent| agent.delegation.clone())
+                .unwrap_or_else(|| panic!("{label}: {node} holds no delegation"));
+            if let Some(expected) = &step.chain {
+                let chain: Vec<String> = held
+                    .chain
+                    .iter()
+                    .map(|actor| {
+                        if *actor == main {
+                            "main".to_owned()
+                        } else {
+                            actor.trim_start_matches(&format!("{main}/")).to_owned()
+                        }
+                    })
+                    .collect();
+                assert_eq!(&chain, expected, "{label}");
+            }
+            if let Some(expected) = step.delegation_exposed {
+                assert_eq!(held.exposed, expected, "{label}");
+            }
+        }
         if let Some(expected) = &step.compartment {
             let state: State = sandbox
                 .env
@@ -314,4 +355,52 @@ fn a_blocked_call_records_no_allowed_decision() {
         ["Deny credential://env/GITHUB_TOKEN"],
         "{verdicts:?}"
     );
+}
+
+#[test]
+fn a_renewed_delegation_is_handed_on_to_subagents() {
+    let mut sandbox = Sandbox::new();
+    let hook = |env: &Env, event: &str, fields: Value| {
+        let mut payload = json!({
+            "session_id": SESSION,
+            "hook_event_name": event,
+            "cwd": sandbox.project,
+            "permission_mode": "dontAsk",
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let rendered = sanitaire_guard::run_hook(&payload.to_string(), env);
+        assert_eq!(rendered.exit_code, 0, "{rendered:?}");
+    };
+    hook(&sandbox.env, "SessionStart", json!({ "source": "startup" }));
+    hook(
+        &sandbox.env,
+        "SubagentStart",
+        json!({ "agent_id": "s1", "agent_type": "Explore" }),
+    );
+    let main = engine::main_agent(SESSION);
+    let subagent = format!("{main}/s1");
+    let held = |env: &Env| {
+        let state: State = env.store().peek(SESSION).unwrap().unwrap();
+        let token = |node: &str| state.agents[node].delegation.clone().unwrap();
+        (token(&main), token(&subagent))
+    };
+    let (main_before, sub_before) = held(&sandbox.env);
+    // Half an hour before the main conversation's delegation expires, the next hook renews it,
+    // and the subagent gets a hop from the new one.
+    sandbox.env.now_ms = main_before.expires_ms - 30 * 60 * 1000;
+    hook(
+        &sandbox.env,
+        "SubagentStart",
+        json!({ "agent_id": "s2", "agent_type": "Plan" }),
+    );
+    let (main_after, sub_after) = held(&sandbox.env);
+    assert_ne!(main_after.token, main_before.token);
+    assert_ne!(sub_after.token, sub_before.token);
+    assert_eq!(sub_after.chain, vec![main.clone(), subagent.clone()]);
+    let report = ops::report(&sandbox.env, SESSION).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(report.degraded.is_none(), "{:?}", report.degraded);
 }

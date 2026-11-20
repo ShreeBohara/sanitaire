@@ -4,21 +4,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::SigningKey;
 use sanitaire_schema::{
-    ApiRequest, ApiResponse, Argument, Checkpoint, Confidentiality, EdgeKind, Endorsement,
-    ErrorCode, Event, EventBody, EventId, ExposedNode, GateAction, GateRequest, Hlc, Integrity,
-    KernelConfig, KernelInfo, Label, LogEntry, NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity,
-    SinkProfile, SpecVersion, TokenFacts, Verdict,
+    ApiRequest, ApiResponse, Argument, Checkpoint, Confidentiality, DelegationFacts, EdgeKind,
+    Endorsement, ErrorCode, Event, EventBody, EventId, ExposedNode, GateAction, GateRequest, Grant,
+    Hlc, Integrity, KernelConfig, KernelInfo, Label, LogEntry, NodeId, NodeKind, Outcome, Rung,
+    Seiqr, Sensitivity, SinkProfile, SpecVersion, TokenFacts, Verdict,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     KernelError,
     clock::HybridClock,
+    delegation::{self, Trust},
     evidence::{self, EvidenceLog},
     gate::{self, Facts, PolicyEngine, SinkType},
     graph::{Graph, Ix},
     label::{self, Endorsements, Standing},
-    token,
+    spiffe, token,
 };
 
 /// Backend recorded on revocations the kernel requests before a broker is attached (Phase 4).
@@ -48,6 +50,15 @@ pub struct Evaluation {
     pub reasons: Vec<String>,
 }
 
+/// The authority delegated to an agent (§5.5): the grants of its latest delegation, until it
+/// expires or any block of its token is revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Authority {
+    grants: Vec<Grant>,
+    expires_ms: u64,
+    revocation_ids: Vec<String>,
+}
+
 /// Everything [`Kernel::decide`] needs, computed by the pure part of the gate.
 struct Assessment {
     subject: Ix,
@@ -72,6 +83,11 @@ pub struct Kernel {
     snapshot_key: [u8; 32],
     token_key: biscuit_auth::KeyPair,
     trusted_kernels: Vec<biscuit_auth::PublicKey>,
+    /// Keys allowed to co-sign delegation hops for each SPIFFE trust domain (§5.5).
+    trust_domains: BTreeMap<String, Vec<biscuit_auth::PublicKey>>,
+    /// Derives the key pair that signs each delegation block's successor, so tokens are
+    /// reproducible from the key seed.
+    delegation_seed: [u8; 32],
     graph: Graph,
     sinks: BTreeMap<NodeId, SinkProfile>,
     policy: PolicyEngine,
@@ -80,6 +96,10 @@ pub struct Kernel {
     holdings: BTreeMap<NodeId, BTreeSet<NodeId>>,
     /// Credentials whose revocation the kernel has requested.
     revoked: BTreeSet<NodeId>,
+    /// Authority delegated to each agent (§5.5).
+    authority: BTreeMap<NodeId, Authority>,
+    /// Delegation blocks revoked here, by revocation identifier (§8.4).
+    revoked_delegations: BTreeSet<String>,
     log: EvidenceLog,
 }
 
@@ -129,6 +149,20 @@ impl Kernel {
             .iter()
             .map(|key| token::parse_public_key(key))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut trust_domains = BTreeMap::new();
+        for (domain, keys) in &config.trust_domains {
+            let probe = format!("spiffe://{domain}");
+            if !matches!(spiffe::parse(&probe), Ok(Some(id)) if id.path.is_empty()) {
+                return Err(KernelError::InvalidRequest(format!(
+                    "{domain} is not a SPIFFE trust domain"
+                )));
+            }
+            let keys = keys
+                .iter()
+                .map(|key| token::parse_public_key(key))
+                .collect::<Result<Vec<_>, _>>()?;
+            trust_domains.insert(domain.clone(), keys);
+        }
         let policy = if validated == Some(Self::policy_key(&config.policies).as_str()) {
             PolicyEngine::unvalidated(&config.policies)?
         } else {
@@ -140,12 +174,16 @@ impl Kernel {
             snapshot_key: evidence::derive_seed(&master, "snapshot"),
             token_key: token::keypair_from_seed(&evidence::derive_seed(&master, "token"))?,
             trusted_kernels,
+            trust_domains,
+            delegation_seed: evidence::derive_seed(&master, "delegation"),
             graph: Graph::new(),
             sinks: BTreeMap::new(),
             policy,
             endorsements: Endorsements::default(),
             holdings: BTreeMap::new(),
             revoked: BTreeSet::new(),
+            authority: BTreeMap::new(),
+            revoked_delegations: BTreeSet::new(),
             log: EvidenceLog::default(),
             kernel: config.kernel,
             episode: config.episode,
@@ -281,6 +319,8 @@ impl Kernel {
             endorsements: &self.endorsements,
             holdings: &self.holdings,
             revoked: &self.revoked,
+            authority: &self.authority,
+            revoked_delegations: &self.revoked_delegations,
         };
         let mut snapshot = Snapshot {
             format: SNAPSHOT_FORMAT,
@@ -373,6 +413,26 @@ impl Kernel {
                 }
             }
             EventBody::ContainmentAction { .. } => {}
+            EventBody::Delegated {
+                actor,
+                grants,
+                expires_ms,
+                revocation_ids,
+                ..
+            } => {
+                self.graph.require(actor)?;
+                self.authority.insert(
+                    actor.clone(),
+                    Authority {
+                        grants: grants.clone(),
+                        expires_ms: *expires_ms,
+                        revocation_ids: revocation_ids.clone(),
+                    },
+                );
+            }
+            EventBody::DelegationRevoked { revocation_id, .. } => {
+                self.revoked_delegations.insert(revocation_id.clone());
+            }
         }
         Ok(())
     }
@@ -518,6 +578,51 @@ impl Kernel {
             ApiRequest::VerifyToken { token } => ApiResponse::TokenFacts {
                 facts: self.verify_token(&token)?,
             },
+            ApiRequest::MintDelegation {
+                principal,
+                actor,
+                grants,
+                ttl_ms,
+                max_depth,
+            } => {
+                let (token, facts, events) =
+                    self.mint_delegation(&principal, &actor, grants, ttl_ms, max_depth)?;
+                ApiResponse::Delegation {
+                    token,
+                    facts,
+                    events,
+                }
+            }
+            ApiRequest::Delegate {
+                token,
+                to,
+                grants,
+                ttl_ms,
+                max_depth,
+            } => {
+                let (token, facts, events) =
+                    self.delegate(&token, &to, &grants, ttl_ms, max_depth)?;
+                ApiResponse::Delegation {
+                    token,
+                    facts,
+                    events,
+                }
+            }
+            ApiRequest::VerifyDelegation { token } => ApiResponse::DelegationFacts {
+                facts: self.verify_delegation(&token)?,
+            },
+            ApiRequest::AcceptDelegation { token } => {
+                let (facts, events) = self.accept_delegation(&token)?;
+                ApiResponse::Delegation {
+                    token,
+                    facts,
+                    events,
+                }
+            }
+            ApiRequest::RevokeDelegation {
+                revocation_id,
+                reason,
+            } => events(self.revoke_delegation(&revocation_id, reason)?),
             ApiRequest::Info => ApiResponse::Info { info: self.info()? },
         })
     }
@@ -535,6 +640,12 @@ impl Kernel {
         sensitivity: Option<Sensitivity>,
         criticality: Option<u32>,
     ) -> Result<Vec<Event>, KernelError> {
+        if node.0.is_empty() {
+            return Err(KernelError::InvalidRequest(
+                "a node identifier must not be empty".to_owned(),
+            ));
+        }
+        spiffe::parse(&node.0).map_err(KernelError::InvalidRequest)?;
         self.graph
             .add_node(node.clone(), kind, sensitivity, criticality)?;
         Ok(vec![self.emit(EventBody::NodeRegistered {
@@ -750,6 +861,7 @@ impl Kernel {
                 .values()
                 .all(|argument| argument.label.confidentiality <= profile.accepts),
             escalate: profile.escalate,
+            in_scope: self.in_scope(&request.subject, request.action, &request.resource, now),
         };
         let ruling =
             self.policy
@@ -851,6 +963,18 @@ impl Kernel {
                 evidence,
             )?);
             events.extend(self.fence(ix)?);
+            // The authority delegated to the quarantined node ends, and with it everything it
+            // handed on: every token containing its block is refused (§8.4).
+            let own = self
+                .authority
+                .get(target)
+                .and_then(|authority| authority.revocation_ids.last().cloned());
+            if let Some(own) = own
+                && !self.revoked_delegations.contains(&own)
+            {
+                events
+                    .extend(self.revoke_delegation(&own, format!("{} was quarantined", target.0))?);
+            }
         }
         Ok(events)
     }
@@ -973,6 +1097,195 @@ impl Kernel {
         Ok(vec![released, changed])
     }
 
+    /// Delegates `principal`'s authority to `actor` and mints the token that carries it (§5.5).
+    /// Records a `delegates` edge from the principal and the delegation itself.
+    ///
+    /// # Errors
+    /// Fails if the principal or actor is unknown or of the wrong kind, a grant or limit is
+    /// invalid, or the token cannot be built.
+    pub fn mint_delegation(
+        &mut self,
+        principal: &NodeId,
+        actor: &NodeId,
+        grants: Vec<Grant>,
+        ttl_ms: u64,
+        max_depth: u32,
+    ) -> Result<(String, DelegationFacts, Vec<Event>), KernelError> {
+        self.require_kind(principal, NodeKind::Principal)?;
+        self.require_kind(actor, NodeKind::Agent)?;
+        check_ttl(ttl_ms)?;
+        let mut clock = self.clock.clone();
+        let issued = clock.tick();
+        let expires_ms = issued.wall_ms.saturating_add(ttl_ms);
+        let next = self.next_key(&[b"mint", principal.0.as_bytes(), actor.0.as_bytes()])?;
+        let token = delegation::mint(
+            &self.token_key,
+            &next,
+            &delegation::Root {
+                principal,
+                actor,
+                grants: &grants,
+                issued: &issued,
+                expires_ms,
+                max_depth,
+            },
+        )?;
+        let facts = self.with_trust(|trust, revoked| {
+            delegation::verify(&token, trust, issued.wall_ms, revoked)
+        })?;
+        self.clock = clock;
+        let events = self.record_delegation(principal, &facts, label::bottom())?;
+        Ok((token, facts, events))
+    }
+
+    /// Hands the authority `token` carries from its current actor on to `to`, narrowed by
+    /// `grants` (empty keeps it), `ttl_ms` and `max_depth` (§5.5). The hop is co-signed with the
+    /// delegator's compartment as this kernel knows it, and a `delegates` edge is recorded, so a
+    /// delegator's exposure reaches the delegate both in this graph and in the token.
+    ///
+    /// # Errors
+    /// Fails if the token does not verify, its current actor or `to` is not a registered agent,
+    /// the delegator is quarantined, its delegation allows no further hops, or a narrowing is
+    /// invalid.
+    pub fn delegate(
+        &mut self,
+        token: &str,
+        to: &NodeId,
+        grants: &[Grant],
+        ttl_ms: Option<u64>,
+        max_depth: Option<u32>,
+    ) -> Result<(String, DelegationFacts, Vec<Event>), KernelError> {
+        self.require_kind(to, NodeKind::Agent)?;
+        let now = self.clock.clone().tick();
+        let parent = self
+            .with_trust(|trust, revoked| delegation::verify(token, trust, now.wall_ms, revoked))?;
+        let delegator = self.require_kind(&parent.actor, NodeKind::Agent)?;
+        let compartment = self.graph.node(delegator).compartment;
+        if compartment == Seiqr::Quarantined {
+            return Err(KernelError::Policy(format!(
+                "{} is quarantined and may not hand authority on",
+                parent.actor.0
+            )));
+        }
+        if let Some(ttl_ms) = ttl_ms {
+            check_ttl(ttl_ms)?;
+        }
+        let mut clock = self.clock.clone();
+        let latest = parent.hops.last().map_or(&parent.issued, |hop| &hop.hlc);
+        clock.observe(latest)?;
+        let hlc = clock.tick();
+        let next = self.next_key(&[b"delegate", token.as_bytes(), to.0.as_bytes()])?;
+        let (token, facts) = self.with_trust(|trust, revoked| {
+            delegation::delegate(
+                token,
+                trust,
+                hlc.wall_ms,
+                revoked,
+                &self.token_key,
+                next,
+                &delegation::Hop {
+                    actor: to,
+                    hlc: &hlc,
+                    compartment,
+                    grants,
+                    expires_ms: ttl_ms.map(|ttl_ms| hlc.wall_ms.saturating_add(ttl_ms)),
+                    max_depth,
+                },
+            )
+        })?;
+        self.clock = clock;
+        let events = self.record_delegation(&parent.actor, &facts, label::bottom())?;
+        Ok((token, facts, events))
+    }
+
+    /// Verifies a delegation token minted here or by a trusted kernel, and merges its latest
+    /// timestamp into the local clock (a receive, §2.3). Records nothing.
+    ///
+    /// # Errors
+    /// Fails if the token does not verify now.
+    pub fn verify_delegation(&mut self, token: &str) -> Result<DelegationFacts, KernelError> {
+        let now = self.clock.clone().tick();
+        let facts = self
+            .with_trust(|trust, revoked| delegation::verify(token, trust, now.wall_ms, revoked))?;
+        self.clock.observe(latest_hlc(&facts))?;
+        Ok(facts)
+    }
+
+    /// Accepts a delegation token another kernel issued (§5.5). The current actor must be a
+    /// registered agent; its delegator is registered if this kernel has not seen it. The
+    /// `delegates` edge into the actor carries an untrusted label when the chain reports exposure,
+    /// so the actor is exposed here too (T1), and the actor's authority is bounded by the token.
+    ///
+    /// # Errors
+    /// Fails if the token does not verify or its current actor is not a registered agent.
+    pub fn accept_delegation(
+        &mut self,
+        token: &str,
+    ) -> Result<(DelegationFacts, Vec<Event>), KernelError> {
+        let now = self.clock.clone().tick();
+        let facts = self
+            .with_trust(|trust, revoked| delegation::verify(token, trust, now.wall_ms, revoked))?;
+        self.require_kind(&facts.actor, NodeKind::Agent)?;
+        let mut clock = self.clock.clone();
+        clock.observe(latest_hlc(&facts))?;
+        self.clock = clock;
+        let delegator = facts
+            .hops
+            .last()
+            .map_or(&facts.principal, |hop| &hop.delegator)
+            .clone();
+        let mut events = Vec::new();
+        if self.graph.index_of(&delegator).is_none() {
+            let kind = if facts.hops.is_empty() {
+                NodeKind::Principal
+            } else {
+                NodeKind::Agent
+            };
+            events.extend(self.register_node(delegator.clone(), kind, None, None)?);
+        }
+        let label = if facts.exposed {
+            Label {
+                integrity: Integrity::Untrusted,
+                ..label::bottom()
+            }
+        } else {
+            label::bottom()
+        };
+        events.extend(self.record_delegation(&delegator, &facts, label)?);
+        Ok((facts, events))
+    }
+
+    /// Revokes a delegation block (§8.4): every token containing it is refused from now on, and
+    /// every agent whose authority came through it loses that authority. Revoking a block twice
+    /// records nothing new.
+    ///
+    /// # Errors
+    /// Fails if the identifier is not lowercase hex.
+    pub fn revoke_delegation(
+        &mut self,
+        revocation_id: &str,
+        reason: String,
+    ) -> Result<Vec<Event>, KernelError> {
+        if revocation_id.is_empty()
+            || revocation_id.len() > 256
+            || !revocation_id.len().is_multiple_of(2)
+            || !revocation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(KernelError::InvalidRequest(
+                "a revocation identifier is lowercase hex".to_owned(),
+            ));
+        }
+        if !self.revoked_delegations.insert(revocation_id.to_owned()) {
+            return Ok(Vec::new());
+        }
+        Ok(vec![self.emit(EventBody::DelegationRevoked {
+            revocation_id: revocation_id.to_owned(),
+            reason,
+        })?])
+    }
+
     // ----- Queries ----------------------------------------------------------------------------
 
     /// A node's compartment.
@@ -1011,6 +1324,7 @@ impl Kernel {
         tools: &[NodeId],
     ) -> Result<Vec<NodeId>, KernelError> {
         let compartment = self.graph.node(self.graph.require(subject)?).compartment;
+        let now = self.clock.clone().tick();
         let mut visible = Vec::new();
         for tool in tools {
             let profile = self.profile(tool, self.graph.index_of(tool));
@@ -1021,6 +1335,7 @@ impl Kernel {
                 authority: Standing::Trusted,
                 confidentiality_ok: true,
                 escalate: profile.escalate,
+                in_scope: self.in_scope(subject, GateAction::CallTool, tool, &now),
             };
             if self
                 .policy
@@ -1317,6 +1632,94 @@ impl Kernel {
         Ok(events)
     }
 
+    /// The node's index, if it is registered with `kind`.
+    fn require_kind(&self, node: &NodeId, kind: NodeKind) -> Result<Ix, KernelError> {
+        let ix = self.graph.require(node)?;
+        if self.graph.node(ix).kind != kind {
+            return Err(KernelError::InvalidRequest(format!(
+                "{} is not a {}",
+                node.0,
+                match kind {
+                    NodeKind::Principal => "principal",
+                    _ => "registered agent",
+                }
+            )));
+        }
+        Ok(ix)
+    }
+
+    /// Runs `f` with the keys this kernel trusts for delegations and the blocks it has revoked.
+    fn with_trust<T>(
+        &self,
+        f: impl FnOnce(&Trust<'_>, &BTreeSet<String>) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        let mut kernels = vec![self.token_key.public()];
+        kernels.extend(self.trusted_kernels.iter().copied());
+        let trust = Trust {
+            roots: &kernels,
+            kernels: &kernels,
+            domains: &self.trust_domains,
+        };
+        f(&trust, &self.revoked_delegations)
+    }
+
+    /// The key pair that signs the next block of a delegation token, derived from the key seed,
+    /// the episode, the next log position and `parts`, so the same history yields the same token.
+    fn next_key(&self, parts: &[&[u8]]) -> Result<biscuit_auth::KeyPair, KernelError> {
+        let mut hash = Sha256::new();
+        hash.update(self.delegation_seed);
+        hash.update(self.episode.as_bytes());
+        hash.update(self.log.next_seq().to_be_bytes());
+        for part in parts {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        token::keypair_from_seed(&hash.finalize().into())
+    }
+
+    /// Records a delegation the kernel minted, handed on or accepted: the `delegates` edge from
+    /// `delegator` with `label`, then the `delegated` event, and bounds the actor's authority.
+    fn record_delegation(
+        &mut self,
+        delegator: &NodeId,
+        facts: &DelegationFacts,
+        label: Label,
+    ) -> Result<Vec<Event>, KernelError> {
+        let mut events = self.record_edge(delegator, &facts.actor, EdgeKind::Delegates, label)?;
+        events.push(self.emit(EventBody::Delegated {
+            principal: facts.principal.clone(),
+            delegator: delegator.clone(),
+            actor: facts.actor.clone(),
+            grants: facts.grants.clone(),
+            expires_ms: facts.expires_ms,
+            depth_left: facts.depth_left,
+            revocation_ids: facts.revocation_ids.clone(),
+        })?);
+        self.authority.insert(
+            facts.actor.clone(),
+            Authority {
+                grants: facts.grants.clone(),
+                expires_ms: facts.expires_ms,
+                revocation_ids: facts.revocation_ids.clone(),
+            },
+        );
+        Ok(events)
+    }
+
+    /// Whether `action` on `resource` is within the authority delegated to `subject` at `now`
+    /// (§5.5). A subject never given a delegation is unrestricted; one whose delegation expired or
+    /// was revoked may do nothing.
+    fn in_scope(&self, subject: &NodeId, action: GateAction, resource: &NodeId, now: &Hlc) -> bool {
+        self.authority.get(subject).is_none_or(|authority| {
+            now.wall_ms <= authority.expires_ms
+                && !authority
+                    .revocation_ids
+                    .iter()
+                    .any(|id| self.revoked_delegations.contains(id))
+                && delegation::covers(&authority.grants, action_name(action), &resource.0)
+        })
+    }
+
     /// The registered profile of a sink, or the most restrictive default (§6.5): high sensitivity
     /// unless the node says otherwise, every argument authority-bearing, public data only.
     fn profile(&self, sink: &NodeId, ix: Option<Ix>) -> SinkProfile {
@@ -1350,6 +1753,21 @@ fn action_name(action: GateAction) -> &'static str {
         GateAction::RequestCredential => "request_credential",
         GateAction::MintCredential => "mint_credential",
     }
+}
+
+fn check_ttl(ttl_ms: u64) -> Result<(), KernelError> {
+    if ttl_ms == 0 || ttl_ms > delegation::MAX_TTL_MS {
+        return Err(KernelError::InvalidRequest(format!(
+            "a delegation lasts between 1 ms and {} ms",
+            delegation::MAX_TTL_MS
+        )));
+    }
+    Ok(())
+}
+
+/// The latest timestamp a delegation token carries: its last hop's, or its minting's.
+fn latest_hlc(facts: &DelegationFacts) -> &Hlc {
+    facts.hops.last().map_or(&facts.issued, |hop| &hop.hlc)
 }
 
 /// The more restricted of two compartments, for decisions that involve two nodes (§6.4).
@@ -1463,6 +1881,8 @@ impl KernelBuilder {
         kernel.endorsements = state.endorsements;
         kernel.holdings = state.holdings;
         kernel.revoked = state.revoked;
+        kernel.authority = state.authority;
+        kernel.revoked_delegations = state.revoked_delegations;
         let last = kernel
             .replay_entries(&tail, Some(base.event.hlc.clone()))?
             .unwrap_or_else(|| base.event.hlc.clone());
@@ -1528,6 +1948,8 @@ struct SnapshotStateRef<'a> {
     endorsements: &'a Endorsements,
     holdings: &'a BTreeMap<NodeId, BTreeSet<NodeId>>,
     revoked: &'a BTreeSet<NodeId>,
+    authority: &'a BTreeMap<NodeId, Authority>,
+    revoked_delegations: &'a BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -1536,4 +1958,6 @@ struct SnapshotState {
     endorsements: Endorsements,
     holdings: BTreeMap<NodeId, BTreeSet<NodeId>>,
     revoked: BTreeSet<NodeId>,
+    authority: BTreeMap<NodeId, Authority>,
+    revoked_delegations: BTreeSet<String>,
 }

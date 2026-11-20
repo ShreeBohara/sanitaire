@@ -194,6 +194,7 @@ impl Launcher {
                 session: session.to_owned(),
                 holder: None,
                 parent: None,
+                delegation: None,
             }) {
                 Ok(issued) => {
                     vars = env::with(vars, &argument.variable, &issued.secret);

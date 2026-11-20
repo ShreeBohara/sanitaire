@@ -29,6 +29,7 @@ fn issue(
         session: SESSION.to_owned(),
         holder: None,
         parent: parent.map(str::to_owned),
+        delegation: None,
     })
 }
 

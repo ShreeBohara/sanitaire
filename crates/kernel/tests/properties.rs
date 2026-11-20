@@ -407,6 +407,7 @@ fn config() -> KernelConfig {
         key_seed: Some("42".repeat(32)),
         policies: String::new(),
         trusted_kernels: Vec::new(),
+        trust_domains: std::collections::BTreeMap::new(),
     }
 }
 

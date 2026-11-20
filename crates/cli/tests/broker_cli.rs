@@ -79,6 +79,7 @@ fn the_hook_binary_revokes_and_the_receipt_verifies_from_the_command_line() {
             session: SESSION.to_owned(),
             holder: None,
             parent: None,
+            delegation: None,
         })
         .unwrap();
     let status = command(&fixture, &["broker", "status"]).output().unwrap();

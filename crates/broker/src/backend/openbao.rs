@@ -111,6 +111,17 @@ impl Backend for OpenBao {
             }
         }
         let ttl = format!("{}s", scope.ttl_secs);
+        // OpenBao keeps token metadata with the token and shows it in lookups and audit logs, so
+        // its own records say on whose behalf, and through which agents, the token was issued.
+        let mut meta = serde_json::Map::new();
+        meta.insert("sanitaire_grant".to_owned(), json!(scope.grant));
+        if let Some(on_behalf) = scope.on_behalf {
+            meta.insert("sanitaire_principal".to_owned(), json!(on_behalf.principal));
+            meta.insert(
+                "sanitaire_act".to_owned(),
+                json!(serde_json::to_string(on_behalf.act).map_err(|error| error.to_string())?),
+            );
+        }
         let response = self.post(
             &format!("auth/token/create/{}", self.role),
             &json!({
@@ -119,7 +130,7 @@ impl Backend for OpenBao {
                 "explicit_max_ttl": ttl,
                 "renewable": true,
                 "display_name": format!("sanitaire-{}", scope.grant),
-                "meta": { "sanitaire_grant": scope.grant },
+                "meta": meta,
             }),
         )?;
         if response.status != 200 {

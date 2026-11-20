@@ -949,7 +949,7 @@ fn guard_command(words: &[Word]) -> bool {
         tokens.get(index) == Some(&"broker")
             && matches!(
                 tokens.get(index + 1),
-                Some(&("issue" | "revoke" | "verify" | "doctor"))
+                Some(&("issue" | "exchange" | "revoke" | "verify" | "doctor"))
             )
     };
     // `sanitaire mcp run` starts a server with credentials; run by an agent, the server could

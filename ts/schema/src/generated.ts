@@ -22,6 +22,8 @@ export type EventBody =
   | ContainmentAction
   | RevocationRequested
   | RevocationProbed
+  | Delegated
+  | DelegationRevoked
   | Released;
 /**
  * Kind of node in the contact graph (§2.1): `principal` (a human or accountable owner — the root
@@ -143,6 +145,11 @@ export type ApiRequest =
   | CheckPoliciesOp
   | MintTokenOp
   | VerifyTokenOp
+  | MintDelegationOp
+  | DelegateOp
+  | VerifyDelegationOp
+  | AcceptDelegationOp
+  | RevokeDelegationOp
   | InfoOp;
 /**
  * Action a gate request asks about (§6): `call_tool`, `request_credential`, or
@@ -173,6 +180,8 @@ export type ApiResponse =
   | NarrowingResult
   | TokenResult
   | TokenFactsResult
+  | DelegationResult
+  | DelegationFactsResult
   | InfoResult
   | ErrorResult;
 /**
@@ -268,6 +277,14 @@ export interface KernelConfig {
    * policies always win, so extra policies can only narrow what the baseline permits (§6.6).
    */
   policies?: string;
+  /**
+   * Token public keys, in hex, of the kernels that may co-sign delegation hops for each SPIFFE
+   * trust domain (§5.5). A hop whose delegator belongs to a listed trust domain counts only if
+   * one of that domain's keys signed it; any other hop needs a trusted kernel's key.
+   */
+  trust_domains?: {
+    [k: string]: string[];
+  };
   /**
    * Token public keys, in hex, of other kernels whose provenance tokens this kernel trusts (§5.4).
    */
@@ -532,6 +549,73 @@ export interface RevocationProbed {
    * Whether the observation proves the credential no longer works.
    */
   verified: boolean;
+}
+/**
+ * Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`
+ * until `expires_ms`, and ends early if any of `revocation_ids` is revoked.
+ */
+export interface Delegated {
+  /**
+   * The agent that received it.
+   */
+  actor: string;
+  /**
+   * Who handed the authority on: the principal, or the previous actor.
+   */
+  delegator: string;
+  /**
+   * How many more times the agent may hand it on.
+   */
+  depth_left: number;
+  /**
+   * When it expires, in milliseconds since the Unix epoch.
+   */
+  expires_ms: number;
+  /**
+   * The authority it received, after every hop narrowed it.
+   */
+  grants: Grant[];
+  /**
+   * The principal on whose behalf the agent acts.
+   */
+  principal: string;
+  /**
+   * Revocation identifiers of the delegation token's blocks, in hex, the agent's own last.
+   */
+  revocation_ids: string[];
+  type: "delegated";
+}
+/**
+ * One grant of delegated authority (§5.5): an action and the resources it covers.
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "Grant".
+ */
+export interface Grant {
+  /**
+   * `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+   */
+  action: string;
+  /**
+   * A node identifier, or a prefix followed by `*` for every node whose identifier starts with
+   * it. `*` alone covers every resource.
+   */
+  resource: string;
+}
+/**
+ * A delegation block was revoked (§8.4): every token that contains it is refused, and every
+ * agent whose authority came through it loses that authority.
+ */
+export interface DelegationRevoked {
+  /**
+   * Why it was revoked.
+   */
+  reason: string;
+  /**
+   * The block's revocation identifier, in hex.
+   */
+  revocation_id: string;
+  type: "delegation_revoked";
 }
 /**
  * A quarantined node was released after meeting the release criteria (§9).
@@ -947,6 +1031,97 @@ export interface VerifyTokenOp {
   token: string;
 }
 /**
+ * Delegate a principal's authority to an agent, and mint the delegation token that carries
+ * it (§5.5). Records a `delegates` edge from the principal.
+ */
+export interface MintDelegationOp {
+  /**
+   * The agent receiving it.
+   */
+  actor: string;
+  /**
+   * What the agent may do; at least one grant.
+   */
+  grants: Grant[];
+  /**
+   * How many times the authority may be handed on after this.
+   */
+  max_depth: number;
+  op: "mint_delegation";
+  /**
+   * The principal delegating its authority.
+   */
+  principal: string;
+  /**
+   * How long the delegation lasts, in milliseconds.
+   */
+  ttl_ms: number;
+}
+/**
+ * Hand the authority a delegation token carries on to another agent, optionally narrowing it
+ * (§5.5). The token's current actor is the delegator. Records a `delegates` edge and appends
+ * a hop co-signed with the delegator's compartment.
+ */
+export interface DelegateOp {
+  /**
+   * Narrower grants. Empty keeps the delegator's authority as it is.
+   */
+  grants?: Grant[];
+  /**
+   * A lower limit on further delegation.
+   */
+  max_depth?: number | null;
+  op: "delegate";
+  /**
+   * The agent receiving the authority.
+   */
+  to: string;
+  /**
+   * The delegator's token.
+   */
+  token: string;
+  /**
+   * A shorter lifetime, in milliseconds.
+   */
+  ttl_ms?: number | null;
+}
+/**
+ * Verify a delegation token and return the facts it carries (§5.5).
+ */
+export interface VerifyDelegationOp {
+  op: "verify_delegation";
+  /**
+   * The token, as base64url.
+   */
+  token: string;
+}
+/**
+ * Accept a delegation token from another kernel (§5.5): record the `delegates` edge into the
+ * current actor, carrying the exposure the chain reports, and bound the actor's authority by
+ * the token.
+ */
+export interface AcceptDelegationOp {
+  op: "accept_delegation";
+  /**
+   * The token, as base64url.
+   */
+  token: string;
+}
+/**
+ * Revoke a delegation block (§8.4): every token that contains it is refused from now on.
+ */
+export interface RevokeDelegationOp {
+  op: "revoke_delegation";
+  /**
+   * Why it is revoked.
+   */
+  reason: string;
+  /**
+   * The block's revocation identifier, in hex.
+   */
+  revocation_id: string;
+}
+/**
  * Static facts about this kernel.
  */
 export interface InfoOp {
@@ -1150,6 +1325,121 @@ export interface TokenFacts {
    * Node the labeled data came from.
    */
   subject: string;
+}
+/**
+ * A delegation token, the facts it carries, and the events that recorded it.
+ */
+export interface DelegationResult {
+  /**
+   * The events the delegation emitted.
+   */
+  events: Event[];
+  facts: DelegationFacts;
+  result: "delegation";
+  /**
+   * The token, as base64url.
+   */
+  token: string;
+}
+/**
+ * Facts a delegation token carries, after verification (§5.5).
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "DelegationFacts".
+ */
+export interface DelegationFacts {
+  act: ActorClaim;
+  /**
+   * The current actor, the only one whose authority a decision uses.
+   */
+  actor: string;
+  /**
+   * Every actor, from the one the principal delegated to through the current one.
+   *
+   * Items: Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for
+   * agents and services, e.g. `spiffe://example.org/agent/triage-bot`.
+   */
+  chain: string[];
+  /**
+   * How many more times the current actor may hand the authority on.
+   */
+  depth_left: number;
+  /**
+   * When the delegation expires, in milliseconds since the Unix epoch: the earliest expiry any
+   * block set.
+   */
+  expires_ms: number;
+  /**
+   * Whether any delegator in the chain was exposed, infected or quarantined when it delegated.
+   */
+  exposed: boolean;
+  /**
+   * The authority left after every hop narrowed it.
+   */
+  grants: Grant[];
+  /**
+   * The hops after the first actor, in order.
+   */
+  hops: DelegationHop[];
+  issued: Hlc;
+  /**
+   * Token public key, in hex, of the kernel that minted the token.
+   */
+  issuer: string;
+  /**
+   * The principal on whose behalf every actor acts: RFC 8693's `sub`.
+   */
+  principal: string;
+  /**
+   * Revocation identifiers, one per block, in hex.
+   */
+  revocation_ids: string[];
+}
+/**
+ * An actor claim as RFC 8693 defines it (§5.5): `sub` names an actor and `act` the actor before
+ * it. The outermost claim is the current actor; nested ones are the history of the delegation.
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "ActorClaim".
+ */
+export interface ActorClaim {
+  /**
+   * The actor that delegated to it, if any.
+   */
+  act?: ActorClaim | null;
+  /**
+   * The actor.
+   */
+  sub: string;
+}
+/**
+ * One hop of a delegation chain, co-signed by the kernel that saw it happen (§5.5).
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "DelegationHop".
+ */
+export interface DelegationHop {
+  /**
+   * The actor that received it.
+   */
+  actor: string;
+  compartment: Seiqr;
+  /**
+   * The actor that handed its authority on.
+   */
+  delegator: string;
+  hlc: Hlc;
+  /**
+   * Token public key, in hex, of the kernel that co-signed the hop.
+   */
+  signer: string;
+}
+/**
+ * The facts a verified delegation token carries.
+ */
+export interface DelegationFactsResult {
+  facts: DelegationFacts;
+  result: "delegation_facts";
 }
 /**
  * Static facts about the kernel.

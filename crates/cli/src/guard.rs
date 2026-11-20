@@ -550,6 +550,29 @@ fn log(env: &Env, session: &str, json: bool) -> Result<()> {
             EventBody::Released { node, criteria, .. } => {
                 format!("released {} ({})", node.0, criteria.join(", "))
             }
+            EventBody::Delegated {
+                delegator,
+                actor,
+                grants,
+                depth_left,
+                ..
+            } => format!(
+                "delegated {} -> {} [{}] depth left {depth_left}",
+                delegator.0,
+                actor.0,
+                grants
+                    .iter()
+                    .map(|grant| format!("{} {}", grant.action, grant.resource))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            EventBody::DelegationRevoked {
+                revocation_id,
+                reason,
+            } => format!(
+                "delegation block {} revoked: {reason}",
+                revocation_id.get(..16).unwrap_or(revocation_id)
+            ),
         };
         println!("{:>5}  {what}", entry.seq);
     }

@@ -19,6 +19,7 @@ use std::{
 };
 
 use sanitaire_guard::store::write_atomic;
+use sanitaire_schema::ActorClaim;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,6 +64,12 @@ pub struct Grant {
     /// Its revocation, once requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation: Option<Revocation>,
+    /// The principal its holder acts for, from the holder's delegation (§5.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    /// The holder's delegation chain as an RFC 8693 `act` claim, the holder outermost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<ActorClaim>,
 }
 
 /// One probe.
