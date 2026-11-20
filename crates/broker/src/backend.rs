@@ -10,7 +10,18 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use sanitaire_schema::ActorClaim;
+
 use crate::config::{BackendConfig, CredentialConfig};
+
+/// On whose behalf a credential is minted: its holder's delegation (§5.5).
+#[derive(Debug, Clone, Copy)]
+pub struct OnBehalf<'a> {
+    /// The principal every actor in the chain acts for.
+    pub principal: &'a str,
+    /// The chain as an RFC 8693 `act` claim, the holder outermost.
+    pub act: &'a ActorClaim,
+}
 
 /// What to mint.
 #[derive(Debug, Clone)]
@@ -23,6 +34,8 @@ pub struct Scope<'a> {
     pub ttl_secs: u64,
     /// For a derived credential: the parent's handle, whose scope bounds the child's.
     pub parent: Option<&'a Value>,
+    /// The holder's delegation, recorded with the credential where the backend allows.
+    pub on_behalf: Option<OnBehalf<'a>>,
 }
 
 /// A minted credential.

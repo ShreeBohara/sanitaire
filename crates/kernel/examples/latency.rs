@@ -39,6 +39,7 @@ fn kernel() -> Kernel {
         key_seed: Some("11".repeat(32)),
         policies: String::new(),
         trusted_kernels: Vec::new(),
+        trust_domains: std::collections::BTreeMap::new(),
     })
     .unwrap();
     kernel
@@ -83,6 +84,7 @@ fn main() {
         authority: Standing::Trusted,
         confidentiality_ok: true,
         escalate: false,
+        in_scope: true,
     };
     let (subject, tool) = (node("agent://a"), node("tool://git/push"));
     let samples = (0..DECISIONS)

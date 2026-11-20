@@ -104,6 +104,7 @@ policies = ["sanitaire-test-other"]
         session: SESSION.to_owned(),
         holder: None,
         parent: parent.map(str::to_owned),
+        delegation: None,
     };
     let parent = broker.issue(&request(None)).unwrap();
     let child = broker.issue(&request(Some(&parent.grant.id))).unwrap();
@@ -120,6 +121,22 @@ policies = ["sanitaire-test-other"]
     };
     assert_eq!(lookup_self(&parent.secret), 200);
     assert_eq!(lookup_self(&child.secret), 200);
+    // OpenBao keeps on whose behalf each token was issued, and through which agents, in the
+    // token's own metadata (§5.5).
+    let looked_up = admin(
+        "POST",
+        "auth/token/lookup-accessor",
+        json!({ "accessor": parent.grant.handle["accessor"] }),
+    );
+    let meta = &looked_up["data"]["meta"];
+    assert_eq!(meta["sanitaire_grant"], parent.grant.id.as_str());
+    assert_eq!(meta["sanitaire_principal"], "principal://local-user");
+    let act: serde_json::Value =
+        serde_json::from_str(meta["sanitaire_act"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        act,
+        json!({ "sub": format!("agent://claude-code/{SESSION}") })
+    );
     // A policy outside the role's allow-list is refused by OpenBao itself, whatever the broker's
     // configuration says.
     admin(

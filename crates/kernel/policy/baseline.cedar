@@ -46,6 +46,12 @@ when {
 forbid (principal, action, resource)
 when { !context.confidentiality_ok };
 
+// Delegation (§5.5): a subject acts only within the authority delegated to it. Never escalated:
+// approving one action must not widen what a principal delegated.
+@id("outside-delegation")
+forbid (principal, action, resource)
+when { !context.in_scope };
+
 @id("low-sink")
 permit (principal, action, resource)
 when { context.sensitivity == "low" };

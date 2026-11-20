@@ -184,7 +184,7 @@
     },
     {
       "expect": {
-        "policy_hash": "sha256:f7e50ea2f10b96883511ee77fb5f68ffd587d7f422eba75363525505c852aa41",
+        "policy_hash": "sha256:8124921cd923471b92ea81889594c9005ae88a3ad81274d5dec1cd48b2bc8552",
         "result": "policy_hash"
       },
       "request": {
@@ -203,7 +203,7 @@
     },
     {
       "expect": {
-        "policy_hash": "sha256:b0d3452887b26dfe5dd0657d97446743b07058374d4168c51b23ac925e0f99d3",
+        "policy_hash": "sha256:427ffba6e1c9d316f8f3e86aadb64860beaee6f1d6df1f174013902949f6fcdf",
         "result": "policy_hash"
       },
       "request": {

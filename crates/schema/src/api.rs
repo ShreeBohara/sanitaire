@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, Hlc, Label, LogEntry, NodeId,
+    Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, Grant, Hlc, Label, LogEntry, NodeId,
     NodeKind, Outcome, Rung, Seiqr, Sensitivity, SpecVersion, Verdict,
 };
 
@@ -55,6 +55,11 @@ pub struct KernelConfig {
     /// Token public keys, in hex, of other kernels whose provenance tokens this kernel trusts (§5.4).
     #[serde(default)]
     pub trusted_kernels: Vec<String>,
+    /// Token public keys, in hex, of the kernels that may co-sign delegation hops for each SPIFFE
+    /// trust domain (§5.5). A hop whose delegator belongs to a listed trust domain counts only if
+    /// one of that domain's keys signed it; any other hop needs a trusted kernel's key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trust_domains: BTreeMap<String, Vec<String>>,
 }
 
 /// What the gate needs to know about a sink: a tool, MCP server or credential (§6.1).
@@ -148,6 +153,65 @@ pub struct TokenFacts {
     pub label: Label,
     /// Revocation identifiers, one per block, in hex.
     pub revocation_ids: Vec<String>,
+}
+
+/// An actor claim as RFC 8693 defines it (§5.5): `sub` names an actor and `act` the actor before
+/// it. The outermost claim is the current actor; nested ones are the history of the delegation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActorClaim {
+    /// The actor.
+    pub sub: NodeId,
+    /// The actor that delegated to it, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<Box<ActorClaim>>,
+}
+
+/// One hop of a delegation chain, co-signed by the kernel that saw it happen (§5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationHop {
+    /// The actor that handed its authority on.
+    pub delegator: NodeId,
+    /// The actor that received it.
+    pub actor: NodeId,
+    /// The co-signing kernel's causal time at the hop.
+    pub hlc: Hlc,
+    /// The delegator's compartment at the hop, as the co-signing kernel knew it.
+    pub compartment: Seiqr,
+    /// Token public key, in hex, of the kernel that co-signed the hop.
+    pub signer: String,
+}
+
+/// Facts a delegation token carries, after verification (§5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationFacts {
+    /// Token public key, in hex, of the kernel that minted the token.
+    pub issuer: String,
+    /// The principal on whose behalf every actor acts: RFC 8693's `sub`.
+    pub principal: NodeId,
+    /// The current actor, the only one whose authority a decision uses.
+    pub actor: NodeId,
+    /// Every actor, from the one the principal delegated to through the current one.
+    pub chain: Vec<NodeId>,
+    /// The hops after the first actor, in order.
+    pub hops: Vec<DelegationHop>,
+    /// The authority left after every hop narrowed it.
+    pub grants: Vec<Grant>,
+    /// The minting kernel's causal time.
+    pub issued: Hlc,
+    /// When the delegation expires, in milliseconds since the Unix epoch: the earliest expiry any
+    /// block set.
+    pub expires_ms: u64,
+    /// How many more times the current actor may hand the authority on.
+    pub depth_left: u32,
+    /// Whether any delegator in the chain was exposed, infected or quarantined when it delegated.
+    pub exposed: bool,
+    /// Revocation identifiers, one per block, in hex.
+    pub revocation_ids: Vec<String>,
+    /// The chain as an RFC 8693 `act` claim, the current actor outermost.
+    pub act: ActorClaim,
 }
 
 /// Static facts about a kernel.
@@ -358,6 +422,62 @@ pub enum ApiRequest {
         /// The token, as base64url.
         token: String,
     },
+    /// Delegate a principal's authority to an agent, and mint the delegation token that carries
+    /// it (§5.5). Records a `delegates` edge from the principal.
+    #[schemars(title = "MintDelegationOp")]
+    MintDelegation {
+        /// The principal delegating its authority.
+        principal: NodeId,
+        /// The agent receiving it.
+        actor: NodeId,
+        /// What the agent may do; at least one grant.
+        grants: Vec<Grant>,
+        /// How long the delegation lasts, in milliseconds.
+        ttl_ms: u64,
+        /// How many times the authority may be handed on after this.
+        max_depth: u32,
+    },
+    /// Hand the authority a delegation token carries on to another agent, optionally narrowing it
+    /// (§5.5). The token's current actor is the delegator. Records a `delegates` edge and appends
+    /// a hop co-signed with the delegator's compartment.
+    #[schemars(title = "DelegateOp")]
+    Delegate {
+        /// The delegator's token.
+        token: String,
+        /// The agent receiving the authority.
+        to: NodeId,
+        /// Narrower grants. Empty keeps the delegator's authority as it is.
+        #[serde(default)]
+        grants: Vec<Grant>,
+        /// A shorter lifetime, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+        /// A lower limit on further delegation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<u32>,
+    },
+    /// Verify a delegation token and return the facts it carries (§5.5).
+    #[schemars(title = "VerifyDelegationOp")]
+    VerifyDelegation {
+        /// The token, as base64url.
+        token: String,
+    },
+    /// Accept a delegation token from another kernel (§5.5): record the `delegates` edge into the
+    /// current actor, carrying the exposure the chain reports, and bound the actor's authority by
+    /// the token.
+    #[schemars(title = "AcceptDelegationOp")]
+    AcceptDelegation {
+        /// The token, as base64url.
+        token: String,
+    },
+    /// Revoke a delegation block (§8.4): every token that contains it is refused from now on.
+    #[schemars(title = "RevokeDelegationOp")]
+    RevokeDelegation {
+        /// The block's revocation identifier, in hex.
+        revocation_id: String,
+        /// Why it is revoked.
+        reason: String,
+    },
     /// Static facts about this kernel.
     #[schemars(title = "InfoOp")]
     Info,
@@ -466,6 +586,22 @@ pub enum ApiResponse {
     TokenFacts {
         /// The facts.
         facts: TokenFacts,
+    },
+    /// A delegation token, the facts it carries, and the events that recorded it.
+    #[schemars(title = "DelegationResult")]
+    Delegation {
+        /// The token, as base64url.
+        token: String,
+        /// The facts it carries.
+        facts: DelegationFacts,
+        /// The events the delegation emitted.
+        events: Vec<Event>,
+    },
+    /// The facts a verified delegation token carries.
+    #[schemars(title = "DelegationFactsResult")]
+    DelegationFacts {
+        /// The facts.
+        facts: DelegationFacts,
     },
     /// Static facts about the kernel.
     #[schemars(title = "InfoResult")]

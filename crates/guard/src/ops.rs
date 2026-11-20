@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sanitaire_kernel::{Kernel, evidence};
 use sanitaire_schema::{
-    Checkpoint, EventBody, GateAction, GateRequest, LogEntry, NodeId, NodeKind, Rung, Seiqr,
-    Sensitivity, Verdict,
+    Checkpoint, DelegationFacts, EventBody, GateAction, GateRequest, LogEntry, NodeId, NodeKind,
+    Rung, Seiqr, Sensitivity, Verdict,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -358,6 +358,10 @@ pub struct Issue {
     pub parent: Option<String>,
     /// Sensitivity of the credential.
     pub sensitivity: Sensitivity,
+    /// A delegation token the requester presented (RFC 8693's subject token). Its current actor is
+    /// the holder, and it must cover the credential as well as the gate allowing it. When `None`,
+    /// the holder's delegation as the guard recorded it is used, if it has one.
+    pub delegation: Option<String>,
 }
 
 /// A credential issue in progress: the session stays locked from the gate's answer until the
@@ -367,6 +371,7 @@ pub struct Issuing {
     issue: Issue,
     holder: String,
     requests: Vec<GateRequest>,
+    delegation: Option<DelegationFacts>,
 }
 
 impl std::fmt::Debug for Issuing {
@@ -387,10 +392,26 @@ impl std::fmt::Debug for Issuing {
 /// the session, or the gate refuses; the message says why.
 pub fn begin_issue(env: &Env, issue: &Issue) -> Result<Issuing, String> {
     let mut session = open(env, &issue.session)?;
-    let holder = issue
-        .holder
-        .clone()
-        .unwrap_or_else(|| engine::main_agent(&issue.session));
+    let presented = match &issue.delegation {
+        Some(token) => Some(
+            session
+                .kernel
+                .verify_delegation(token)
+                .map_err(|error| format!("the delegation token does not verify ({error})"))?,
+        ),
+        None => None,
+    };
+    let holder = match (&issue.holder, &presented) {
+        (Some(holder), Some(facts)) if *holder != facts.actor.0 => {
+            return Err(format!(
+                "the delegation token's current actor is {}, not {holder}",
+                facts.actor.0
+            ));
+        }
+        (Some(holder), _) => holder.clone(),
+        (None, Some(facts)) => facts.actor.0.clone(),
+        (None, None) => engine::main_agent(&issue.session),
+    };
     if !session.state.agents.contains_key(&holder) {
         return Err(format!(
             "{holder} is not an agent of session {}",
@@ -435,8 +456,17 @@ pub fn begin_issue(env: &Env, issue: &Issue) -> Result<Issuing, String> {
             .map_err(|error| error.to_string())?;
         if evaluation.verdict != Verdict::Allow {
             let who = &request.subject.0;
+            let why = if evaluation
+                .reasons
+                .iter()
+                .any(|reason| reason == "outside-delegation")
+            {
+                "its delegation does not cover this credential"
+            } else {
+                "credentials are never issued to an exposed, infected or quarantined agent"
+            };
             return Err(format!(
-                "the gate refuses to let {who} {} it ({}): credentials are never issued to an exposed, infected or quarantined agent",
+                "the gate refuses to let {who} {} it ({}): {why}",
                 if request.action == GateAction::MintCredential {
                     "mint"
                 } else {
@@ -446,11 +476,47 @@ pub fn begin_issue(env: &Env, issue: &Issue) -> Result<Issuing, String> {
             ));
         }
     }
+    // On whose behalf the holder acts: the token it presented, which must cover the credential
+    // itself, or its delegation as the guard recorded it, verified now (§5.5). The gate has
+    // already checked the holder's recorded authority.
+    let delegation = match presented {
+        Some(facts) => {
+            if !sanitaire_kernel::delegation::covers(
+                &facts.grants,
+                "request_credential",
+                &issue.grant,
+            ) {
+                return Err(format!(
+                    "the delegation token does not let {holder} obtain {}",
+                    issue.root
+                ));
+            }
+            Some(facts)
+        }
+        None => {
+            let held = session
+                .state
+                .agents
+                .get(&holder)
+                .and_then(|agent| agent.delegation.clone());
+            match held {
+                Some(held) => Some(session.kernel.verify_delegation(&held.token).map_err(
+                    |error| {
+                        format!(
+                            "{holder}'s delegation does not verify ({error}), so it may not obtain credentials"
+                        )
+                    },
+                )?),
+                None => None,
+            }
+        }
+    };
     Ok(Issuing {
         session,
         issue: issue.clone(),
         holder,
         requests,
+        delegation,
     })
 }
 
@@ -459,6 +525,13 @@ impl Issuing {
     #[must_use]
     pub fn holder(&self) -> &str {
         &self.holder
+    }
+
+    /// The holder's delegation, if the guard handed it one: the principal it acts for and the
+    /// chain of actors that led to it.
+    #[must_use]
+    pub fn delegation(&self) -> Option<&DelegationFacts> {
+        self.delegation.as_ref()
     }
 
     /// Records the minted grant: its `derives` edge and the gate's decisions, which make the
@@ -632,6 +705,7 @@ pub fn checkpoint_key(env: &Env) -> Result<(String, String), String> {
         key_seed: Some(env.store().key_seed()?),
         policies: String::new(),
         trusted_kernels: Vec::new(),
+        trust_domains: std::collections::BTreeMap::new(),
     };
     let info = Kernel::new(config)
         .and_then(|kernel| kernel.info())

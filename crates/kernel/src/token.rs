@@ -42,7 +42,7 @@ pub const MAX_BLOCK_FACTS: usize = 900;
 /// Most blocks a token may have: its authority block and one per forwarding hop.
 pub const MAX_BLOCKS: usize = crate::blocks::MAX_BLOCKS;
 
-fn crypto(error: impl std::fmt::Display) -> KernelError {
+pub(crate) fn crypto(error: impl std::fmt::Display) -> KernelError {
     KernelError::Crypto(error.to_string())
 }
 
@@ -64,16 +64,16 @@ pub fn parse_public_key(text: &str) -> Result<PublicKey, KernelError> {
 }
 
 /// A short hint, derived from the root public key, that tells a verifier which key to try.
-fn root_key_id(public: &PublicKey) -> u32 {
+pub(crate) fn root_key_id(public: &PublicKey) -> u32 {
     let digest = Sha256::digest(public.to_bytes());
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
-fn wide(value: u64) -> Result<i64, KernelError> {
+pub(crate) fn wide(value: u64) -> Result<i64, KernelError> {
     i64::try_from(value).map_err(|_| KernelError::InvalidRequest("timestamp out of range".into()))
 }
 
-fn hlc_terms(name: &str, hlc: &Hlc) -> Result<Fact, KernelError> {
+pub(crate) fn hlc_terms(name: &str, hlc: &Hlc) -> Result<Fact, KernelError> {
     Ok(fact(
         name,
         &[
@@ -165,7 +165,7 @@ pub fn mint(
 
 /// Parses and verifies a token's signatures against the trusted root keys. Returns the token and
 /// the root key that verified it.
-fn open(token: &str, roots: &[PublicKey]) -> Result<(Biscuit, PublicKey), KernelError> {
+pub(crate) fn open(token: &str, roots: &[PublicKey]) -> Result<(Biscuit, PublicKey), KernelError> {
     let chosen = Cell::new(None);
     let biscuit = Biscuit::from_base64(token, |hint: Option<u32>| {
         let key = roots
@@ -239,6 +239,15 @@ pub fn verify(
 ) -> Result<TokenFacts, KernelError> {
     let (biscuit, root) = open(token, roots)?;
     facts_only(&biscuit)?;
+    if crate::blocks::read(&biscuit)?[0]
+        .facts
+        .iter()
+        .any(|fact| fact.name == "delegation")
+    {
+        return Err(KernelError::Crypto(
+            "the token is a delegation token, not a provenance token".to_owned(),
+        ));
+    }
     let limits = AuthorizerLimits {
         max_time: VERIFY_TIME_LIMIT,
         ..AuthorizerLimits::default()
@@ -570,7 +579,11 @@ mod tests {
             .to_base64()
             .unwrap();
         assert_eq!(
-            verify(&quoted, &[a.public()], &[]).unwrap().label.origins.len(),
+            verify(&quoted, &[a.public()], &[])
+                .unwrap()
+                .label
+                .origins
+                .len(),
             1
         );
     }

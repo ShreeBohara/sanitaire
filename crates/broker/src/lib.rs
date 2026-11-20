@@ -15,6 +15,7 @@
 
 pub mod backend;
 pub mod config;
+pub mod exchange;
 pub mod http;
 pub mod jwt;
 pub mod receipt;
@@ -36,7 +37,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::{
-    backend::{Backend, Held, Probe, Scope, Sight},
+    backend::{Backend, Held, OnBehalf, Probe, Scope, Sight},
     config::{Config, CredentialConfig},
     seal::Sealer,
     store::{Grant, Lock, ProbeRecord, Revocation, Store, new_grant_id},
@@ -67,6 +68,9 @@ pub struct IssueRequest {
     pub holder: Option<String>,
     /// The grant to derive it from, if any. Its holder mints it for the new holder.
     pub parent: Option<String>,
+    /// A delegation token the requester presented (RFC 8693's subject token): its current actor
+    /// holds the credential, and it must cover the credential as well as the gate allowing it.
+    pub delegation: Option<String>,
 }
 
 /// An issued credential.
@@ -327,15 +331,26 @@ impl Broker {
                 grant: node.clone(),
                 parent: parent.as_ref().map(|parent| parent.node.clone()),
                 sensitivity: config.sensitivity,
+                delegation: request.delegation.clone(),
             },
         )?;
         let holder = issuing.holder().to_owned();
+        let (principal, act) = issuing.delegation().map_or((None, None), |delegation| {
+            (
+                Some(delegation.principal.0.clone()),
+                Some(delegation.act.clone()),
+            )
+        });
         let minted = backend.mint(
             &Scope {
                 grant: &id,
                 credential: config,
                 ttl_secs,
                 parent: parent.as_ref().map(|parent| &parent.handle),
+                on_behalf: principal
+                    .as_deref()
+                    .zip(act.as_ref())
+                    .map(|(principal, act)| OnBehalf { principal, act }),
             },
             now,
         )?;
@@ -399,6 +414,8 @@ impl Broker {
             revocable: backend.revocable(),
             baseline,
             revocation: None,
+            principal,
+            act,
         };
         if let Err(error) = self.store.save(&grant) {
             return undo(format!("could not save the grant ({error})"));

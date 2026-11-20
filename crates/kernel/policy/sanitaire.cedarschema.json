@@ -60,6 +60,10 @@
             "name": "Bool",
             "type": "EntityOrCommon"
           },
+          "in_scope": {
+            "name": "Bool",
+            "type": "EntityOrCommon"
+          },
           "refined": {
             "name": "Bool",
             "type": "EntityOrCommon"

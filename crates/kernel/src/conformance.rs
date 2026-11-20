@@ -5,6 +5,13 @@
 //! binding (Python, Node, WebAssembly) then replays the requests and must reproduce the responses
 //! byte for byte after JSON parsing. Because events carry hybrid-logical-clock timestamps from a
 //! manual clock and signatures are deterministic Ed25519, the responses are fully determined.
+//!
+//! A step may take request fields from earlier responses (`bind`), such as a delegation token
+//! another step minted. Filling resolves them and writes the values into the request, so a
+//! binding replays plain requests and never resolves anything itself. Delegation tokens are
+//! reproducible from the key seed, so the filled values are stable.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +39,10 @@ pub struct Vector {
 pub struct Step {
     /// The request.
     pub request: ApiRequest,
+    /// Request fields to take from earlier responses when the vector is filled: a JSON pointer
+    /// into this request, mapped to `N/pointer`, the value at `/pointer` in step N's response.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bind: BTreeMap<String, String>,
     /// The expected response; absent until filled in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<ApiResponse>,
@@ -43,14 +54,7 @@ impl Vector {
     /// # Errors
     /// Fails if the configuration is invalid or not deterministic.
     pub fn run(&self) -> Result<Vec<ApiResponse>, KernelError> {
-        if self.config.key_seed.is_none()
-            || self.config.clock == sanitaire_schema::ClockConfig::System
-        {
-            return Err(KernelError::InvalidRequest(format!(
-                "vector {} must use a manual clock and a fixed key seed",
-                self.name
-            )));
-        }
+        self.check_deterministic()?;
         let mut kernel = Kernel::new(self.config.clone())?;
         Ok(self
             .steps
@@ -59,14 +63,52 @@ impl Vector {
             .collect())
     }
 
-    /// Sets every step's expected response to what the kernel produces now.
+    /// Resolves every step's bindings and sets its expected response to what the kernel
+    /// produces now.
     ///
     /// # Errors
-    /// Fails if the vector cannot be run.
+    /// Fails if the vector cannot be run or a binding does not resolve.
     pub fn fill(&mut self) -> Result<(), KernelError> {
-        let responses = self.run()?;
-        for (step, response) in self.steps.iter_mut().zip(responses) {
+        self.check_deterministic()?;
+        let mut kernel = Kernel::new(self.config.clone())?;
+        let mut responses: Vec<serde_json::Value> = Vec::new();
+        for (index, step) in self.steps.iter_mut().enumerate() {
+            if !step.bind.is_empty() {
+                let mut request = serde_json::to_value(&step.request)?;
+                for (target, source) in &step.bind {
+                    let unresolved = || {
+                        KernelError::InvalidRequest(format!(
+                            "{}: step {index} binds {target} to {source}, which does not resolve",
+                            self.name
+                        ))
+                    };
+                    let (from, pointer) = source.split_once('/').ok_or_else(unresolved)?;
+                    let value = from
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|from| *from < index)
+                        .and_then(|from| responses[from].pointer(&format!("/{pointer}")))
+                        .cloned()
+                        .ok_or_else(unresolved)?;
+                    *request.pointer_mut(target).ok_or_else(unresolved)? = value;
+                }
+                step.request = serde_json::from_value(request)?;
+            }
+            let response = kernel.handle(step.request.clone());
+            responses.push(serde_json::to_value(&response)?);
             step.expect = Some(response);
+        }
+        Ok(())
+    }
+
+    fn check_deterministic(&self) -> Result<(), KernelError> {
+        if self.config.key_seed.is_none()
+            || self.config.clock == sanitaire_schema::ClockConfig::System
+        {
+            return Err(KernelError::InvalidRequest(format!(
+                "vector {} must use a manual clock and a fixed key seed",
+                self.name
+            )));
         }
         Ok(())
     }

@@ -17,11 +17,17 @@ issues, and can therefore take back:
   Revocations and probes are events in the session's hash-chained evidence log, and the broker writes
   a receipt anyone can check offline.
 
-This page grows with Phase 4. It covers the broker, with OpenBao and GitHub App backends, and the
-[MCP launcher](#mcp-servers) that gives servers their credentials. AWS STS, delegation tokens and
-typed declassification come next (see [what is not done yet](#what-is-not-done-yet)). The designs
-are [ADR-0015](/docs/adr/0015-broker-credentials-below-the-model-and-prove-every-revocation) and
-[ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials).
+- **Delegation chains say who acts for whom.** Every agent's authority is a delegation token whose
+  hops narrow it and record what each delegator had read. Every credential carries its holder's
+  chain as an RFC 8693 `act` claim.
+
+This page grows with Phase 4. It covers the broker, with OpenBao and GitHub App backends, the
+[MCP launcher](#mcp-servers) that gives servers their credentials, and
+[delegation and token exchange](#delegation-and-token-exchange). AWS STS and typed declassification
+come next (see [what is not done yet](#what-is-not-done-yet)). The designs are
+[ADR-0015](/docs/adr/0015-broker-credentials-below-the-model-and-prove-every-revocation),
+[ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials)
+and [ADR-0017](/docs/adr/0017-delegate-authority-as-biscuit-chains-the-verifier-combines).
 
 ## Configure it
 
@@ -251,6 +257,58 @@ Limits:
 - **The launcher relays whatever protocol version the two sides agree on.** Claude Code 2.1.283
   speaks MCP 2025-11-25.
 
+## Delegation and token exchange
+
+The guard hands every agent its authority as a delegation token (semantics §5.5,
+[ADR-0017](/docs/adr/0017-delegate-authority-as-biscuit-chains-the-verifier-combines)). When a
+session opens, the main conversation gets yours: all authority, for seven days, renewed within an
+hour of expiry. Each subagent gets a hop from its parent, which the guard's kernel co-signs with the
+parent's compartment. A subagent started after the conversation read a web page therefore holds a
+token that says so. `/clear`, and an operator's release, pass through quarantine. That revokes the
+old delegations and everything handed on from them, and every agent gets a fresh one.
+`sanitaire guard log` shows each `delegated` and `delegation_revoked` event.
+
+Every credential the broker issues records the holder's chain:
+- In the grant: `principal`, and `act`, the chain as an RFC 8693 actor claim with the holder
+  outermost.
+- In OpenBao, the token's own metadata: `sanitaire_principal`, and `sanitaire_act` (the claim as
+  JSON) beside `sanitaire_grant`. OpenBao's lookups and audit records therefore say on whose behalf,
+  and through which agents, each token was issued.
+
+A GitHub installation token cannot carry metadata, so its chain lives in the grant and the receipt.
+
+A delegation token can also be traded for a credential through OAuth 2.0 Token Exchange (RFC 8693):
+
+```bash
+sanitaire broker exchange --session 5f0c1e9a-… < request.txt
+```
+
+The request is RFC 8693's form, with these parameters:
+- `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`;
+- `subject_token`: a delegation token;
+- `subject_token_type=urn:sanitaire:params:oauth:token-type:delegation`;
+- the credential, as `resource=credential://broker/<name>` or `audience=<name>`.
+
+The token's current actor holds the credential, and both the token's grants and that agent's gate
+must allow it. The response is RFC 8693's:
+
+```json
+{"access_token": "…", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+ "token_type": "Bearer", "expires_in": 899, "sanitaire_grant": "g-…"}
+```
+
+A refusal is RFC 8693's error response, and the command exits 1:
+- `invalid_request`: a token that does not verify, or a credential the token or the gate does not
+  allow;
+- `invalid_target`: an unknown or missing credential;
+- `invalid_scope`: a request that names a scope, because scopes are configured;
+- `unsupported_grant_type`: any other grant type;
+- `server_error`: a backend that failed.
+
+Actor tokens are refused: the actor is the one a kernel co-signed. Like `issue`, `exchange` prints a
+secret: only a person can run it, and agents are denied it. Programs use `Broker::exchange`. The
+HTTP gateway will serve the same exchange.
+
 ## Receipts
 
 Once nothing is pending, the broker signs a checkpoint over the session's log and writes
@@ -311,8 +369,12 @@ supply, name or override the credential the broker issues.
 - **AWS STS and 1Password.** STS credentials cannot be revoked one by one. The plan is an inline deny
   on the role scoped to the session's `aws:userid`, and a probe that the session's own policy
   allows. `sts:GetCallerIdentity` cannot be that probe: it succeeds even under an explicit deny.
-- **Delegation tokens.** Derived grants exist now, but a Biscuit on every delegation edge and RFC
-  8693 `act` chains come later in Phase 4.
+- **Delegation across kernels.** Kernels do not share delegation revocations yet. Until the control
+  plane distributes them, a revoked delegation stays usable in another kernel until it expires,
+  at most seven days. No caller proves a SPIFFE identity with an SVID yet; that comes with the
+  gateway.
+- **Narrower subagents.** The guard hands every subagent its parent's whole authority, because it
+  gates sinks, not every tool call. Integrations through the kernel API can narrow each hop.
 - **Windows** has no file modes, so the broker cannot refuse a key file other users can read.
 
 ## Testing it

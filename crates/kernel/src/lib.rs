@@ -19,12 +19,14 @@
 mod blocks;
 pub mod clock;
 pub mod conformance;
+pub mod delegation;
 pub mod error;
 pub mod evidence;
 pub mod gate;
 pub mod graph;
 mod kernel;
 pub mod label;
+pub mod spiffe;
 pub mod token;
 
 pub use error::KernelError;

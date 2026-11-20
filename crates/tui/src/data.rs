@@ -393,6 +393,9 @@ fn moment(view: &SessionView, entry: &LogEntry) -> Option<Moment> {
                 None,
                 Tone::Waiting,
             ),
+            // You hand the main conversation its authority when the session starts; that is
+            // not news.
+            EdgeKind::Delegates if from.0 == PRINCIPAL => None,
             EdgeKind::Delegates => make(
                 format!("{} started {}", label(from), label(to)),
                 None,
@@ -491,7 +494,29 @@ fn moment(view: &SessionView, entry: &LogEntry) -> Option<Moment> {
             Some(Seiqr::Recovered),
             Tone::Good,
         ),
-        EventBody::NodeRegistered { .. } => None,
+        EventBody::Delegated { actor, grants, .. }
+            if !grants
+                .iter()
+                .any(|grant| grant.action == "*" && grant.resource == "*") =>
+        {
+            make(
+                format!(
+                    "{} may only: {}",
+                    label(actor),
+                    grants
+                        .iter()
+                        .map(|grant| format!("{} {}", grant.action, grant.resource))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None,
+                Tone::Quiet,
+            )
+        }
+        EventBody::DelegationRevoked { reason, .. } => {
+            make(format!("delegation revoked: {reason}"), None, Tone::Refused)
+        }
+        EventBody::NodeRegistered { .. } | EventBody::Delegated { .. } => None,
     }
 }
 

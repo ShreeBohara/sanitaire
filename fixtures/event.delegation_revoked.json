@@ -1,0 +1,16 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "reason": "spiffe://example.org/agent/release-agent was quarantined",
+    "revocation_id": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c75260303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
+    "type": "delegation_revoked"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000011000
+  },
+  "id": "evt-0011",
+  "spec": "0.1"
+}

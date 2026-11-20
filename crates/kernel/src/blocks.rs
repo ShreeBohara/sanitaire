@@ -18,7 +18,7 @@ use prost::Message;
 use crate::KernelError;
 
 /// Most blocks a token may have: its authority block and one per hop.
-pub const MAX_BLOCKS: usize = 64;
+pub(crate) const MAX_BLOCKS: usize = 64;
 
 /// A term of a fact. The kernel writes only strings and integers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +160,10 @@ mod tests {
         let appended = token(&key)
             .append(
                 BlockBuilder::new()
-                    .fact(fact("note", &[string(r#"a"); check if false; note("b"#), int(7)]))
+                    .fact(fact(
+                        "note",
+                        &[string(r#"a"); check if false; note("b"#), int(7)],
+                    ))
                     .unwrap(),
             )
             .unwrap();
@@ -206,6 +209,9 @@ mod tests {
             .append(BlockBuilder::new().rule(disguised).unwrap())
             .unwrap();
         let error = read(&appended).unwrap_err().to_string();
-        assert!(error.contains("block 1") && error.contains("facts only"), "{error}");
+        assert!(
+            error.contains("block 1") && error.contains("facts only"),
+            "{error}"
+        );
     }
 }

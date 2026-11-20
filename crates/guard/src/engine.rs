@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sanitaire_kernel::{Kernel, KernelBuilder, evidence};
 use sanitaire_schema::{
     Argument, ClockConfig, Confidentiality, EdgeKind, Endorsement, Event as KernelEvent, EventBody,
-    GateAction, GateRequest, Hlc, Integrity, KernelConfig, Label, NodeId, NodeKind,
+    GateAction, GateRequest, Grant, Hlc, Integrity, KernelConfig, Label, NodeId, NodeKind,
     Outcome as ActuatorOutcome, Rung, Seiqr, Sensitivity, SinkProfile, Verdict,
 };
 use serde_json::{Value, json};
@@ -33,8 +33,8 @@ use crate::{
     hook::{Decision, Event, Input, Outcome},
     paths::Places,
     session::{
-        Agent, Approval, ApprovalState, Covered, Exposure, FORMAT, LedgerEntry, Pending,
-        PendingSource, Spawn, State, Taint,
+        Agent, Approval, ApprovalState, Covered, Delegation, Exposure, FORMAT, LedgerEntry,
+        Pending, PendingSource, Spawn, State, Taint,
     },
     store::{Locked, Store, StoredSnapshot},
 };
@@ -44,6 +44,16 @@ pub const KERNEL_ID: &str = "spiffe://localhost/sanitaire/guard";
 
 /// The person at the keyboard: approvals and releases are theirs.
 pub const PRINCIPAL: &str = "principal://local-user";
+
+/// How long the main conversation's delegation from you lasts: the longest the kernel allows.
+pub const DELEGATION_TTL_MS: u64 = sanitaire_kernel::delegation::MAX_TTL_MS;
+
+/// A delegation this close to expiring is renewed when the session next opens.
+pub const DELEGATION_RENEW_MS: u64 = 60 * 60 * 1000;
+
+/// How many times the main conversation's authority may be handed on: to a subagent, and from
+/// it to one more.
+pub const DELEGATION_DEPTH: u32 = 2;
 
 /// Prefix of the nodes of credentials the broker issued (`sanitaire-broker`), which it revokes
 /// itself.
@@ -188,6 +198,7 @@ pub fn kernel_config(
         key_seed: Some(store.key_seed()?),
         policies: format!("{GUARD_POLICIES}\n{}", config.policy.cedar),
         trusted_kernels: Vec::new(),
+        trust_domains: std::collections::BTreeMap::new(),
     })
 }
 
@@ -765,13 +776,61 @@ impl Session {
         session.ensure_node(PRINCIPAL, NodeKind::Principal, None)?;
         let main = main_agent(session_id);
         session.ensure_node(&main, NodeKind::Agent, None)?;
-        session.state.agents.entry(main).or_insert(Agent {
+        session.state.agents.entry(main.clone()).or_insert(Agent {
             agent_id: None,
             agent_type: None,
             parent: None,
             compartment: Seiqr::Susceptible,
+            delegation: None,
         });
+        session.ensure_main_delegation(&main, env.now_ms)?;
         Ok(session)
+    }
+
+    /// Hands the main conversation your authority when it holds none, or when what it holds
+    /// expires within the hour (§5.5). Subagents get theirs from it when they start.
+    fn ensure_main_delegation(&mut self, main: &str, now_ms: u64) -> Result<(), String> {
+        let fresh = self
+            .state
+            .agents
+            .get(main)
+            .and_then(|agent| agent.delegation.as_ref())
+            .is_some_and(|held| held.expires_ms > now_ms.saturating_add(DELEGATION_RENEW_MS));
+        if fresh {
+            return Ok(());
+        }
+        let renewing = self
+            .state
+            .agents
+            .get(main)
+            .is_some_and(|agent| agent.delegation.is_some());
+        let (token, facts, events) = self
+            .kernel
+            .mint_delegation(
+                &NodeId(PRINCIPAL.to_owned()),
+                &NodeId(main.to_owned()),
+                vec![Grant {
+                    action: "*".to_owned(),
+                    resource: "*".to_owned(),
+                }],
+                DELEGATION_TTL_MS,
+                DELEGATION_DEPTH,
+            )
+            .map_err(|error| format!("could not delegate to the main conversation: {error}"))?;
+        self.absorb(&events);
+        if let Some(agent) = self.state.agents.get_mut(main) {
+            agent.delegation = Some(Delegation {
+                token,
+                expires_ms: facts.expires_ms,
+                chain: facts.chain.into_iter().map(|node| node.0).collect(),
+                exposed: facts.exposed,
+            });
+        }
+        // Subagents hold hops from the old delegation, which expires soon: hand them the new one.
+        if renewing {
+            self.hand_on_to_subagents()?;
+        }
+        Ok(())
     }
 
     /// The node of the agent an event fired in, registering subagents the guard has not seen.
@@ -806,8 +865,88 @@ impl Session {
             agent_type,
             parent: Some(parent.to_owned()),
             compartment: Seiqr::Susceptible,
+            delegation: None,
         });
-        self.flow(parent, &node, EdgeKind::Delegates)
+        self.hand_on(parent, &node)
+    }
+
+    /// Hands `parent`'s delegation on to `node`. The kernel records the `delegates` edge and
+    /// co-signs the hop with the parent's compartment, so the token says what the parent had
+    /// read. A parent from before the guard delegated hands off without a token; a hop the kernel
+    /// refuses leaves the session degraded, so sinks are denied rather than left unrestricted.
+    fn hand_on(&mut self, parent: &str, node: &str) -> Result<(), String> {
+        let held = self
+            .state
+            .agents
+            .get(parent)
+            .and_then(|agent| agent.delegation.clone());
+        let Some(held) = held else {
+            return self.flow(parent, node, EdgeKind::Delegates);
+        };
+        match self
+            .kernel
+            .delegate(&held.token, &NodeId(node.to_owned()), &[], None, None)
+        {
+            Ok((token, facts, events)) => {
+                self.absorb(&events);
+                if let Some(agent) = self.state.agents.get_mut(node) {
+                    agent.delegation = Some(Delegation {
+                        token,
+                        expires_ms: facts.expires_ms,
+                        chain: facts.chain.into_iter().map(|node| node.0).collect(),
+                        exposed: facts.exposed,
+                    });
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.flow(parent, node, EdgeKind::Delegates)?;
+                self.state.degraded = Some(format!(
+                    "could not hand {node} its delegation from {parent}: {error}"
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Delegates afresh to every agent, parents first. Containment revoked the delegations the
+    /// old context held, and everything handed on from them; the cleared or reviewed context gets
+    /// new ones from you.
+    fn redelegate(&mut self) -> Result<(), String> {
+        for agent in self.state.agents.values_mut() {
+            agent.delegation = None;
+        }
+        let main = main_agent(&self.state.session_id);
+        self.ensure_main_delegation(&main, 0)?;
+        self.hand_on_to_subagents()
+    }
+
+    /// Hands every subagent a hop from its parent's current delegation, parents first. Each pass
+    /// hands on only from parents already handed the current one, so a subagent's own subagents
+    /// wait for it.
+    fn hand_on_to_subagents(&mut self) -> Result<(), String> {
+        let mut waiting: Vec<(String, String)> = self
+            .state
+            .agents
+            .iter()
+            .filter_map(|(node, agent)| Some((agent.parent.clone()?, node.clone())))
+            .collect();
+        let mut current = BTreeSet::from([main_agent(&self.state.session_id)]);
+        while !waiting.is_empty() {
+            let (ready, blocked): (Vec<_>, Vec<_>) = waiting
+                .into_iter()
+                .partition(|(parent, _)| current.contains(parent));
+            if ready.is_empty() {
+                // Parents the guard never delegated to: their subagents keep what they have.
+                break;
+            }
+            for (parent, node) in ready {
+                self.hand_on(&parent, &node)?;
+                current.insert(node);
+            }
+            waiting = blocked;
+        }
+        Ok(())
     }
 
     /// Records that data flowed between two agents. Exposure travels with it.
@@ -1719,6 +1858,9 @@ impl Session {
         self.state.prompted.clear();
         self.state.exposures.clear();
         self.state.degraded = None;
+        if !released.is_empty() {
+            self.redelegate()?;
+        }
         Ok(released)
     }
 

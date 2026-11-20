@@ -58,6 +58,10 @@ function describeBody(body: EventBody): string {
       return `probe ${body.credential}: ${body.verified ? "verified" : "still live"}`;
     case "released":
       return `released ${body.node}`;
+    case "delegated":
+      return `${body.delegator} delegated to ${body.actor}`;
+    case "delegation_revoked":
+      return `revoked delegation block ${body.revocation_id}`;
     default: {
       const unreachable: never = body;
       return unreachable;

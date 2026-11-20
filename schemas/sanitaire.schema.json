@@ -1,5 +1,30 @@
 {
   "$defs": {
+    "ActorClaim": {
+      "additionalProperties": false,
+      "description": "An actor claim as RFC 8693 defines it (§5.5): `sub` names an actor and `act` the actor before\nit. The outermost claim is the current actor; nested ones are the history of the delegation.",
+      "properties": {
+        "act": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorClaim"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The actor that delegated to it, if any."
+        },
+        "sub": {
+          "description": "The actor.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sub"
+      ],
+      "type": "object"
+    },
     "ApiRequest": {
       "description": "A request to the kernel. The `op` field selects the operation.",
       "oneOf": [
@@ -541,6 +566,169 @@
         },
         {
           "additionalProperties": false,
+          "description": "Delegate a principal's authority to an agent, and mint the delegation token that carries\nit (§5.5). Records a `delegates` edge from the principal.",
+          "properties": {
+            "actor": {
+              "description": "The agent receiving it.",
+              "type": "string"
+            },
+            "grants": {
+              "description": "What the agent may do; at least one grant.",
+              "items": {
+                "$ref": "#/$defs/Grant"
+              },
+              "type": "array"
+            },
+            "max_depth": {
+              "description": "How many times the authority may be handed on after this.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "op": {
+              "const": "mint_delegation",
+              "type": "string"
+            },
+            "principal": {
+              "description": "The principal delegating its authority.",
+              "type": "string"
+            },
+            "ttl_ms": {
+              "description": "How long the delegation lasts, in milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "principal",
+            "actor",
+            "grants",
+            "ttl_ms",
+            "max_depth"
+          ],
+          "title": "MintDelegationOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Hand the authority a delegation token carries on to another agent, optionally narrowing it\n(§5.5). The token's current actor is the delegator. Records a `delegates` edge and appends\na hop co-signed with the delegator's compartment.",
+          "properties": {
+            "grants": {
+              "default": [],
+              "description": "Narrower grants. Empty keeps the delegator's authority as it is.",
+              "items": {
+                "$ref": "#/$defs/Grant"
+              },
+              "type": "array"
+            },
+            "max_depth": {
+              "description": "A lower limit on further delegation.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "delegate",
+              "type": "string"
+            },
+            "to": {
+              "description": "The agent receiving the authority.",
+              "type": "string"
+            },
+            "token": {
+              "description": "The delegator's token.",
+              "type": "string"
+            },
+            "ttl_ms": {
+              "description": "A shorter lifetime, in milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "token",
+            "to"
+          ],
+          "title": "DelegateOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Verify a delegation token and return the facts it carries (§5.5).",
+          "properties": {
+            "op": {
+              "const": "verify_delegation",
+              "type": "string"
+            },
+            "token": {
+              "description": "The token, as base64url.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "token"
+          ],
+          "title": "VerifyDelegationOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Accept a delegation token from another kernel (§5.5): record the `delegates` edge into the\ncurrent actor, carrying the exposure the chain reports, and bound the actor's authority by\nthe token.",
+          "properties": {
+            "op": {
+              "const": "accept_delegation",
+              "type": "string"
+            },
+            "token": {
+              "description": "The token, as base64url.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "token"
+          ],
+          "title": "AcceptDelegationOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Revoke a delegation block (§8.4): every token that contains it is refused from now on.",
+          "properties": {
+            "op": {
+              "const": "revoke_delegation",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why it is revoked.",
+              "type": "string"
+            },
+            "revocation_id": {
+              "description": "The block's revocation identifier, in hex.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "revocation_id",
+            "reason"
+          ],
+          "title": "RevokeDelegationOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Static facts about this kernel.",
           "properties": {
             "op": {
@@ -913,6 +1101,59 @@
         },
         {
           "additionalProperties": false,
+          "description": "A delegation token, the facts it carries, and the events that recorded it.",
+          "properties": {
+            "events": {
+              "description": "The events the delegation emitted.",
+              "items": {
+                "$ref": "#/$defs/Event"
+              },
+              "type": "array"
+            },
+            "facts": {
+              "$ref": "#/$defs/DelegationFacts",
+              "description": "The facts it carries."
+            },
+            "result": {
+              "const": "delegation",
+              "type": "string"
+            },
+            "token": {
+              "description": "The token, as base64url.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "token",
+            "facts",
+            "events"
+          ],
+          "title": "DelegationResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The facts a verified delegation token carries.",
+          "properties": {
+            "facts": {
+              "$ref": "#/$defs/DelegationFacts",
+              "description": "The facts."
+            },
+            "result": {
+              "const": "delegation_facts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "facts"
+          ],
+          "title": "DelegationFactsResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Static facts about the kernel.",
           "properties": {
             "info": {
@@ -1072,6 +1313,126 @@
         "secret"
       ],
       "type": "string"
+    },
+    "DelegationFacts": {
+      "additionalProperties": false,
+      "description": "Facts a delegation token carries, after verification (§5.5).",
+      "properties": {
+        "act": {
+          "$ref": "#/$defs/ActorClaim",
+          "description": "The chain as an RFC 8693 `act` claim, the current actor outermost."
+        },
+        "actor": {
+          "description": "The current actor, the only one whose authority a decision uses.",
+          "type": "string"
+        },
+        "chain": {
+          "description": "Every actor, from the one the principal delegated to through the current one.",
+          "items": {
+            "description": "Opaque identifier of a node in the contact graph (§2.1). SPIFFE IDs are recommended for\nagents and services, e.g. `spiffe://example.org/agent/triage-bot`.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depth_left": {
+          "description": "How many more times the current actor may hand the authority on.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires_ms": {
+          "description": "When the delegation expires, in milliseconds since the Unix epoch: the earliest expiry any\nblock set.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exposed": {
+          "description": "Whether any delegator in the chain was exposed, infected or quarantined when it delegated.",
+          "type": "boolean"
+        },
+        "grants": {
+          "description": "The authority left after every hop narrowed it.",
+          "items": {
+            "$ref": "#/$defs/Grant"
+          },
+          "type": "array"
+        },
+        "hops": {
+          "description": "The hops after the first actor, in order.",
+          "items": {
+            "$ref": "#/$defs/DelegationHop"
+          },
+          "type": "array"
+        },
+        "issued": {
+          "$ref": "#/$defs/Hlc",
+          "description": "The minting kernel's causal time."
+        },
+        "issuer": {
+          "description": "Token public key, in hex, of the kernel that minted the token.",
+          "type": "string"
+        },
+        "principal": {
+          "description": "The principal on whose behalf every actor acts: RFC 8693's `sub`.",
+          "type": "string"
+        },
+        "revocation_ids": {
+          "description": "Revocation identifiers, one per block, in hex.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "issuer",
+        "principal",
+        "actor",
+        "chain",
+        "hops",
+        "grants",
+        "issued",
+        "expires_ms",
+        "depth_left",
+        "exposed",
+        "revocation_ids",
+        "act"
+      ],
+      "type": "object"
+    },
+    "DelegationHop": {
+      "additionalProperties": false,
+      "description": "One hop of a delegation chain, co-signed by the kernel that saw it happen (§5.5).",
+      "properties": {
+        "actor": {
+          "description": "The actor that received it.",
+          "type": "string"
+        },
+        "compartment": {
+          "$ref": "#/$defs/Seiqr",
+          "description": "The delegator's compartment at the hop, as the co-signing kernel knew it."
+        },
+        "delegator": {
+          "description": "The actor that handed its authority on.",
+          "type": "string"
+        },
+        "hlc": {
+          "$ref": "#/$defs/Hlc",
+          "description": "The co-signing kernel's causal time at the hop."
+        },
+        "signer": {
+          "description": "Token public key, in hex, of the kernel that co-signed the hop.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "delegator",
+        "actor",
+        "hlc",
+        "compartment",
+        "signer"
+      ],
+      "type": "object"
     },
     "EdgeKind": {
       "description": "Kind of edge (§2.2): `delegates` (a task or authority handed to another node), `reads`,\n`writes`, `invokes` (a tool or server call), `derives` (credential lineage) and `publishes`.",
@@ -1507,6 +1868,91 @@
         },
         {
           "additionalProperties": false,
+          "description": "Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`\nuntil `expires_ms`, and ends early if any of `revocation_ids` is revoked.",
+          "properties": {
+            "actor": {
+              "description": "The agent that received it.",
+              "type": "string"
+            },
+            "delegator": {
+              "description": "Who handed the authority on: the principal, or the previous actor.",
+              "type": "string"
+            },
+            "depth_left": {
+              "description": "How many more times the agent may hand it on.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "expires_ms": {
+              "description": "When it expires, in milliseconds since the Unix epoch.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "grants": {
+              "description": "The authority it received, after every hop narrowed it.",
+              "items": {
+                "$ref": "#/$defs/Grant"
+              },
+              "type": "array"
+            },
+            "principal": {
+              "description": "The principal on whose behalf the agent acts.",
+              "type": "string"
+            },
+            "revocation_ids": {
+              "description": "Revocation identifiers of the delegation token's blocks, in hex, the agent's own last.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "delegated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "principal",
+            "delegator",
+            "actor",
+            "grants",
+            "expires_ms",
+            "depth_left",
+            "revocation_ids"
+          ],
+          "title": "Delegated",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A delegation block was revoked (§8.4): every token that contains it is refused, and every\nagent whose authority came through it loses that authority.",
+          "properties": {
+            "reason": {
+              "description": "Why it was revoked.",
+              "type": "string"
+            },
+            "revocation_id": {
+              "description": "The block's revocation identifier, in hex.",
+              "type": "string"
+            },
+            "type": {
+              "const": "delegation_revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "revocation_id",
+            "reason"
+          ],
+          "title": "DelegationRevoked",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "A quarantined node was released after meeting the release criteria (§9).",
           "properties": {
             "approved_by": {
@@ -1614,6 +2060,25 @@
       ],
       "type": "object"
     },
+    "Grant": {
+      "additionalProperties": false,
+      "description": "One grant of delegated authority (§5.5): an action and the resources it covers.",
+      "properties": {
+        "action": {
+          "description": "`call_tool`, `request_credential`, `mint_credential`, or `*` for all three.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "A node identifier, or a prefix followed by `*` for every node whose identifier starts with\nit. `*` alone covers every resource.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "resource"
+      ],
+      "type": "object"
+    },
     "Hlc": {
       "additionalProperties": false,
       "description": "Hybrid logical clock timestamp (§2.3), ordered by `(wall_ms, logical, node)`. It respects\ncausality across processes even when wall clocks drift. The derived order compares the fields\nin declaration order, which is exactly that lexicographic order.",
@@ -1680,6 +2145,16 @@
           "default": "",
           "description": "Extra Cedar policies. They are evaluated together with the baseline sink rule, whose `forbid`\npolicies always win, so extra policies can only narrow what the baseline permits (§6.6).",
           "type": "string"
+        },
+        "trust_domains": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Token public keys, in hex, of the kernels that may co-sign delegation hops for each SPIFFE\ntrust domain (§5.5). A hop whose delegator belongs to a listed trust domain counts only if\none of that domain's keys signed it; any other hop needs a trusted kernel's key.",
+          "type": "object"
         },
         "trusted_kernels": {
           "default": [],

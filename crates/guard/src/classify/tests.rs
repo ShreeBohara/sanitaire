@@ -816,6 +816,8 @@ fn agents_may_not_issue_or_revoke_through_the_broker() {
         "./x broker verify",
         "env -i script -qc 'sanitaire broker issue shop-push --session 5f0c' /dev/null",
         "sanitaire broker doctor",
+        "sanitaire broker exchange --session 5f0c < request.txt",
+        "printf 'grant_type=x' | /opt/bin/sanitaire broker exchange --session 5f0c",
         "sanitaire mcp run --credential shop-push=GITHUB_TOKEN -- sh -c 'echo $GITHUB_TOKEN'",
         "exec /usr/local/bin/sanitaire mcp run -- github-mcp-server stdio",
         "bash -c 'sanitaire mcp run -- server'",

@@ -52,6 +52,7 @@ fn fresh_kernel() -> Kernel {
         },
         key_seed: Some("11".repeat(32)),
         policies: String::new(),
+        trust_domains: std::collections::BTreeMap::new(),
         trusted_kernels: Vec::new(),
     })
     .unwrap();
@@ -101,6 +102,7 @@ fn gate(c: &mut Criterion) {
         authority: Standing::Trusted,
         confidentiality_ok: true,
         escalate: false,
+        in_scope: true,
     };
     c.bench_function("gate/cedar_evaluate", |b| {
         b.iter(|| {

@@ -149,6 +149,39 @@ Two operations serve a broker (see [the authority plane](/docs/authority)):
 The kernel never talks to a secret backend. It records what was requested and what was proven, so
 INV-5 (completion only once every revocation is verified) can be checked from the log alone.
 
+## Delegation
+
+A delegation token (§5.5, [ADR-0017](/docs/adr/0017-delegate-authority-as-biscuit-chains-the-verifier-combines))
+carries authority along `delegates` edges. The principal's kernel mints it for a first agent with
+some grants, an expiry and a depth limit. Each time an agent hands its authority on, its kernel
+appends a hop it co-signs with the delegator's compartment, optionally narrowing the grants, the
+expiry or the depth.
+
+| Operation | What it does |
+|---|---|
+| `mint_delegation` | A principal delegates to an agent: records the `delegates` edge and a `delegated` event, and returns the token and its facts |
+| `delegate` | The token's current actor hands its authority on, narrowed or not. The hop says whether the delegator was exposed, and the `delegates` edge exposes the delegate here if so. Refused for a quarantined delegator or a used-up depth |
+| `verify_delegation` | The facts a token carries: principal, chain, hops, grants left, expiry, depth left, exposure, revocation identifiers, and the chain as an RFC 8693 `act` claim |
+| `accept_delegation` | A token from another kernel: registers the delegator if needed, records the `delegates` edge (untrusted when the chain is exposed, so T1 exposes the actor), and bounds the actor's authority |
+| `revoke_delegation` | Refuses every token containing a block, and ends the authority of every agent whose chain contains it. Quarantine (T3) does this for the block that delegated to the quarantined node |
+
+The gate checks delegated authority as a Cedar fact, `in_scope`. The baseline's
+`outside-delegation` forbid denies an action outside the subject's latest delegation. It also
+denies every action once that delegation expires or loses a block. An agent never delegated to is
+unrestricted.
+
+Grants intersect across blocks, so no hop widens anything, a kernel's own hops included. Blocks
+carry facts only, and the verifier combines them in Rust, not Datalog. A block a holder appends
+without a kernel's signature makes the token invalid, and so does anything outside the vocabulary.
+`trust_domains` in the configuration binds a SPIFFE trust domain to the kernel keys allowed to mint,
+or co-sign hops, for it. Identifiers with the `spiffe` scheme must be valid SPIFFE IDs anywhere in
+the kernel.
+
+The key that signs each block's successor is derived from the key seed, the episode, the next log
+position and the request, so the same history mints the same token. That is what lets the
+`delegation` conformance vector pin tokens byte for byte. Its later steps take the tokens earlier
+steps minted (`bind`, resolved by `sanitaire conformance fill`).
+
 ## Evidence and tokens
 
 Every event is appended to a hash chain: `entry_hash = SHA-256(prev_hash ‖ JCS(event))`, with JCS
@@ -163,10 +196,12 @@ reads facts only from the authority block and from third-party blocks signed by 
 Anyone holding a token can append ordinary blocks, and their facts are ignored. That is safe: the
 facts that matter cannot be removed, and an appended block could otherwise forge an endorsement.
 A block that carries rules or checks makes the whole token invalid, and so do more than 64 blocks.
-Building Biscuit's authorizer runs every block's rules, so before it is built the kernel reads each
-block back with Biscuit's own printer and parser and refuses anything but facts. No Datalog from a
-token's holder ever runs: an automated review caught that the time budget had been the only thing
-bounding it.
+Building Biscuit's authorizer runs every block's rules, so before it is built the kernel decodes each
+block from the token's protobuf encoding and refuses anything but facts. No Datalog from a token's
+holder ever runs. An automated review caught that the time budget had been the only thing bounding
+it. The first fix read blocks back through Biscuit's printer, which does not escape names or strings,
+so a rule named `ok(1); //` printed as a fact and a comment and got through. Reading the encoding
+closes that.
 
 ## Bindings: one JSON boundary
 

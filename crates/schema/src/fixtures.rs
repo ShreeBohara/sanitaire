@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 
 use crate::{
     ApiRequest, ApiResponse, Argument, Checkpoint, ClockConfig, Confidentiality, EdgeKind,
-    Endorsement, Event, EventBody, EventId, GateAction, GateRequest, Hlc, Integrity, KernelConfig,
-    Label, LogEntry, NodeId, NodeKind, Outcome, Receipt, Rung, Seiqr, SpecVersion, Verdict,
+    Endorsement, Event, EventBody, EventId, GateAction, GateRequest, Grant, Hlc, Integrity,
+    KernelConfig, Label, LogEntry, NodeId, NodeKind, Outcome, Receipt, Rung, Seiqr, SpecVersion,
+    Verdict,
 };
 
 const EPISODE: &str = "ep-2026-11-14-clinejection-replay";
@@ -203,6 +204,36 @@ pub fn events() -> Vec<(&'static str, Event)> {
                 },
             ),
         ),
+        (
+            "event.delegated",
+            event(
+                10,
+                KERNEL,
+                EventBody::Delegated {
+                    principal: node(PRINCIPAL),
+                    delegator: node(TRIAGE_BOT),
+                    actor: node(RELEASE_AGENT),
+                    grants: vec![Grant {
+                        action: "request_credential".to_owned(),
+                        resource: "credential://npm/*".to_owned(),
+                    }],
+                    expires_ms: T0_MS + 3_600_000,
+                    depth_left: 0,
+                    revocation_ids: vec![HASH_A.repeat(2), HASH_B.repeat(2)],
+                },
+            ),
+        ),
+        (
+            "event.delegation_revoked",
+            event(
+                11,
+                KERNEL,
+                EventBody::DelegationRevoked {
+                    revocation_id: HASH_B.repeat(2),
+                    reason: format!("{RELEASE_AGENT} was quarantined"),
+                },
+            ),
+        ),
     ]
 }
 
@@ -259,6 +290,7 @@ fn kernel_config() -> KernelConfig {
         key_seed: Some("00".repeat(32)),
         policies: String::new(),
         trusted_kernels: Vec::new(),
+        trust_domains: std::collections::BTreeMap::new(),
     }
 }
 

@@ -207,6 +207,55 @@ evaluated, and so is one with more blocks than the verifier reads (64).
 Labels can only accumulate, because removing a block invalidates the token. The carrier formats for
 MCP `_meta`, A2A extensions and OTel attributes are specified separately in Phase 6.
 
+A verifier MUST read a token's blocks from their encoding, never from printed Datalog: a Biscuit
+printer that does not escape names and strings can make a rule print as a fact.
+
+### 5.5 Delegation
+
+Authority travels with a **delegation token**: a Biscuit carried along `delegates` edges.
+- **Authority block,** signed with the minting kernel's token key. It names the principal, the first
+  actor, the actor's **grants**, the issuing HLC, an expiry and a depth limit.
+- **Hop blocks.** Each later block is a third-party block signed by the kernel that saw the current
+  actor hand its authority on. It names the delegator and the new actor, the **delegator's
+  compartment** as that kernel knew it, and optionally narrower grants, an earlier expiry or a lower
+  depth limit.
+
+A grant is an action (`call_tool`, `request_credential`, `mint_credential`, or `*` for all three)
+and a resource pattern: a node identifier, or a prefix followed by `*`.
+
+Blocks carry facts only, and the verifier combines them:
+
+| Fact | Combination |
+|---|---|
+| Grants | Intersected: an action is allowed only if every block that carries grants allows it |
+| Expiry | The earliest |
+| Depth limit | Every limit applies: a block allowing `n` further hops allows at most `n` after it |
+| Exposure | The chain is exposed if any delegator was exposed, infected or quarantined at its hop |
+
+A verifier MUST refuse a token if any of these hold:
+- a block is not in the vocabulary, or carries a rule or check;
+- a hop is not a third-party block signed by a kernel it trusts for the delegator;
+- a hop's delegator is not the previous actor;
+- a hop does not follow the previous block in causal time;
+- a depth limit is exceeded;
+- the token has expired, or contains a revoked block (§8.4).
+
+So no block can widen what the token allows, and exposure a kernel recorded cannot be removed.
+
+**Trust domains.** A node identifier with the `spiffe` scheme MUST be a valid SPIFFE ID. A kernel
+may bind a SPIFFE trust domain to the keys allowed to mint, or co-sign hops, for it. A hop whose
+delegator belongs to a bound domain counts only if one of those keys signed it.
+
+**Recording.** A kernel that mints a delegation, hands one on, or accepts one from another kernel
+records the `delegates` edge into the new actor and a `delegated` event. It accepts one by verifying
+it. The edge carries an untrusted label when the chain is exposed, so the actor is exposed here too
+(T1). The `delegated` event bounds the actor's authority by the token's grants, expiry and blocks.
+A later delegation to the same actor replaces it.
+
+**Reading the chain.** The chain reads as an RFC 8693 `act` claim, the current actor outermost. As
+RFC 8693 requires, only the current actor's grants decide what it may do; the earlier actors
+matter for exposure.
+
 ## 6. The gate
 
 ### 6.1 Inputs
@@ -231,6 +280,7 @@ evaluation. Each argument carries a label. Facts are:
 | E | high | *coarse mode (default):* any | **deny** (fence) |
 | E | high | *refined mode:* all trusted or endorsed | allow |
 | E | high | *refined mode:* some untrusted, not endorsed | **deny**, and T2 (E → I) |
+| any | any action outside the subject's delegated authority (§5.5) | any | **deny**, never escalated |
 
 Refined mode is opt-in per sink. It holds even if the injection induced the call, because the
 call's effect is bounded by what the principal authorized: the attacker cannot redirect who, where
@@ -261,6 +311,9 @@ A credential request is a sink action on the credential node.
   derived credential requires that neither the minter nor the recipient is fenced.
 - Refined mode never applies to credential requests or minting. An exposed node must not hold
   high-sensitivity authority at all (§4.3, INV-1), however its arguments are labeled.
+- A credential issued to an agent that holds a delegation records the agent's chain (§5.5). A
+  delegation token MAY be exchanged for a credential (RFC 8693 token exchange); the token's grants
+  and the holder's gate MUST both allow it.
 
 ### 6.5 Determinism and failure
 
@@ -376,6 +429,15 @@ probe cannot see a fresh credential live must not issue it.
   `verified: true`.**
 - The **zombie window**, the time from revocation request to verification, is reported.
 
+### 8.4 Delegation revocation
+
+Revoking a delegation block refuses every token that contains it, so it ends the authority of the
+actor it delegated to and of everyone downstream of that actor. Quarantining a node (T3) MUST revoke
+the block that delegated to it. Each revocation is a `delegation_revoked` event.
+
+Kernels that do not share revocations still refuse an expired token, so a delegation's expiry
+bounds how long a revocation can go unseen elsewhere.
+
 ## 9. Recovery
 
 ### 9.1 Release criteria
@@ -448,6 +510,7 @@ These are checked by the TLA+ model (`specs/tla`) and, from Phase 2, by property
 | INV-4 (revocation closure) | The revoked set is closed under `derives`. |
 | INV-5 (verified completion) | Once containment is complete, every revocation is verified. |
 | INV-6 (monotone exposure) | Within an episode, a node in E or I never returns to S. |
+| INV-7 (narrowing delegation) | Along every delegation chain, each actor's authority is within its delegator's, and a chain with an exposed delegator stays exposed. Checked by property tests; not yet in the TLA+ model. |
 | LIVE-1 (completion) | With fair actuators and probes, every cascade eventually completes. |
 
 ## 12. Worked example: a Clinejection replay
@@ -470,6 +533,7 @@ The fixtures in `crates/schema/src/fixtures.rs` replay a Clinejection-style chai
 ## 13. Open questions for v0.2
 
 - Edge-level revocation in multi-parent derivation graphs (VERA, arXiv:2608.30091).
+- Distributing delegation revocations between kernels, rather than bounding them by expiry.
 - Quiescence for long-running asynchronous agents.
 - Merging logs from kernels that decided offline, without a control plane.
 - How endorsements compose across hops.
@@ -491,3 +555,4 @@ The fixtures in `crates/schema/src/fixtures.rs` replay a Clinejection-style chai
 - CORBA, arXiv:2502.14529.
 - Loopjacking, arXiv:2609.21081.
 - Biscuit specification; Cedar; OpenID AuthZEN Authorization API 1.0; MCP 2026-07-28; A2A v1.0.
+- RFC 8693 (OAuth 2.0 Token Exchange); SPIFFE ID specification.

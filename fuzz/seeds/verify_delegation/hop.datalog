@@ -1,0 +1,5 @@
+delegator("spiffe://example.org/agent/a");
+actor("agent://b");
+compartment("exposed");
+hop(2, 0, "kernel");
+may("call_tool", "tool://x");

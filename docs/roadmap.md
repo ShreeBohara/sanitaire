@@ -10,7 +10,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
-| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation and the MCP launcher |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher and delegation |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
 | 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
@@ -95,7 +95,12 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   [ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials))
 - [ ] A git credential helper behind the launcher
 - [ ] AWS STS (per-session deny, and a probe the session's policy allows) and 1Password backends
-- [ ] Biscuit on every delegation edge, RFC 8693 `act` chains, SPIFFE node identities
+- [x] Delegation tokens on every delegation edge: Biscuit chains whose hops kernels co-sign with
+  the delegator's compartment, combined by the verifier so authority only narrows; the gate's
+  `outside-delegation` rule; revocation by block, with quarantine ending what an agent handed on;
+  SPIFFE IDs validated and trust domains bound to kernel keys; RFC 8693 `act` chains on every grant
+  and in OpenBao's token metadata, and token exchange (`sanitaire broker exchange`)
+  ([ADR-0017](/docs/adr/0017-delegate-authority-as-biscuit-chains-the-verifier-combines))
 - [ ] Streamable-HTTP gateway and the AuthZEN decision API; agentgateway and ContextForge plugins
 - [ ] Typed declassification and value-level authority binding
 - [ ] Measured on MCPHunt, and the AgentDojo utility delta against agent-level taint

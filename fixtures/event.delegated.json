@@ -1,0 +1,29 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "actor": "spiffe://example.org/agent/release-agent",
+    "delegator": "spiffe://example.org/agent/triage-bot",
+    "depth_left": 0,
+    "expires_ms": 1794003600000,
+    "grants": [
+      {
+        "action": "request_credential",
+        "resource": "credential://npm/*"
+      }
+    ],
+    "principal": "spiffe://example.org/principal/maintainer",
+    "revocation_ids": [
+      "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a089f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c75260303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+    ],
+    "type": "delegated"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000010000
+  },
+  "id": "evt-0010",
+  "spec": "0.1"
+}

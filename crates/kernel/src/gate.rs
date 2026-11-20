@@ -31,7 +31,7 @@ pub const CEDAR_SCHEMA_JSON: &str = include_str!("../policy/sanitaire.cedarschem
 pub const DEFAULT_DENY: &str = "default-deny";
 
 /// Size of the gate's input space: every combination of [`Facts`].
-pub const FACT_COMBINATIONS: usize = 240;
+pub const FACT_COMBINATIONS: usize = 480;
 
 /// Upper bound on the evaluations one narrowing check may perform (per policy set), so a policy
 /// text that names thousands of entities fails cleanly instead of stalling the kernel.
@@ -53,6 +53,9 @@ pub struct Facts {
     pub confidentiality_ok: bool,
     /// Whether the sink escalates untrusted authority for clean subjects.
     pub escalate: bool,
+    /// Whether the action is within the authority delegated to the subject (§5.5). A subject that
+    /// was never given a delegation is unrestricted by this fact.
+    pub in_scope: bool,
 }
 
 impl Facts {
@@ -76,13 +79,16 @@ impl Facts {
                             [false, true]
                                 .into_iter()
                                 .flat_map(move |confidentiality_ok| {
-                                    [false, true].into_iter().map(move |escalate| Self {
-                                        compartment,
-                                        sensitivity,
-                                        refined,
-                                        authority,
-                                        confidentiality_ok,
-                                        escalate,
+                                    [false, true].into_iter().flat_map(move |escalate| {
+                                        [false, true].into_iter().map(move |in_scope| Self {
+                                            compartment,
+                                            sensitivity,
+                                            refined,
+                                            authority,
+                                            confidentiality_ok,
+                                            escalate,
+                                            in_scope,
+                                        })
                                     })
                                 })
                         })
@@ -135,6 +141,10 @@ impl Facts {
                 "escalate".to_owned(),
                 RestrictedExpression::new_bool(self.escalate),
             ),
+            (
+                "in_scope".to_owned(),
+                RestrictedExpression::new_bool(self.in_scope),
+            ),
         ])
         .map_err(|error| KernelError::Policy(error.to_string()))
     }
@@ -164,7 +174,8 @@ pub fn reference_verdict(facts: &Facts) -> Verdict {
         || (facts.compartment == Infected && high)
         || (facts.compartment == Exposed && high && !facts.refined)
         || (high && untrusted && !(facts.escalate && clean))
-        || !facts.confidentiality_ok;
+        || !facts.confidentiality_ok
+        || !facts.in_scope;
     if hard_deny {
         Verdict::Deny
     } else if high && untrusted {
@@ -571,6 +582,7 @@ mod tests {
             authority: Standing::Trusted,
             confidentiality_ok: true,
             escalate: false,
+            in_scope: true,
         };
         let ruling = engine
             .evaluate(&subject(), GateAction::CallTool, &sink(), &facts)
