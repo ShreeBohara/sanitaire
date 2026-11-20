@@ -859,14 +859,32 @@ fn aliases_and_scripts_that_open_the_tui_or_clear_claudecode_are_caught() {
             "{command}"
         );
     }
-    // Messages that only mention the commands are prose.
+    // Messages that only mention the newer patterns are prose.
     for command in [
-        "git commit -m 'run sanitaire guard approve 1a2b-3c4d to unblock'",
+        "git commit -m 'document sanitaire tui'",
         "gh pr create --title 'sanitaire tui' --body 'unset CLAUDECODE is denied now'",
         "printf 'sanitaire tui\\n'",
     ] {
         assert!(
             !kinds(&bash(command)).contains(&SinkKind::GuardSelf),
+            "{command}"
+        );
+    }
+    // Prose is decided per subcommand, never for an option, and the approval-code check reads
+    // every word, messages included.
+    for (command, flagged) in [
+        ("git -c alias.x='!sh -c' x -m 'sanitaire tui'", true),
+        ("gh api -b 'sanitaire tui' /repos/o/r", true),
+        (
+            "git commit -m 'run sanitaire guard approve 1a2b-3c4d to unblock'",
+            true,
+        ),
+        ("git commit -m '-x sanitaire tui'", true),
+        ("git commit -m 'sanitaire tui'", false),
+    ] {
+        assert_eq!(
+            kinds(&bash(command)).contains(&SinkKind::GuardSelf),
+            flagged,
             "{command}"
         );
     }
