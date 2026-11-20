@@ -10,8 +10,9 @@
 //! One event loop owns all state; reader threads only turn lines into events. A restart drains the
 //! calls in flight, stops the old server, starts a new one, and replays the client's `initialize`
 //! and `notifications/initialized` to it, swallowing the reply, so the client keeps talking to one
-//! server. Client messages that arrive meanwhile wait and keep their order. When nothing has
-//! happened for [`TICK`], the policy is told, so it can act without a request.
+//! server. Client messages that arrive meanwhile wait and keep their order. Every [`TICK`], by the
+//! clock rather than when traffic pauses, the policy is told, so it can act without a request: a
+//! chatty server or a client that only pings cannot starve it.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -32,7 +33,7 @@ const HANDSHAKE: Duration = Duration::from_secs(20);
 /// How long a server may take to exit once its input is closed.
 const GRACE: Duration = Duration::from_secs(3);
 
-/// How long the relay waits without an event before telling the policy.
+/// How often the policy is told the time, however busy the relay is.
 pub const TICK: Duration = Duration::from_secs(2);
 
 /// Client messages that are the session's own plumbing and never reach a credential: the
@@ -92,7 +93,7 @@ pub trait Policy {
     fn first_environment(&mut self) -> Vec<(String, String)>;
     /// What to do with a client request or notification that is not [`PLUMBING`].
     fn check(&mut self, message: &Value) -> Verdict;
-    /// Nothing has happened for [`TICK`].
+    /// Another [`TICK`] has passed.
     fn tick(&mut self) {}
     /// The client has gone; the server is about to be stopped.
     fn finish(&mut self) {}
@@ -171,15 +172,20 @@ pub fn relay(
         initialized: false,
         waiting: VecDeque::new(),
     };
+    let mut last_tick = Instant::now();
     loop {
+        if last_tick.elapsed() >= TICK {
+            policy.tick();
+            last_tick = Instant::now();
+        }
         let event = match relay.waiting.pop_front() {
             Some(event) => event,
-            None => match relay.events.recv_timeout(TICK) {
+            None => match relay
+                .events
+                .recv_timeout(TICK.saturating_sub(last_tick.elapsed()))
+            {
                 Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => {
-                    policy.tick();
-                    continue;
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Ok(0),
             },
         };

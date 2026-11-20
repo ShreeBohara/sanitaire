@@ -290,15 +290,30 @@ impl Policy for Launcher {
     }
 
     fn tick(&mut self) {
-        // An agent may be fenced while nothing is asked of the server: a subagent the fence did
-        // not reach, or a release the guard performed. Revoke without waiting for a request.
+        // Things change while nothing is asked of the server: a subagent the fence did not reach
+        // is exposed, or Claude Code moves on to another session. Revoke without waiting for a
+        // request, judging the session the way `check` does, and failing closed.
         if self.credentials.is_empty() || self.held.fenced_out || self.live_grants().is_empty() {
             return;
         }
-        let Some(current) = self.held.session.clone() else {
-            return;
+        let current = self
+            .attribution
+            .recorded(&self.guard)
+            .or_else(|| self.held.session.clone());
+        let why = match current {
+            None => Some("nothing says which session the server works for".to_owned()),
+            Some(current) if self.held.session.as_deref() != Some(current.as_str()) => {
+                Some(format!(
+                    "Claude Code moved on to session {current}, which the credentials were not issued for"
+                ))
+            }
+            Some(current) => match ops::fenced(&self.guard, &current) {
+                Ok(None) => None,
+                Ok(Some(why)) => Some(why),
+                Err(error) => Some(format!("the session's record cannot be read ({error})")),
+            },
         };
-        if let Ok(Some(why)) = ops::fenced(&self.guard, &current) {
+        if let Some(why) = why {
             let outcome = self.revoke_held();
             self.held.fenced_out = true;
             log(&format!(

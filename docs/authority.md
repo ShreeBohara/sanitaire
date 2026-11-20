@@ -219,7 +219,9 @@ The launcher starts the real server as its child and relays MCP between them:
   infected or quarantined, a call is refused with `isError` and the reason, and other requests get
   an error. The server's credentials are revoked with proof if the fence has not already done it.
   The fence revokes what the main agent holds, so the launcher is what catches an exposed subagent.
-  It checks every two seconds while the server is idle, too.
+  It also checks every two seconds, busy or idle. It revokes the server's credentials as soon as the
+  session is fenced or Claude Code has moved on to another session, without waiting for a
+  request.
 - **It brings fresh credentials without the client noticing.** When the session is released, or
   Claude Code moves on to a new session after `/clear`, the next call does three things. It revokes
   what the server still holds, issues credentials for the session now running, and restarts the

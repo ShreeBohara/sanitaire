@@ -189,4 +189,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.6 (2026-11-19): AT7, the broker (ADR-0015).
 - v0.1.7 (2026-11-19): AT7 (e), (h) and (i), from automated review: receipts require the whole pinned key, derived credentials cannot outlive their parents, and provenance tokens carrying Datalog are refused before evaluation.
 - v0.1.8 (2026-11-19): AT7 (j)–(m), the MCP launcher (ADR-0016).
-- v0.1.9 (2026-11-19): from automated review: AT6 (f), agents may not run `sanitaire guard hook` (a forged event could reset an exposed session; this predates the launcher); AT7 (k) and (n), the launcher gates every message and its session record is protected the same way.
+- v0.1.9 (2026-11-19): from automated review: AT6 (f), agents may not run `sanitaire guard hook` (a forged event could reset an exposed session; this predates the launcher); AT7 (k) and (n), the launcher gates every message, checks the current session every two seconds by the clock, and its session record is protected the same way.

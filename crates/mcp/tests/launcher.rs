@@ -274,3 +274,24 @@ fn an_idle_server_loses_its_credentials_once_a_subagent_is_exposed() {
     assert_eq!(fixture.github.live_tokens(), 0);
     client.close();
 }
+
+#[test]
+fn an_idle_server_gives_up_the_old_sessions_credentials_after_clear() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    let first = token(&client.call("whoami"));
+    fixture.start(NEXT);
+    // Nothing is asked of the server; the old session's credential goes anyway.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while fixture.github.live_tokens() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fixture.github.live_tokens(), 0);
+    // The next request brings credentials for the session now running.
+    let second = token(&client.call("whoami"));
+    assert!(second.starts_with("ghs_") && second != first);
+    assert_eq!(fixture.github.live_tokens(), 1);
+    client.close();
+}
