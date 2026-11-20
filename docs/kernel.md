@@ -17,7 +17,7 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 | `label` | The label lattice and the endorsement check | §5 |
 | `gate` | Facts, the Cedar baseline, the reference sink rule, the narrowing check | §6 |
 | `evidence` | RFC 8785 hash chain and Ed25519 checkpoints | §10 |
-| `token` | Biscuit provenance tokens, with a 20 ms verification budget and a 900-fact cap per block | §5.4 |
+| `token` | Biscuit provenance tokens, with a 900-fact cap per block bounding verification and a 250 ms wall-clock backstop | §5.4 |
 | `kernel` | Compartment transitions T1–T4, the fence, the JSON API | §4 |
 | `conformance` | Vectors that pin observable behavior across runtimes | — |
 

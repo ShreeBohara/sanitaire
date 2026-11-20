@@ -26,10 +26,13 @@ use crate::KernelError;
 /// A token public key (re-exported so callers need not depend on `biscuit-auth`).
 pub use biscuit_auth::PublicKey;
 
-/// Wall-clock budget for the Datalog queries that read a token. Biscuit's default (1 ms) makes
-/// verification fail spuriously on a loaded machine or under WebAssembly. The fact and iteration
-/// limits, which bound the work deterministically, keep Biscuit's defaults.
-pub const VERIFY_TIME_LIMIT: Duration = Duration::from_millis(20);
+/// Wall-clock backstop for the Datalog queries that read a token. The fact and iteration limits
+/// (Biscuit's defaults), with the cap on facts per block below, bound the work deterministically;
+/// the clock only guards against a stalled process. Tighter budgets made verification fail
+/// spuriously on a loaded machine or under WebAssembly: Biscuit's default of 1 ms, and 20 ms
+/// while the whole test suite ran beside a binding build. Whether data is trusted should depend on
+/// the token, not on what else the machine is doing.
+pub const VERIFY_TIME_LIMIT: Duration = Duration::from_millis(250);
 
 /// Most facts one block may carry. Biscuit refuses to evaluate more than 1,000 facts, so a label
 /// that would not fit is rejected when the token is minted, not when someone tries to verify it.
