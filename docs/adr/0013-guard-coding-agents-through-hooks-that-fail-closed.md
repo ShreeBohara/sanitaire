@@ -3,7 +3,8 @@ title: "ADR-0013: Guard coding agents through hooks that fail closed"
 description: sanitaire guard answers Claude Code's hooks from a per-session kernel rebuilt from its evidence log, holds approvable actions instead of submitting them, and binds approvals to the action's hash.
 ---
 
-**Status:** accepted · 2026-11-15
+**Status:** accepted · 2026-11-15 · the snapshot alternative is revisited in
+[ADR-0014](/docs/adr/0014-resume-from-a-snapshot-that-is-only-a-cache)
 
 ## Context
 Claude Code runs a command for each hook event and reads its exit code and output. Three facts

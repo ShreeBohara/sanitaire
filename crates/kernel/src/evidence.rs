@@ -48,6 +48,9 @@ pub fn entry_hash(prev_hash: &str, event: &Event) -> Result<String, KernelError>
 /// An append-only, hash-chained log of events.
 #[derive(Debug, Clone, Default)]
 pub struct EvidenceLog {
+    /// The entry before `entries`, when the kernel resumed from a snapshot and holds only the
+    /// entries after it.
+    base: Option<LogEntry>,
     entries: Vec<LogEntry>,
 }
 
@@ -55,7 +58,24 @@ impl EvidenceLog {
     /// A log that continues `entries`. The caller must already have verified them with
     /// [`verify_chain`].
     pub(crate) fn continuing(entries: Vec<LogEntry>) -> Self {
-        Self { entries }
+        Self {
+            base: None,
+            entries,
+        }
+    }
+
+    /// A log that continues `entries`, which follow `base`; earlier entries are not held.
+    pub(crate) fn continuing_from(base: LogEntry, entries: Vec<LogEntry>) -> Self {
+        Self {
+            base: Some(base),
+            entries,
+        }
+    }
+
+    /// The sequence number the next entry gets.
+    #[must_use]
+    pub fn next_seq(&self) -> u64 {
+        self.head().map_or(1, |head| head.seq + 1)
     }
 
     /// Appends `event` and returns its entry.
@@ -64,11 +84,10 @@ impl EvidenceLog {
     /// Fails if the event cannot be serialized.
     pub fn append(&mut self, event: Event) -> Result<&LogEntry, KernelError> {
         let prev_hash = self
-            .entries
-            .last()
+            .head()
             .map_or_else(|| GENESIS_HASH.to_owned(), |entry| entry.entry_hash.clone());
         let entry_hash = entry_hash(&prev_hash, &event)?;
-        let seq = self.entries.len() as u64 + 1;
+        let seq = self.next_seq();
         self.entries.push(LogEntry {
             seq,
             prev_hash,
@@ -78,7 +97,8 @@ impl EvidenceLog {
         Ok(&self.entries[self.entries.len() - 1])
     }
 
-    /// Every entry, in order.
+    /// The entries held, in order: every entry, unless the kernel resumed from a snapshot, in
+    /// which case those after the snapshot's base.
     #[must_use]
     pub fn entries(&self) -> &[LogEntry] {
         &self.entries
@@ -87,7 +107,7 @@ impl EvidenceLog {
     /// The latest entry.
     #[must_use]
     pub fn head(&self) -> Option<&LogEntry> {
-        self.entries.last()
+        self.entries.last().or(self.base.as_ref())
     }
 }
 
@@ -227,6 +247,26 @@ pub fn verify_checkpoint(
         _ => problems.push("checkpoint signature is invalid".to_owned()),
     }
     problems
+}
+
+/// HMAC-SHA256 (RFC 2104) of `message` under a 32-byte `key`.
+#[must_use]
+pub fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    let mut inner = [0x36_u8; 64];
+    let mut outer = [0x5c_u8; 64];
+    for (position, byte) in key.iter().enumerate() {
+        inner[position] ^= byte;
+        outer[position] ^= byte;
+    }
+    let inner = Sha256::new()
+        .chain_update(inner)
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(outer)
+        .chain_update(inner)
+        .finalize()
+        .into()
 }
 
 /// Derives a 32-byte key seed for `purpose` from a master seed, so one secret yields independent

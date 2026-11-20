@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use sanitaire_kernel::{
-    Kernel, evidence,
+    Kernel, KernelBuilder, evidence,
     graph::{Graph, can_be_exposed, carries_exposure},
     label::{bottom, flows_to, join},
 };
@@ -741,6 +741,50 @@ proptest! {
         prop_assert!(evidence::verify_chain(resumed.log()).is_empty());
         // The resumed kernel kept the original history as it was.
         prop_assert_eq!(&resumed.log()[..prefix], &original.log()[..prefix]);
+    }
+
+    /// A kernel resumed from a snapshot taken partway through another kernel's log, plus the
+    /// entries after it, is the kernel a full replay rebuilds: the same state, the same effects
+    /// for every later operation, and one hash chain.
+    #[test]
+    fn a_kernel_resumed_from_a_snapshot_is_the_one_a_full_replay_rebuilds(
+        before in prop::collection::vec(op(), 0..30),
+        cut in 0_usize..30,
+        after in prop::collection::vec(op(), 1..20),
+    ) {
+        let mut original = setup();
+        let cut = cut % (before.len() + 1);
+        let mut taken = None;
+        for (index, op) in before.iter().enumerate() {
+            if index == cut {
+                taken = Some((original.snapshot().unwrap(), original.log().len()));
+            }
+            apply(&mut original, op)?;
+        }
+        let (snapshot, at) =
+            taken.unwrap_or_else(|| (original.snapshot().unwrap(), original.log().len()));
+        let log = original.log().to_vec();
+        let mut resumed = KernelBuilder::new(config())
+            .resume_from_snapshot(snapshot, log[at - 1].clone(), log[at..].to_vec())
+            .unwrap();
+        register_sinks(&mut resumed);
+        prop_assert_eq!(observable(&original), observable(&resumed));
+        prop_assert_eq!(
+            original.snapshot().unwrap().state_json().unwrap(),
+            resumed.snapshot().unwrap().state_json().unwrap()
+        );
+        for op in &after {
+            let (a, b) = (original.log().len(), resumed.log().len());
+            apply(&mut original, op)?;
+            apply(&mut resumed, op)?;
+            prop_assert_eq!(bodies_since(&original, a), bodies_since(&resumed, b));
+        }
+        prop_assert_eq!(observable(&original), observable(&resumed));
+        // Timestamps differ (each clock runs on its own), so compare positions, not entries.
+        prop_assert_eq!(
+            original.log_head().map(|head| head.seq),
+            resumed.log_head().map(|head| head.seq)
+        );
     }
 }
 

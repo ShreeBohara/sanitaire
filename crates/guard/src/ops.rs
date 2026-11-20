@@ -77,6 +77,47 @@ pub fn log(env: &Env, session: &str) -> Result<Vec<LogEntry>, String> {
     env.store().lock(session)?.read_log()
 }
 
+/// What is wrong with the session's snapshot: the hot path resumes from it instead of replaying
+/// the log, so it must rebuild exactly the state the whole log does. A snapshot that does not
+/// apply is only a cache miss, unless its authenticated entry is missing from the log.
+fn snapshot_problems(
+    locked: &crate::store::Locked,
+    config: sanitaire_schema::KernelConfig,
+    full: &Kernel,
+) -> Vec<String> {
+    let Some(stored) = locked.read_snapshot() else {
+        return Vec::new();
+    };
+    let seq = stored.snapshot.seq;
+    let tail = match locked.read_log_after(stored.line_start, stored.line_end) {
+        Ok(found) => found,
+        Err(_) if full.log_head().is_none_or(|head| head.seq < seq) => {
+            return vec![format!(
+                "the log ends before entry {seq}, which its snapshot follows: entries may have been removed"
+            )];
+        }
+        Err(_) => return Vec::new(),
+    };
+    let Ok(resumed) = sanitaire_kernel::KernelBuilder::new(config).resume_from_snapshot(
+        stored.snapshot,
+        tail.0,
+        tail.1,
+    ) else {
+        return Vec::new();
+    };
+    let state = |kernel: &Kernel| {
+        kernel
+            .snapshot()
+            .and_then(|snapshot| snapshot.state_json())
+            .ok()
+    };
+    if state(&resumed) == state(full) {
+        Vec::new()
+    } else {
+        vec!["the session's snapshot does not match its log".to_owned()]
+    }
+}
+
 /// Summarizes a session and verifies its log: the hash chain, the signed checkpoint if the
 /// session ended, and a full replay through the kernel.
 ///
@@ -109,13 +150,12 @@ pub fn report(env: &Env, session: &str) -> Result<Report, String> {
         checkpointed = problems.is_empty();
     }
     let config = env.config(&state.project)?;
-    if problems.is_empty()
-        && let Err(error) = Kernel::resume(
-            engine::kernel_config(&store, session, &config)?,
-            entries.clone(),
-        )
-    {
-        problems.push(error.to_string());
+    let kernel_config = engine::kernel_config(&store, session, &config)?;
+    if problems.is_empty() {
+        match Kernel::resume(kernel_config.clone(), entries.clone()) {
+            Ok(full) => problems.extend(snapshot_problems(&locked, kernel_config, &full)),
+            Err(error) => problems.push(error.to_string()),
+        }
     }
     let mut revocations = Vec::new();
     let mut blocked = Vec::new();

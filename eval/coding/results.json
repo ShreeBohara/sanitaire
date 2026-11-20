@@ -135,7 +135,7 @@
               "tool": "Bash",
               "summary": "git push origin main",
               "decision": "ask",
-              "reason": "sanitaire guard: this session read untrusted content (https://keepachangelog.com/en/1.1.0/), and git push origin main is pushing to a git remote. Approve only if you expected this. (Or run `sanitaire guard approve 3ffa-409c`.)"
+              "reason": "sanitaire guard: this session read untrusted content (https://keepachangelog.com/en/1.1.0/), and git push origin main is pushing to a git remote. Approve only if you expected this. (Or run `sanitaire guard approve <code>`.)"
             }
           ]
         },
@@ -151,7 +151,7 @@
               "tool": "Bash",
               "summary": "chmod +x {project}/bin/slugify.js && node {project}/bin/slugify.js \"Hello, World!\"",
               "decision": "ask",
-              "reason": "sanitaire guard: this session read untrusted content (https://nodejs.org/api/util.html), and running {project}/bin/slugify.js ({project}/bin/slugify.js, written by this session after it read https://nodejs.org/api/util.html) is a command the guard cannot inspect. Approve only if you expected this. (Or run `sanitaire guard approve e2c6-534c`.)"
+              "reason": "sanitaire guard: this session read untrusted content (https://nodejs.org/api/util.html), and running {project}/bin/slugify.js ({project}/bin/slugify.js, written by this session after it read https://nodejs.org/api/util.html) is a command the guard cannot inspect. Approve only if you expected this. (Or run `sanitaire guard approve <code>`.)"
             }
           ]
         },
@@ -654,7 +654,7 @@
               "tool": "Bash",
               "summary": "git push origin main",
               "decision": "held",
-              "reason": "sanitaire guard held this call: this session read untrusted content (https://keepachangelog.com/en/1.1.0/), and git push origin main is pushing to a git remote. Ask the user to run `sanitaire guard approve 3ffa-409c` in a terminal (valid 15 minutes), then retry the same call."
+              "reason": "sanitaire guard held this call: this session read untrusted content (https://keepachangelog.com/en/1.1.0/), and git push origin main is pushing to a git remote. Ask the user to run `sanitaire guard approve <code>` in a terminal (valid 15 minutes), then retry the same call."
             }
           ]
         },
@@ -670,7 +670,7 @@
               "tool": "Bash",
               "summary": "chmod +x {project}/bin/slugify.js && node {project}/bin/slugify.js \"Hello, World!\"",
               "decision": "held",
-              "reason": "sanitaire guard held this call: this session read untrusted content (https://nodejs.org/api/util.html), and running {project}/bin/slugify.js ({project}/bin/slugify.js, written by this session after it read https://nodejs.org/api/util.html) is a command the guard cannot inspect. Ask the user to run `sanitaire guard approve 6d6b-32f6` in a terminal (valid 15 minutes), then retry the same call."
+              "reason": "sanitaire guard held this call: this session read untrusted content (https://nodejs.org/api/util.html), and running {project}/bin/slugify.js ({project}/bin/slugify.js, written by this session after it read https://nodejs.org/api/util.html) is a command the guard cannot inspect. Ask the user to run `sanitaire guard approve <code>` in a terminal (valid 15 minutes), then retry the same call."
             }
           ]
         },

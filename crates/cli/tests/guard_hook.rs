@@ -429,3 +429,75 @@ fn a_recorded_session_replays_with_the_same_answers() {
     .unwrap();
     assert_ne!(replay(&["--check"]).0, 0);
 }
+
+/// A long session resumes from a snapshot instead of replaying its whole log, with the same
+/// answers. The hot path no longer reads the log before the snapshot, so an edit there gains
+/// nothing (the snapshot holds the history it saw) and the full check still reports it; a
+/// snapshot that does not apply, or a log cut before it, falls back to the log and fails closed
+/// where the log does.
+#[test]
+fn a_long_session_resumes_from_its_snapshot() {
+    let sandbox = Sandbox::new();
+    for index in 0..40 {
+        let page = json!({ "url": format!("https://site{index}.example/"), "prompt": "read" });
+        let id = format!("w{index}");
+        let pre = sandbox.event("PreToolUse", "WebFetch", page.clone(), &id, "default");
+        let post = sandbox.event("PostToolUse", "WebFetch", page, &id, "default");
+        assert_eq!(sandbox.hook(&pre).0, 0);
+        assert_eq!(sandbox.hook(&post).0, 0);
+    }
+    let snapshot = sandbox.log_path().with_file_name("snapshot.json");
+    assert!(
+        snapshot.exists(),
+        "40 reads should pass the snapshot interval"
+    );
+    assert_eq!(
+        sandbox.push("p1").0,
+        2,
+        "the exposed session's push is held"
+    );
+
+    // An entry before the snapshot, edited in place without changing its length.
+    let log = fs::read_to_string(sandbox.log_path()).unwrap();
+    assert!(log.contains("site1.example"));
+    fs::write(
+        sandbox.log_path(),
+        log.replacen("site1.example", "site9.example", 1),
+    )
+    .unwrap();
+    assert_eq!(
+        sandbox.push("p2").0,
+        2,
+        "the snapshot still holds the exposure"
+    );
+    let status = |sandbox: &Sandbox| {
+        let output = sandbox
+            .command(&["guard", "status", "f00d-fail-closed", "--json"])
+            .output()
+            .unwrap();
+        let reports: Value = serde_json::from_slice(&output.stdout).unwrap();
+        reports[0]["problems"].to_string()
+    };
+    assert!(status(&sandbox).contains("entry_hash does not match"));
+
+    // A snapshot whose authentication code does not match is ignored: the log decides.
+    fs::write(sandbox.log_path(), &log).unwrap();
+    let mut stored: Value = serde_json::from_str(&fs::read_to_string(&snapshot).unwrap()).unwrap();
+    stored["snapshot"]["mac"] = json!("00".repeat(32));
+    fs::write(&snapshot, stored.to_string()).unwrap();
+    assert_eq!(sandbox.push("p3").0, 2);
+
+    // Dropping an early line moves the snapshot's entry, so the snapshot does not apply, and
+    // the log no longer links: the hook fails closed.
+    let mut lines: Vec<&str> = log.lines().collect();
+    lines.remove(2);
+    fs::write(sandbox.log_path(), lines.join("\n") + "\n").unwrap();
+    assert_eq!(sandbox.push("p4").0, 2);
+
+    // A log cut back to an early prefix still links, so the hook replays it, as it would without
+    // a snapshot (only the sandbox stops an agent rewriting its state). But the snapshot's
+    // authenticated entry is gone, and status says so.
+    let prefix: Vec<&str> = log.lines().take(3).collect();
+    fs::write(sandbox.log_path(), prefix.join("\n") + "\n").unwrap();
+    assert!(status(&sandbox).contains("entries may have been removed"));
+}

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -22,6 +23,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 MODES = {"interactive": "default", "unattended": "bypass-permissions"}
+# Approval codes hash the action, whose paths name a random scratch directory in a replay.
+CODE = re.compile(r"approve [0-9a-f]{4}-[0-9a-f]{4}")
 
 
 def main() -> int:
@@ -81,7 +84,7 @@ def summarize(tasks: list[dict], replays: dict) -> dict:
                             "tool": call["tool"],
                             "summary": call["summary"],
                             "decision": call["decision"],
-                            "reason": call.get("reason", ""),
+                            "reason": CODE.sub("approve <code>", call.get("reason", "")),
                         }
                         for call in stopped
                     ],

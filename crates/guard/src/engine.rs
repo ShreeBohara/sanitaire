@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sanitaire_kernel::{Kernel, evidence};
+use sanitaire_kernel::{Kernel, KernelBuilder, evidence};
 use sanitaire_schema::{
     Argument, ClockConfig, Confidentiality, EdgeKind, Endorsement, Event as KernelEvent, EventBody,
     GateAction, GateRequest, Hlc, Integrity, KernelConfig, Label, NodeId, NodeKind,
@@ -36,7 +36,7 @@ use crate::{
         Agent, Approval, ApprovalState, Covered, Exposure, FORMAT, LedgerEntry, Pending,
         PendingSource, Spawn, State, Taint,
     },
-    store::{Locked, Store},
+    store::{Locked, Store, StoredSnapshot},
 };
 
 /// The guard kernel's identity.
@@ -58,6 +58,10 @@ forbid (principal, action == Sanitaire::Action::"call_tool", resource == Sanitai
 
 /// At most this many exposure reasons are kept per agent, for messages.
 const EXPOSURES_PER_AGENT: usize = 8;
+
+/// Log entries after a snapshot before the guard writes a new one. Below this, replaying the
+/// entries is cheaper than rewriting the snapshot.
+const SNAPSHOT_EVERY: u64 = 32;
 
 /// The process environment the guard runs in.
 #[derive(Debug, Clone)]
@@ -392,7 +396,7 @@ fn session_start(env: &Env, input: &Input) -> Result<Outcome, String> {
     let places = env.places(input);
     let config = env.config(&places.project)?;
     let mut session = Session::open(env, input, config, places)?;
-    let fresh = session.persisted == 0;
+    let fresh = session.logged == 0;
     match input.source.as_deref() {
         Some("clear") => {
             session.reset(
@@ -584,6 +588,10 @@ pub struct Session {
     /// The bookkeeping.
     pub state: State,
     persisted: usize,
+    /// Sequence number of the log's latest entry when the session was opened: 0 for a new one.
+    logged: u64,
+    /// Sequence number of the entry the session's snapshot follows, if it resumed from one.
+    snapshot_seq: Option<u64>,
     config: Config,
     places: Places,
     registered: BTreeSet<String>,
@@ -620,18 +628,50 @@ impl Session {
     ) -> Result<Self, String> {
         let store = env.store();
         let locked = store.lock(session_id)?;
-        let entries = locked.read_log()?;
-        let persisted = entries.len();
         let kernel_config = kernel_config(&store, session_id, &config)?;
-        let kernel = if entries.is_empty() {
-            Kernel::new(kernel_config)
-        } else {
-            // Links only: `sanitaire guard status` recomputes every hash and checks the signed
-            // checkpoint. The agent must not be able to write the state directory at all (see
-            // the sandbox section of docs/guard.md), so a full check per call would buy little.
-            Kernel::resume_trusted(kernel_config, entries)
+        let policy_key = Kernel::policy_key(&kernel_config.policies);
+        let validated = store.validated_policies();
+        let builder = || match &validated {
+            Some(key) => KernelBuilder::new(kernel_config.clone()).validated_policies(key.clone()),
+            None => KernelBuilder::new(kernel_config.clone()),
+        };
+        // A snapshot saves reading and replaying the log up to it. It is a cache: whatever keeps
+        // it from applying (another build, a log edited or cut short, a bad authentication
+        // code), the whole log is replayed instead.
+        let resumed = locked.read_snapshot().and_then(|stored| {
+            let seq = stored.snapshot.seq;
+            let (base, tail) = locked
+                .read_log_after(stored.line_start, stored.line_end)
+                .ok()?;
+            let persisted = tail.len();
+            let kernel = builder()
+                .resume_from_snapshot(stored.snapshot, base, tail)
+                .ok()?;
+            Some((kernel, persisted, Some(seq)))
+        });
+        let (kernel, persisted, snapshot_seq) = match resumed {
+            Some(resumed) => resumed,
+            None => {
+                let entries = locked.read_log()?;
+                let persisted = entries.len();
+                let kernel = if entries.is_empty() {
+                    builder().build()
+                } else {
+                    // Links only: `sanitaire guard status` recomputes every hash and checks the
+                    // signed checkpoint. The agent must not be able to write the state directory at
+                    // all (see the sandbox section of docs/guard.md), so a full check per call
+                    // would buy little.
+                    builder().resume_trusted(entries)
+                }
+                .map_err(|error| format!("the session's evidence log does not resume ({error})"))?;
+                (kernel, persisted, None)
+            }
+        };
+        if validated.as_deref() != Some(policy_key.as_str()) {
+            // This build has just validated these policies, so later calls can skip it.
+            let _ = store.write_validated_policies(&policy_key);
         }
-        .map_err(|error| format!("the session's evidence log does not resume ({error})"))?;
+        let logged = kernel.log_head().map_or(0, |head| head.seq);
         let mut state: State = locked.read_state()?.unwrap_or_default();
         if state.format != 0 && state.format != FORMAT {
             return Err(format!(
@@ -659,6 +699,8 @@ impl Session {
                 .collect(),
             state,
             persisted,
+            logged,
+            snapshot_seq,
             config,
             places,
             registered: BTreeSet::new(),
@@ -1669,11 +1711,31 @@ impl Session {
             ));
         }
         let entries = self.kernel.log()[self.persisted..].to_vec();
-        self.locked.append_log(&entries)?;
+        let appended = self.locked.append_log(&entries)?;
+        if let (Some((line_start, line_end)), Some(head)) = (appended, self.kernel.log_head())
+            && head.seq - self.snapshot_seq.unwrap_or(0) >= SNAPSHOT_EVERY
+            && let Ok(snapshot) = self.kernel.snapshot()
+        {
+            // A cache: if it cannot be written, the next call replays more of the log.
+            let _ = self.locked.write_snapshot(&StoredSnapshot {
+                snapshot,
+                line_start,
+                line_end,
+            });
+        }
         for entry in std::mem::take(&mut self.ledger) {
             self.store.append_taint(&self.places.project, &entry)?;
         }
         self.state.updated_ms = env.now_ms;
+        // Expired approvals cannot be used: drop them, and prompts whose approval is gone, so the
+        // bookkeeping each call reads and writes stays small in a long session.
+        self.state
+            .approvals
+            .retain(|_, approval| approval.expires_ms > env.now_ms);
+        let approvals = &self.state.approvals;
+        self.state
+            .prompted
+            .retain(|_, code| approvals.contains_key(code));
         self.locked.write_state(&self.state)?;
         if !entries.is_empty()
             || journal
