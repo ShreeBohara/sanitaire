@@ -952,7 +952,8 @@ fn guard_command(words: &[Word]) -> bool {
         return true;
     }
     // Words that are only prose cannot run anything: a commit message, a pull request's title or
-    // body, text to print. Every other word is checked, inside quotes too.
+    // body, text to print. The newer checks below, which look for ordinary words inside quotes,
+    // skip them; the approval-code and `CLAUDECODE` checks look at every word, as they always have.
     let prose = prose_words(&texts);
     let spoken: Vec<&str> = texts
         .iter()
@@ -976,7 +977,7 @@ fn guard_command(words: &[Word]) -> bool {
             .iter()
             .any(|token| token.starts_with("--unset=CLAUDECODE"))
     };
-    if opens_tui(&spoken) || unsets_claudecode(&spoken) {
+    if opens_tui(&spoken) || unsets_claudecode(&texts) {
         return true;
     }
     // Inside one word, as in `expect -c 'spawn sanitaire guard approve 1a2b-3c4d'`: the program
@@ -989,7 +990,8 @@ fn guard_command(words: &[Word]) -> bool {
                 .filter(|c| *c != '-')
                 .all(|c| c.is_ascii_hexdigit())
     };
-    spoken.iter().any(|text| {
+    texts.iter().enumerate().any(|(position, text)| {
+        let prose = prose.contains(&position);
         let tokens: Vec<&str> = text
             .split(|c: char| {
                 c.is_whitespace()
@@ -1000,8 +1002,7 @@ fn guard_command(words: &[Word]) -> bool {
             })
             .filter(|token| !token.is_empty())
             .collect();
-        opens_tui(&tokens)
-            || unsets_claudecode(&tokens)
+        (!prose && (opens_tui(&tokens) || unsets_claudecode(&tokens)))
             || tokens.iter().enumerate().any(|(index, token)| {
                 let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
                 index >= 1
@@ -1014,30 +1015,32 @@ fn guard_command(words: &[Word]) -> bool {
     })
 }
 
-/// The positions of words that are only prose: what `echo` and `printf` print, and the values of
-/// git's and gh's message, title and body flags.
+/// The positions of words that are only prose: what `echo` and `printf` print, the message of
+/// `git commit`, `tag`, `merge`, `stash` and `notes`, and the title, body or notes of `gh pr`,
+/// `issue`, `release` and `gist`. A word starting with `-` is never prose.
 fn prose_words(texts: &[&str]) -> BTreeSet<usize> {
-    const FLAGS: &[&str] = &[
-        "-m",
-        "--message",
-        "-t",
-        "--title",
-        "-b",
-        "--body",
-        "--notes",
-    ];
-    match texts.first().map(|program| program_of(program)).as_deref() {
-        Some("echo" | "printf") => (1..texts.len()).collect(),
-        Some("git" | "gh") => (1..texts.len())
-            .filter(|index| {
-                FLAGS.contains(&texts[index - 1])
-                    || ["--message=", "--title=", "--body=", "--notes="]
-                        .iter()
-                        .any(|prefix| texts[*index].starts_with(prefix))
-            })
-            .collect(),
-        _ => BTreeSet::new(),
-    }
+    let has = |subcommands: &[&str]| texts.iter().skip(1).any(|text| subcommands.contains(text));
+    let flags: &[&str] = match texts.first().map(|program| program_of(program)).as_deref() {
+        Some("echo" | "printf") => {
+            return (1..texts.len())
+                .filter(|index| !texts[*index].starts_with('-'))
+                .collect();
+        }
+        Some("git") if has(&["commit", "tag", "merge", "stash", "notes"]) => &["-m", "--message"],
+        Some("gh") if has(&["pr", "issue", "release", "gist"]) => &[
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-n",
+            "--notes",
+            "--subject",
+        ],
+        _ => return BTreeSet::new(),
+    };
+    (1..texts.len())
+        .filter(|index| !texts[*index].starts_with('-') && flags.contains(&texts[index - 1]))
+        .collect()
 }
 
 /// Variables that make another program run code: preloaded libraries, shell startup files, and
