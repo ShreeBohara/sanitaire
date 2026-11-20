@@ -130,6 +130,11 @@ allow, such as credentials or the guard's own state, are submitted and denied at
   rotated any credentials it held. The context still holds what it read, so prefer `/clear`.
 - **Credentials to rotate.** If a session held credentials when it became exposed, the kernel's
   fence requests their revocation. The guard tells you, and `sanitaire guard status` lists them.
+- **Credentials the broker issued** are revoked for you. The guard queues their revocation with
+  the log entries that request it, and the broker revokes each one, parents first, as soon as the
+  call ends. It counts one done only when a probe shows it dead, and writes a receipt that verifies
+  offline. `sanitaire guard status` shows them as revoked, with whether the revocation is verified.
+  See [the authority plane](/docs/authority).
 
 ## Watching sessions
 
@@ -189,6 +194,7 @@ When the session ends, the guard signs a checkpoint over the log.
 ```bash
 sanitaire guard status          # recent sessions: compartments, why, what was held, what to rotate
 sanitaire guard log <session>   # the evidence log, one line per event (--json for raw entries)
+sanitaire guard key             # the public key checkpoints and receipts are signed with
 ```
 
 `status` recomputes every hash, checks the signed checkpoint and replays the log through the

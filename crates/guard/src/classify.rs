@@ -941,14 +941,21 @@ fn guard_command(words: &[Word]) -> bool {
         Some(&"taint") => tokens[index..].contains(&"--clear"),
         _ => false,
     };
+    // `sanitaire broker` issues and revokes credentials and uses the broker's own keys: that is
+    // for people, so agents may not run its commands (reading a receipt or the status is fine).
+    let brokers = |tokens: &[&str], index: usize| {
+        tokens.get(index) == Some(&"broker")
+            && matches!(
+                tokens.get(index + 1),
+                Some(&("issue" | "revoke" | "verify" | "doctor"))
+            )
+    };
     let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
     // As separate words, whatever runs them: a renamed copy of the binary, or a wrapper that
     // drives it through a terminal (`script`, `unbuffer`).
-    if texts
-        .iter()
-        .enumerate()
-        .any(|(index, text)| index >= 1 && *text == "guard" && changes(&texts, index + 1))
-    {
+    if texts.iter().enumerate().any(|(index, text)| {
+        index >= 1 && ((*text == "guard" && changes(&texts, index + 1)) || brokers(&texts, index))
+    }) {
         return true;
     }
     // Words that are only prose cannot run anything: a commit message, a pull request's title or
@@ -1003,6 +1010,13 @@ fn guard_command(words: &[Word]) -> bool {
             .filter(|token| !token.is_empty())
             .collect();
         (!prose && (opens_tui(&tokens) || unsets_claudecode(&tokens)))
+            || (!prose
+                && tokens.iter().enumerate().any(|(index, _)| {
+                    let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
+                    index >= 1
+                        && brokers(&tokens, index)
+                        && (program_of(before) == "sanitaire" || before.contains('/'))
+                }))
             || tokens.iter().enumerate().any(|(index, token)| {
                 let before = tokens[index.saturating_sub(1)].trim_start_matches('!');
                 index >= 1

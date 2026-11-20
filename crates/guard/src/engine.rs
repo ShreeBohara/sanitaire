@@ -45,6 +45,10 @@ pub const KERNEL_ID: &str = "spiffe://localhost/sanitaire/guard";
 /// The person at the keyboard: approvals and releases are theirs.
 pub const PRINCIPAL: &str = "principal://local-user";
 
+/// Prefix of the nodes of credentials the broker issued (`sanitaire-broker`), which it revokes
+/// itself.
+pub const BROKER_CREDENTIALS: &str = "credential://broker/";
+
 /// Policies the guard adds to the kernel's baseline. Both only narrow it: agents may never touch
 /// the guard's own state, and destructive actions need a person even in a clean session.
 pub const GUARD_POLICIES: &str = r#"
@@ -808,7 +812,53 @@ impl Session {
         Ok(())
     }
 
-    fn ensure_node(
+    /// How many of the kernel's log entries are already on disk.
+    pub(crate) fn persisted(&self) -> usize {
+        self.persisted
+    }
+
+    /// The session's whole log as written on disk, from the first entry.
+    pub(crate) fn read_log(&self) -> Result<Vec<sanitaire_schema::LogEntry>, String> {
+        self.locked.read_log()
+    }
+
+    /// Records that credential `to` was minted from the authority of `from` (§2.2).
+    pub(crate) fn derive(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let label = Label {
+            integrity: Integrity::Trusted,
+            confidentiality: Confidentiality::Secret,
+            origins: BTreeSet::from([NodeId(from.to_owned())]),
+            endorsements: Vec::new(),
+        };
+        let events = self
+            .kernel
+            .record_edge(
+                &NodeId(from.to_owned()),
+                &NodeId(to.to_owned()),
+                EdgeKind::Derives,
+                label,
+            )
+            .map_err(|error| error.to_string())?;
+        self.absorb(&events);
+        Ok(())
+    }
+
+    /// Requests revocation of credentials' derivation closures on the broker's behalf, as one
+    /// batch, parents first (§8).
+    pub(crate) fn revoke(&mut self, credentials: &[String], backend: &str) -> Result<(), String> {
+        let nodes: Vec<NodeId> = credentials
+            .iter()
+            .map(|credential| NodeId(credential.clone()))
+            .collect();
+        let events = self
+            .kernel
+            .revoke_all(&nodes, backend.to_owned())
+            .map_err(|error| error.to_string())?;
+        self.absorb(&events);
+        Ok(())
+    }
+
+    pub(crate) fn ensure_node(
         &mut self,
         node: &str,
         kind: NodeKind,
@@ -1349,7 +1399,10 @@ impl Session {
         }
     }
 
-    fn decide(&mut self, request: &GateRequest) -> Result<sanitaire_kernel::Ruling, String> {
+    pub(crate) fn decide(
+        &mut self,
+        request: &GateRequest,
+    ) -> Result<sanitaire_kernel::Ruling, String> {
         let ruling = self
             .kernel
             .decide(request)
@@ -1737,19 +1790,32 @@ impl Session {
                 _ => {}
             }
         }
-        if !self.revocations.is_empty() {
-            let credentials: Vec<String> = self
-                .revocations
-                .iter()
-                .map(|credential| credential.trim_start_matches("credential://").to_owned())
-                .collect();
+        // The broker revokes what it issued, and reports that itself; anything else the session
+        // held is for the user to rotate.
+        let rotate: Vec<String> = self
+            .revocations
+            .iter()
+            .filter(|credential| !credential.starts_with(BROKER_CREDENTIALS))
+            .map(|credential| credential.trim_start_matches("credential://").to_owned())
+            .collect();
+        if !rotate.is_empty() {
             notices.push(format!(
                 "sanitaire guard: this session held credentials when it became exposed: {}. Rotate them if the session may have been steered (`sanitaire guard status` lists them).",
-                credentials.join(", ")
+                rotate.join(", ")
             ));
         }
         let entries = self.kernel.log()[self.persisted..].to_vec();
         let appended = self.locked.append_log(&entries)?;
+        // The broker revokes what it issued, but outside this lock and possibly in another
+        // process: queue its requests durably first, so a hook killed now loses none of them.
+        let queued: Vec<&String> = self
+            .revocations
+            .iter()
+            .filter(|credential| credential.starts_with(BROKER_CREDENTIALS))
+            .collect();
+        if !queued.is_empty() {
+            self.locked.queue_revocations(&queued, env.now_ms)?;
+        }
         if let (Some((line_start, line_end)), Some(head)) = (appended, self.kernel.log_head())
             && head.seq - self.snapshot_seq.unwrap_or(0) >= SNAPSHOT_EVERY
             && let Ok(snapshot) = self.kernel.snapshot()

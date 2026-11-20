@@ -4,10 +4,12 @@
 useDefault = true
 
 [allowlist]
-description = "fake credentials in sanitaire scan fixtures and sanitaire guard tests"
+description = "fake credentials in sanitaire scan fixtures, sanitaire guard tests and the broker's test key"
 paths = [
   '''crates/scan/tests/fixtures/''',
   '''crates/guard/tests/replays/''',
   '''eval/incidents/results\.json''',
   '''crates/guard/src/classify/tests\.rs''',
+  # A throwaway RSA key the broker's tests sign GitHub App JWTs with; no App trusts it.
+  '''crates/broker/tests/fixtures/github-app-test-key\.pem''',
 ]

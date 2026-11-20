@@ -1,9 +1,11 @@
 //! The `sanitaire` command-line interface.
 //!
 //! `scan` finds attack paths for AI agents in a repository. `guard` is a provenance guard for
-//! Claude Code, run through its hooks. Schema and conformance tooling serve code generation.
+//! Claude Code, run through its hooks. `broker` issues credentials through the gate and revokes
+//! them with proof. Schema and conformance tooling serve code generation.
 //! `gateway`, `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
 
+mod broker;
 mod guard;
 
 use std::{
@@ -35,6 +37,9 @@ enum Command {
     Guard(guard::GuardCommand),
     /// Watch guard sessions live: compartments, actions waiting for you, what was stopped, and why.
     Tui(TuiArgs),
+    /// Issue short-lived credentials through the gate, and revoke them with proof.
+    #[command(subcommand)]
+    Broker(broker::BrokerCommand),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -132,6 +137,7 @@ fn main() -> Result<()> {
         Command::Scan(args) => scan(&args),
         Command::Guard(command) => guard::run(command),
         Command::Tui(args) => tui(&args),
+        Command::Broker(command) => broker::run(command),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),

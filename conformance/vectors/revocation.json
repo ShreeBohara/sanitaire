@@ -1,0 +1,477 @@
+{
+  "config": {
+    "clock": {
+      "start_ms": 1795000000000,
+      "step_ms": 1,
+      "type": "manual"
+    },
+    "episode": "conformance",
+    "kernel": "spiffe://example.org/sanitaire/broker-kernel",
+    "key_seed": "0202020202020202020202020202020202020202020202020202020202020202",
+    "policies": "",
+    "trusted_kernels": []
+  },
+  "description": "A broker revokes a credential and the one minted from it, parents first, without the fence: a probe before any revocation is refused, a non-credential cannot be revoked, revoking twice records nothing new, and a probe that still sees the credential live is recorded unverified until a later one shows it dead.",
+  "name": "revocation",
+  "steps": [
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/release-agent",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000000
+            },
+            "id": "1@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/release-agent",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "kind": "credential",
+              "node": "credential://broker/shop-push",
+              "sensitivity": "high",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000001
+            },
+            "id": "2@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "credential",
+        "node": "credential://broker/shop-push",
+        "op": "register_node",
+        "sensitivity": "high"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "kind": "credential",
+              "node": "credential://broker/shop-push/g-1",
+              "sensitivity": "high",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000002
+            },
+            "id": "3@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "credential",
+        "node": "credential://broker/shop-push/g-1",
+        "op": "register_node",
+        "sensitivity": "high"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "kind": "credential",
+              "node": "credential://broker/shop-push/g-2",
+              "sensitivity": "high",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000003
+            },
+            "id": "4@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "credential",
+        "node": "credential://broker/shop-push/g-2",
+        "op": "register_node",
+        "sensitivity": "high"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "from": "credential://broker/shop-push",
+              "kind": "derives",
+              "label": {
+                "confidentiality": "secret",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              },
+              "to": "credential://broker/shop-push/g-1",
+              "type": "edge_recorded"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000004
+            },
+            "id": "5@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "from": "credential://broker/shop-push",
+        "kind": "derives",
+        "label": {
+          "confidentiality": "secret",
+          "endorsements": [],
+          "integrity": "trusted",
+          "origins": []
+        },
+        "op": "record_edge",
+        "to": "credential://broker/shop-push/g-1"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "from": "credential://broker/shop-push/g-1",
+              "kind": "derives",
+              "label": {
+                "confidentiality": "secret",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              },
+              "to": "credential://broker/shop-push/g-2",
+              "type": "edge_recorded"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000005
+            },
+            "id": "6@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "from": "credential://broker/shop-push/g-1",
+        "kind": "derives",
+        "label": {
+          "confidentiality": "secret",
+          "endorsements": [],
+          "integrity": "trusted",
+          "origins": []
+        },
+        "op": "record_edge",
+        "to": "credential://broker/shop-push/g-2"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "action": "request_credential",
+              "argument_labels": {},
+              "policy": "high-sink",
+              "reasons": [
+                "permitted"
+              ],
+              "resource": "credential://broker/shop-push/g-1",
+              "subject": "spiffe://example.org/agent/release-agent",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000006
+            },
+            "id": "7@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "request_credential",
+          "arguments": {},
+          "resource": "credential://broker/shop-push/g-1",
+          "subject": "spiffe://example.org/agent/release-agent"
+        }
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: no revocation of credential://broker/shop-push/g-1 was requested",
+        "result": "error"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push/g-1",
+        "observed": "200",
+        "op": "record_probe",
+        "probe": "GET https://api.github.com/installation/repositories",
+        "verified": false
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: spiffe://example.org/agent/release-agent is not a credential or grant",
+        "result": "error"
+      },
+      "request": {
+        "backend": "github-app",
+        "credential": "spiffe://example.org/agent/release-agent",
+        "op": "revoke"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "backend": "github-app",
+              "credential": "credential://broker/shop-push/g-1",
+              "order": 0,
+              "type": "revocation_requested"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000007
+            },
+            "id": "8@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "backend": "github-app",
+              "credential": "credential://broker/shop-push/g-2",
+              "derived_from": "credential://broker/shop-push/g-1",
+              "order": 1,
+              "type": "revocation_requested"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000008
+            },
+            "id": "9@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "backend": "github-app",
+        "credential": "credential://broker/shop-push/g-1",
+        "op": "revoke"
+      }
+    },
+    {
+      "expect": {
+        "events": [],
+        "result": "events"
+      },
+      "request": {
+        "backend": "github-app",
+        "credential": "credential://broker/shop-push/g-1",
+        "op": "revoke"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "credential": "credential://broker/shop-push/g-1",
+              "observed": "401 Bad credentials",
+              "probe": "GET https://api.github.com/installation/repositories",
+              "type": "revocation_probed",
+              "verified": true
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000009
+            },
+            "id": "10@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push/g-1",
+        "observed": "401 Bad credentials",
+        "op": "record_probe",
+        "probe": "GET https://api.github.com/installation/repositories",
+        "verified": true
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "credential": "credential://broker/shop-push/g-2",
+              "observed": "200",
+              "probe": "GET https://api.github.com/installation/repositories",
+              "type": "revocation_probed",
+              "verified": false
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000010
+            },
+            "id": "11@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push/g-2",
+        "observed": "200",
+        "op": "record_probe",
+        "probe": "GET https://api.github.com/installation/repositories",
+        "verified": false
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "credential": "credential://broker/shop-push/g-2",
+              "observed": "401 Bad credentials",
+              "probe": "GET https://api.github.com/installation/repositories",
+              "type": "revocation_probed",
+              "verified": true
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000011
+            },
+            "id": "12@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push/g-2",
+        "observed": "401 Bad credentials",
+        "op": "record_probe",
+        "probe": "GET https://api.github.com/installation/repositories",
+        "verified": true
+      }
+    },
+    {
+      "expect": {
+        "credentials": [
+          "credential://broker/shop-push",
+          "credential://broker/shop-push/g-1",
+          "credential://broker/shop-push/g-2"
+        ],
+        "result": "closure"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push",
+        "op": "derivation_closure"
+      }
+    },
+    {
+      "expect": {
+        "checkpoint": {
+          "entry_hash": "30090fda530665fc83364d74ab76912afe98c9c5bb2355ee8cb8de54ef022c95",
+          "hlc": {
+            "logical": 0,
+            "node": "spiffe://example.org/sanitaire/broker-kernel",
+            "wall_ms": 1795000000012
+          },
+          "key_id": "ed25519:f5a8d0c02291800a",
+          "seq": 12,
+          "signature": "06d177f71891f3c86892bd14d92ddea649409a77ed7b9335280f76fa9cee97134b21b63e961948fa2bca22873e269140bf2deca92ab9c55f180048ef801e4102"
+        },
+        "result": "checkpoint"
+      },
+      "request": {
+        "op": "checkpoint"
+      }
+    }
+  ]
+}

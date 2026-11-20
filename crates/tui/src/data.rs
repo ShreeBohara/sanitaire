@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use sanitaire_guard::{
     Env,
-    engine::{PRINCIPAL, main_agent},
+    engine::{BROKER_CREDENTIALS, PRINCIPAL, main_agent},
     session::{Approval, ApprovalState, LedgerEntry, State},
 };
 use sanitaire_schema::{EdgeKind, EventBody, Integrity, LogEntry, Seiqr, Verdict};
@@ -202,8 +202,11 @@ pub struct Detail {
     pub stopped: Vec<Stopped>,
     /// The evidence log, newest first.
     pub timeline: Vec<Moment>,
-    /// Credentials whose revocation the guard requested.
+    /// Credentials whose revocation the guard requested and nobody revokes for you: rotate them.
     pub revocations: Vec<String>,
+    /// Credentials the broker issued and revokes itself, and whether a probe has shown each one
+    /// dead.
+    pub brokered: Vec<(String, bool)>,
     /// How many entries the evidence log has.
     pub log_entries: usize,
     /// Files exposed sessions wrote in the session's project, any session.
@@ -231,9 +234,29 @@ impl Detail {
         let entries: Vec<LogEntry> = lines(&directory.join("log.jsonl"));
         let mut timeline = Vec::new();
         let mut revocations = Vec::new();
+        let mut brokered: Vec<(String, bool)> = Vec::new();
         for entry in &entries {
-            if let EventBody::RevocationRequested { credential, .. } = &entry.event.body {
-                revocations.push(view.label(&credential.0));
+            match &entry.event.body {
+                EventBody::RevocationRequested { credential, .. }
+                    if credential.0.starts_with(BROKER_CREDENTIALS) =>
+                {
+                    brokered.push((credential.0.clone(), false));
+                }
+                EventBody::RevocationRequested { credential, .. } => {
+                    revocations.push(view.label(&credential.0));
+                }
+                EventBody::RevocationProbed {
+                    credential,
+                    verified: true,
+                    ..
+                } => {
+                    for (revoked, verified) in &mut brokered {
+                        if *revoked == credential.0 {
+                            *verified = true;
+                        }
+                    }
+                }
+                _ => {}
             }
             if let Some(moment) = moment(view, entry) {
                 timeline.push(moment);
@@ -254,6 +277,7 @@ impl Detail {
             stopped,
             timeline,
             revocations,
+            brokered,
             log_entries: entries.len(),
             ledger: store.taint_ledger(&view.state.project),
         }
@@ -433,6 +457,15 @@ fn moment(view: &SessionView, entry: &LogEntry) -> Option<Moment> {
             None,
             Tone::Good,
         ),
+        EventBody::RevocationRequested { credential, .. }
+            if credential.0.starts_with(BROKER_CREDENTIALS) =>
+        {
+            make(
+                format!("broker revoking {}", label(credential)),
+                None,
+                Tone::Normal,
+            )
+        }
         EventBody::RevocationRequested { credential, .. } => make(
             format!("rotate {}: revocation requested", label(credential)),
             None,

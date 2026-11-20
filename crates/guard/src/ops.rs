@@ -3,8 +3,13 @@
 //! Approving and releasing change what an agent may do, so the CLI asks for them only from an
 //! interactive terminal, and the hook denies any agent command that tries to run them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use sanitaire_kernel::{Kernel, evidence};
-use sanitaire_schema::{Checkpoint, EventBody, LogEntry, Rung, Seiqr, Verdict};
+use sanitaire_schema::{
+    Checkpoint, EventBody, GateAction, GateRequest, LogEntry, NodeId, NodeKind, Rung, Seiqr,
+    Sensitivity, Verdict,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -30,8 +35,12 @@ pub struct Report {
     pub exposures: Vec<Exposure>,
     /// Approval requests still waiting.
     pub pending: Vec<Approval>,
-    /// Credentials whose revocation the kernel requested.
+    /// Credentials whose revocation the kernel requested and nobody can revoke for you: rotate
+    /// them.
     pub revocations: Vec<String>,
+    /// Credentials the broker issued whose revocation was requested, and whether a probe has
+    /// shown each one dead.
+    pub brokered: Vec<(String, bool)>,
     /// Decisions that denied or escalated, newest last: action, resource, verdict, reasons.
     pub blocked: Vec<Value>,
     /// Untrusted paths.
@@ -158,11 +167,28 @@ pub fn report(env: &Env, session: &str) -> Result<Report, String> {
         }
     }
     let mut revocations = Vec::new();
+    let mut brokered: Vec<(String, bool)> = Vec::new();
     let mut blocked = Vec::new();
     for entry in &entries {
         match &entry.event.body {
+            EventBody::RevocationRequested { credential, .. }
+                if credential.0.starts_with(engine::BROKER_CREDENTIALS) =>
+            {
+                brokered.push((credential.0.clone(), false));
+            }
             EventBody::RevocationRequested { credential, .. } => {
                 revocations.push(credential.0.trim_start_matches("credential://").to_owned());
+            }
+            EventBody::RevocationProbed {
+                credential,
+                verified: true,
+                ..
+            } => {
+                for (revoked, verified) in &mut brokered {
+                    if revoked == &credential.0 {
+                        *verified = true;
+                    }
+                }
             }
             EventBody::Decision {
                 action,
@@ -196,6 +222,7 @@ pub fn report(env: &Env, session: &str) -> Result<Report, String> {
             .cloned()
             .collect(),
         revocations,
+        brokered,
         blocked,
         taints: state.taints.keys().cloned().collect(),
         log_entries: entries.len(),
@@ -311,4 +338,303 @@ pub fn clear_taints(env: &Env, project: &str, paths: &[String]) -> Result<usize,
     });
     store.write_taints(project, &kept)?;
     Ok(cleared.len())
+}
+
+// ----- Credentials the broker issues ------------------------------------------------------------
+
+/// A credential the broker is about to mint for an agent of a session the guard knows (§6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    /// The session.
+    pub session: String,
+    /// The agent that will hold it; the session's main agent when `None`.
+    pub holder: Option<String>,
+    /// The configured credential it is minted under, e.g. `credential://broker/shop-push`.
+    pub root: String,
+    /// The new grant's own node, e.g. `credential://broker/shop-push/g-1f2e…`.
+    pub grant: String,
+    /// The grant it is minted from, when it is derived from another grant's authority. Its holder
+    /// is the minter, and must be allowed to mint (`mint_credential`).
+    pub parent: Option<String>,
+    /// Sensitivity of the credential.
+    pub sensitivity: Sensitivity,
+}
+
+/// A credential issue in progress: the session stays locked from the gate's answer until the
+/// grant is recorded, so it cannot become exposed in between.
+pub struct Issuing {
+    session: Session,
+    issue: Issue,
+    holder: String,
+    requests: Vec<GateRequest>,
+}
+
+impl std::fmt::Debug for Issuing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Issuing")
+            .field("issue", &self.issue)
+            .field("holder", &self.holder)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Locks the session and asks its gate whether `issue` may proceed: the holder must be allowed
+/// to obtain the grant (`request_credential`) and, for a derived grant, the parent's holder must be
+/// allowed to mint it for the holder (`mint_credential`). Nothing is recorded yet.
+///
+/// # Errors
+/// Fails if the guard does not know the session or the holder, the parent is not a live grant of
+/// the session, or the gate refuses; the message says why.
+pub fn begin_issue(env: &Env, issue: &Issue) -> Result<Issuing, String> {
+    let mut session = open(env, &issue.session)?;
+    let holder = issue
+        .holder
+        .clone()
+        .unwrap_or_else(|| engine::main_agent(&issue.session));
+    if !session.state.agents.contains_key(&holder) {
+        return Err(format!(
+            "{holder} is not an agent of session {}",
+            issue.session
+        ));
+    }
+    session.ensure_node(&issue.root, NodeKind::Credential, Some(issue.sensitivity))?;
+    session.ensure_node(&issue.grant, NodeKind::Credential, Some(issue.sensitivity))?;
+    let grant = NodeId(issue.grant.clone());
+    let mut requests = Vec::new();
+    if let Some(parent) = &issue.parent {
+        let parent_node = NodeId(parent.clone());
+        if session.kernel.revoked().contains(&parent_node) {
+            return Err(format!("{parent} has been revoked"));
+        }
+        let minter = session
+            .kernel
+            .holdings()
+            .iter()
+            .find(|(_, held)| held.contains(&parent_node))
+            .map(|(minter, _)| minter.clone())
+            .ok_or_else(|| format!("no agent of session {} holds {parent}", issue.session))?;
+        requests.push(GateRequest {
+            subject: minter,
+            action: GateAction::MintCredential,
+            resource: grant.clone(),
+            arguments: BTreeMap::new(),
+            recipient: Some(NodeId(holder.clone())),
+        });
+    }
+    requests.push(GateRequest {
+        subject: NodeId(holder.clone()),
+        action: GateAction::RequestCredential,
+        resource: grant,
+        arguments: BTreeMap::new(),
+        recipient: None,
+    });
+    for request in &requests {
+        let evaluation = session
+            .kernel
+            .evaluate(request)
+            .map_err(|error| error.to_string())?;
+        if evaluation.verdict != Verdict::Allow {
+            let who = &request.subject.0;
+            return Err(format!(
+                "the gate refuses to let {who} {} it ({}): credentials are never issued to an exposed, infected or quarantined agent",
+                if request.action == GateAction::MintCredential {
+                    "mint"
+                } else {
+                    "obtain"
+                },
+                evaluation.reasons.join(", ")
+            ));
+        }
+    }
+    Ok(Issuing {
+        session,
+        issue: issue.clone(),
+        holder,
+        requests,
+    })
+}
+
+impl Issuing {
+    /// The agent that will hold the credential.
+    #[must_use]
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
+
+    /// Records the minted grant: its `derives` edge and the gate's decisions, which make the
+    /// holder hold it. Call it only once the credential exists.
+    ///
+    /// # Errors
+    /// Fails if the log cannot be written, or the gate's decision differs from its answer in
+    /// [`begin_issue`]. The caller must then revoke the credential it minted.
+    pub fn record(mut self, env: &Env, journal: Value) -> Result<String, String> {
+        let from = self
+            .issue
+            .parent
+            .clone()
+            .unwrap_or_else(|| self.issue.root.clone());
+        self.session.derive(&from, &self.issue.grant)?;
+        for request in &self.requests {
+            let ruling = self.session.decide(request)?;
+            if ruling.verdict != Verdict::Allow {
+                return Err(format!(
+                    "the gate changed its answer for {}: {}",
+                    self.issue.grant,
+                    ruling.reasons.join(", ")
+                ));
+            }
+        }
+        self.session.commit(env, journal)?;
+        Ok(self.holder)
+    }
+}
+
+/// Requests revocation of credentials and their derivation closures on the broker's behalf, and
+/// queues those it issued for it to carry out. Returns every credential newly requested, parents
+/// first.
+///
+/// # Errors
+/// Fails if the session cannot be opened, a credential is unknown, or the log cannot be written.
+pub fn revoke_credentials(
+    env: &Env,
+    session: &str,
+    credentials: &[String],
+    backend: &str,
+) -> Result<Vec<String>, String> {
+    let mut open = open(env, session)?;
+    let before: BTreeSet<NodeId> = open.kernel.revoked().clone();
+    open.revoke(credentials, backend)?;
+    let requested: Vec<String> = open.kernel.log()[open.persisted()..]
+        .iter()
+        .filter_map(|entry| match &entry.event.body {
+            EventBody::RevocationRequested { credential, .. } if !before.contains(credential) => {
+                Some(credential.0.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    open.commit(
+        env,
+        json!({ "at_ms": env.now_ms, "event": "revoke", "credentials": requested }),
+    )?;
+    Ok(requested)
+}
+
+/// A probe of a revoked credential, to record in its holder's evidence log (§8.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Probe {
+    /// The credential's node.
+    pub credential: String,
+    /// What was tried, e.g. `GET https://api.github.com/installation/repositories`.
+    pub probe: String,
+    /// What came back, e.g. `401 Bad credentials`.
+    pub observed: String,
+    /// Whether that shows the credential no longer works.
+    pub verified: bool,
+}
+
+/// Records probes in a session's evidence log.
+///
+/// # Errors
+/// Fails if the session cannot be opened, a credential's revocation was never requested, or the
+/// log cannot be written.
+pub fn record_probes(env: &Env, session: &str, probes: &[Probe]) -> Result<(), String> {
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let mut open = open(env, session)?;
+    for probe in probes {
+        open.kernel
+            .record_probe(
+                &NodeId(probe.credential.clone()),
+                probe.probe.clone(),
+                probe.observed.clone(),
+                probe.verified,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    open.commit(
+        env,
+        json!({ "at_ms": env.now_ms, "event": "probe", "probes": probes }),
+    )
+    .map(|_| ())
+}
+
+/// Credentials queued for the broker to revoke in a session, in the order they were requested.
+///
+/// # Errors
+/// Fails if the session's lock times out.
+pub fn queued_revocations(env: &Env, session: &str) -> Result<Vec<String>, String> {
+    let store = env.store();
+    if !store.has_queued_revocations(session) {
+        return Ok(Vec::new());
+    }
+    Ok(store.lock(session)?.queued_revocations())
+}
+
+/// Removes credentials the broker has finished with from a session's queue.
+///
+/// # Errors
+/// Fails if the session's lock times out or the queue cannot be rewritten.
+pub fn dequeue_revocations(env: &Env, session: &str, done: &[String]) -> Result<(), String> {
+    if done.is_empty() || !env.store().has_queued_revocations(session) {
+        return Ok(());
+    }
+    env.store().lock(session)?.dequeue_revocations(done)
+}
+
+/// A session's whole evidence log with a checkpoint over it, signed now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedLog {
+    /// Every entry, from the first.
+    pub entries: Vec<LogEntry>,
+    /// A checkpoint over the last entry.
+    pub checkpoint: Checkpoint,
+    /// The checkpoint public key, in hex.
+    pub checkpoint_key: String,
+    /// Hash of the policy in force (§10.3).
+    pub policy_hash: String,
+}
+
+/// Signs a checkpoint over a session's log and returns it with every entry, for a receipt.
+///
+/// # Errors
+/// Fails if the session cannot be opened or its log is empty.
+pub fn seal_log(env: &Env, session: &str) -> Result<SealedLog, String> {
+    let mut open = open(env, session)?;
+    let checkpoint = open
+        .kernel
+        .checkpoint()
+        .map_err(|error| error.to_string())?;
+    let info = open.kernel.info().map_err(|error| error.to_string())?;
+    let entries = open.read_log()?;
+    if entries.last().map(|entry| &entry.entry_hash) != Some(&checkpoint.entry_hash) {
+        return Err("the log on disk does not end where the kernel does".to_owned());
+    }
+    Ok(SealedLog {
+        entries,
+        checkpoint,
+        checkpoint_key: info.checkpoint_key,
+        policy_hash: info.policy_hash,
+    })
+}
+
+/// The guard's checkpoint public key, in hex, and its identifier: every session's checkpoints, and
+/// so every receipt, are signed with it. Public; pin it where receipts are checked.
+///
+/// # Errors
+/// Fails if the key seed cannot be read.
+pub fn checkpoint_key(env: &Env) -> Result<(String, String), String> {
+    let config = sanitaire_schema::KernelConfig {
+        kernel: NodeId(engine::KERNEL_ID.to_owned()),
+        episode: "checkpoint-key".to_owned(),
+        clock: sanitaire_schema::ClockConfig::System,
+        key_seed: Some(env.store().key_seed()?),
+        policies: String::new(),
+        trusted_kernels: Vec::new(),
+    };
+    let info = Kernel::new(config)
+        .and_then(|kernel| kernel.info())
+        .map_err(|error| error.to_string())?;
+    Ok((info.checkpoint_key, info.checkpoint_key_id))
 }
