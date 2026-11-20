@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use sanitaire_kernel::{Kernel, evidence, label::bottom};
+use sanitaire_kernel::{Kernel, KernelBuilder, Snapshot, evidence, label::bottom};
 use sanitaire_schema::{
     Argument, ClockConfig, Confidentiality, EdgeKind, EventBody, GateAction, GateRequest,
     Integrity, KernelConfig, Label, LogEntry, NodeId, NodeKind, Seiqr, Sensitivity, SinkProfile,
@@ -235,4 +235,92 @@ fn rehash(events: Vec<sanitaire_schema::Event>) -> Vec<LogEntry> {
             entry
         })
         .collect()
+}
+
+/// A snapshot partway through the log resumes, with the entries after it, only where it
+/// applies: the same build, kernel and key seed, the entry it follows, and a tail that continues
+/// that entry. Anything else is refused, so the caller replays the log.
+#[test]
+fn a_snapshot_resumes_only_where_it_applies() {
+    let mut kernel = exposed_agent();
+    let snapshot = kernel.snapshot().unwrap();
+    let at = kernel.log().len();
+    for reviewer in ["agent://reviewer", "agent://tester"] {
+        kernel
+            .register_node(node(reviewer), NodeKind::Agent, None, None)
+            .unwrap();
+    }
+    let log = kernel.log().to_vec();
+    let resume = |snapshot: Snapshot, base: &LogEntry, tail: &[LogEntry]| {
+        KernelBuilder::new(config("kernel://a")).resume_from_snapshot(
+            snapshot,
+            base.clone(),
+            tail.to_vec(),
+        )
+    };
+
+    let mut resumed = resume(snapshot.clone(), &log[at - 1], &log[at..]).unwrap();
+    assert_eq!(resumed.compartment(&node(AGENT)).unwrap(), Seiqr::Exposed);
+    assert_eq!(resumed.log_head(), kernel.log_head());
+    // New entries continue the one hash chain.
+    resumed
+        .register_node(node("agent://late"), NodeKind::Agent, None, None)
+        .unwrap();
+    let head = resumed.log_head().unwrap();
+    assert_eq!(head.seq, log.len() as u64 + 1);
+    assert_eq!(head.prev_hash, log[log.len() - 1].entry_hash);
+
+    // State edited to look clean: the authentication code no longer matches.
+    let mut edited = snapshot.clone();
+    edited.state["graph"]["nodes"][0]["compartment"] = serde_json::json!("susceptible");
+    assert!(resume(edited, &log[at - 1], &log[at..]).is_err());
+    // Another key seed's kernel does not accept it.
+    let other_seed = KernelConfig {
+        key_seed: Some("09".repeat(32)),
+        ..config("kernel://a")
+    };
+    assert!(
+        KernelBuilder::new(other_seed)
+            .resume_from_snapshot(snapshot.clone(), log[at - 1].clone(), log[at..].to_vec())
+            .is_err()
+    );
+    // Another build wrote it.
+    let mut stale = snapshot.clone();
+    stale.build = "0.0.0+0".to_owned();
+    assert!(resume(stale, &log[at - 1], &log[at..]).is_err());
+    // It follows another entry than the one given.
+    assert!(resume(snapshot.clone(), &log[at - 2], &log[at - 1..]).is_err());
+    // The tail does not continue the entry: one was removed.
+    assert!(resume(snapshot.clone(), &log[at - 1], &log[at + 1..]).is_err());
+    // A log cut short after the snapshot still resumes, to the state of what is left.
+    assert!(resume(snapshot, &log[at - 1], &log[at..at + 1]).is_ok());
+}
+
+/// A key from [`Kernel::policy_key`] skips validating exactly the policies it names. Callers
+/// store it after a build validated them; any other key leaves validation on.
+#[test]
+fn a_policy_key_skips_validation_only_for_its_policies() {
+    // Parses, but fails strict validation: the attribute does not exist.
+    let invalid =
+        "@id(\"typo\") forbid(principal, action, resource) when { principal.no_such == 1 };";
+    let config = KernelConfig {
+        policies: invalid.to_owned(),
+        ..config("kernel://a")
+    };
+    assert!(Kernel::new(config.clone()).is_err());
+    let other_key = Kernel::policy_key("");
+    assert!(
+        KernelBuilder::new(config.clone())
+            .validated_policies(other_key)
+            .build()
+            .is_err()
+    );
+    // With its own key the caller vouches for it, so it builds: the key is a cache, not a check.
+    assert!(
+        KernelBuilder::new(config)
+            .validated_policies(Kernel::policy_key(invalid))
+            .build()
+            .is_ok()
+    );
+    assert_ne!(Kernel::policy_key("a"), Kernel::policy_key("b"));
 }

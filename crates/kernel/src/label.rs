@@ -62,7 +62,7 @@ pub enum Standing {
 }
 
 /// Endorsements the kernel has recorded, keyed by id, each with the value it is bound to.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Endorsements {
     recorded: HashMap<String, (String, Endorsement)>,
 }

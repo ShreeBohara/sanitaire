@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d1f8166d63d2956fade80d82d31f3c125c2fa1a2135a9400b28503cc6aef6b0 # shrinks to before = [], cut = 0, after = [Edge { from: 0, to: 0, kind: Delegates, untrusted: false }]

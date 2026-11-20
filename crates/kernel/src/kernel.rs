@@ -9,6 +9,7 @@ use sanitaire_schema::{
     KernelConfig, KernelInfo, Label, LogEntry, NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity,
     SinkProfile, SpecVersion, TokenFacts, Verdict,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     KernelError,
@@ -67,6 +68,8 @@ pub struct Kernel {
     episode: String,
     clock: HybridClock,
     checkpoint_key: SigningKey,
+    /// Authenticates snapshots.
+    snapshot_key: [u8; 32],
     token_key: biscuit_auth::KeyPair,
     trusted_kernels: Vec<biscuit_auth::PublicKey>,
     graph: Graph,
@@ -87,6 +90,21 @@ impl Kernel {
     /// Fails if the identity or episode is empty, the key seed or a trusted key is malformed, or
     /// the extra policies do not validate.
     pub fn new(config: KernelConfig) -> Result<Self, KernelError> {
+        Self::build(config, None)
+    }
+
+    /// This build's name: the crate version and a hash of the kernel's sources and policies.
+    /// Snapshots and policy keys carry it, so another build never trusts them.
+    pub const BUILD: &'static str = env!("SANITAIRE_KERNEL_BUILD");
+
+    /// A key naming this build's validation of `policies`, for callers that store it after one
+    /// build validated them and pass it to [`KernelBuilder::validated_policies`] later.
+    #[must_use]
+    pub fn policy_key(policies: &str) -> String {
+        evidence::sha256_hex(format!("{}\n{policies}", Self::BUILD).as_bytes())
+    }
+
+    fn build(config: KernelConfig, validated: Option<&str>) -> Result<Self, KernelError> {
         if config.kernel.0.is_empty() || config.episode.is_empty() {
             return Err(KernelError::InvalidRequest(
                 "kernel and episode must not be empty".to_owned(),
@@ -111,14 +129,20 @@ impl Kernel {
             .iter()
             .map(|key| token::parse_public_key(key))
             .collect::<Result<Vec<_>, _>>()?;
+        let policy = if validated == Some(Self::policy_key(&config.policies).as_str()) {
+            PolicyEngine::unvalidated(&config.policies)?
+        } else {
+            PolicyEngine::new(&config.policies)?
+        };
         Ok(Self {
             clock: HybridClock::new(config.kernel.0.clone(), &config.clock),
             checkpoint_key: SigningKey::from_bytes(&evidence::derive_seed(&master, "checkpoint")),
+            snapshot_key: evidence::derive_seed(&master, "snapshot"),
             token_key: token::keypair_from_seed(&evidence::derive_seed(&master, "token"))?,
             trusted_kernels,
             graph: Graph::new(),
             sinks: BTreeMap::new(),
-            policy: PolicyEngine::new(&config.policies)?,
+            policy,
             endorsements: Endorsements::default(),
             holdings: BTreeMap::new(),
             revoked: BTreeSet::new(),
@@ -150,8 +174,7 @@ impl Kernel {
     /// (for example a transition whose `from` is not the node's compartment). A log that fails to
     /// resume must be treated as tampered with.
     pub fn resume(config: KernelConfig, entries: Vec<LogEntry>) -> Result<Self, KernelError> {
-        let problems = evidence::verify_chain(&entries);
-        Self::resume_checked(config, entries, &problems)
+        KernelBuilder::new(config).resume(entries)
     }
 
     /// Like [`Kernel::resume`], but checks only the log's sequence numbers and hash links, not
@@ -166,12 +189,11 @@ impl Kernel {
         config: KernelConfig,
         entries: Vec<LogEntry>,
     ) -> Result<Self, KernelError> {
-        let problems = evidence::verify_links(&entries);
-        Self::resume_checked(config, entries, &problems)
+        KernelBuilder::new(config).resume_trusted(entries)
     }
 
     fn resume_checked(
-        config: KernelConfig,
+        mut kernel: Self,
         entries: Vec<LogEntry>,
         problems: &[String],
     ) -> Result<Self, KernelError> {
@@ -181,36 +203,58 @@ impl Kernel {
                 problems.join("; ")
             )));
         }
-        let mut kernel = Self::new(config)?;
-        let mut last: Option<&Hlc> = None;
-        for entry in &entries {
-            let event = &entry.event;
-            let expected_id = format!("{}@{}", entry.seq, kernel.kernel.0);
-            if event.actor != kernel.kernel
-                || event.episode != kernel.episode
-                || event.id.0 != expected_id
-                || event.hlc.node != kernel.kernel.0
-            {
-                return Err(KernelError::InvalidRequest(format!(
-                    "entry {} was not emitted by this kernel and episode",
-                    entry.seq
-                )));
-            }
-            if last.is_some_and(|last| *last >= event.hlc) {
+        if let Some(last) = kernel.replay_entries(&entries, None)? {
+            kernel.clock.advance_past(&last);
+        }
+        kernel.check_consistency()?;
+        kernel.log = EvidenceLog::continuing(entries);
+        Ok(kernel)
+    }
+
+    /// Checks that this kernel, in this episode, emitted `entry`.
+    fn check_entry(&self, entry: &LogEntry) -> Result<(), KernelError> {
+        let event = &entry.event;
+        if event.actor != self.kernel
+            || event.episode != self.episode
+            || event.id.0 != format!("{}@{}", entry.seq, self.kernel.0)
+            || event.hlc.node != self.kernel.0
+        {
+            return Err(KernelError::InvalidRequest(format!(
+                "entry {} was not emitted by this kernel and episode",
+                entry.seq
+            )));
+        }
+        Ok(())
+    }
+
+    /// Replays `entries`, the first of which follows an entry stamped `last`. Returns the last
+    /// timestamp.
+    fn replay_entries(
+        &mut self,
+        entries: &[LogEntry],
+        mut last: Option<Hlc>,
+    ) -> Result<Option<Hlc>, KernelError> {
+        for entry in entries {
+            self.check_entry(entry)?;
+            if last.as_ref().is_some_and(|last| *last >= entry.event.hlc) {
                 return Err(KernelError::InvalidRequest(format!(
                     "entry {}: timestamps do not increase",
                     entry.seq
                 )));
             }
-            last = Some(&event.hlc);
-            kernel.replay(event).map_err(|error| {
+            last = Some(entry.event.hlc.clone());
+            self.replay(&entry.event).map_err(|error| {
                 KernelError::InvalidRequest(format!("entry {}: {error}", entry.seq))
             })?;
         }
-        // A kernel moves every node that exposure reaches into `exposed` (T1) in the same
-        // operation, so in a history it wrote no node is exposed in its current epoch while clean.
-        // A log whose transition was removed and whose hashes were recomputed fails here.
-        for (_, node) in kernel.graph.nodes() {
+        Ok(last)
+    }
+
+    /// A kernel moves every node that exposure reaches into `exposed` (T1) in the same operation,
+    /// so in a history it wrote no node is exposed in its current epoch while clean. A log whose
+    /// transition was removed and whose hashes were recomputed fails here.
+    fn check_consistency(&self) -> Result<(), KernelError> {
+        for (_, node) in self.graph.nodes() {
             if node.exposed_since().is_some()
                 && matches!(node.compartment, Seiqr::Susceptible | Seiqr::Recovered)
             {
@@ -220,11 +264,36 @@ impl Kernel {
                 )));
             }
         }
-        if let Some(last) = last {
-            kernel.clock.advance_past(last);
-        }
-        kernel.log = EvidenceLog::continuing(entries);
-        Ok(kernel)
+        Ok(())
+    }
+
+    /// The state after the log's latest entry, for a later process to resume from with
+    /// [`KernelBuilder::resume_from_snapshot`] instead of replaying the whole log.
+    ///
+    /// # Errors
+    /// Fails if the log is empty.
+    pub fn snapshot(&self) -> Result<Snapshot, KernelError> {
+        let Some(head) = self.log.head() else {
+            return Err(KernelError::InvalidRequest("the log is empty".to_owned()));
+        };
+        let state = SnapshotStateRef {
+            graph: &self.graph,
+            endorsements: &self.endorsements,
+            holdings: &self.holdings,
+            revoked: &self.revoked,
+        };
+        let mut snapshot = Snapshot {
+            format: SNAPSHOT_FORMAT,
+            build: Self::BUILD.to_owned(),
+            kernel: self.kernel.clone(),
+            episode: self.episode.clone(),
+            seq: head.seq,
+            entry_hash: head.entry_hash.clone(),
+            state: serde_json::to_value(&state)?,
+            mac: String::new(),
+        };
+        snapshot.mac = snapshot.mac_under(&self.snapshot_key)?;
+        Ok(snapshot)
     }
 
     /// Applies one logged event's effect on state, without emitting anything.
@@ -894,7 +963,14 @@ impl Kernel {
         evidence::sign_checkpoint(&self.checkpoint_key, &head, hlc)
     }
 
-    /// The evidence log.
+    /// The latest log entry, whether or not [`Kernel::log`] holds it.
+    #[must_use]
+    pub fn log_head(&self) -> Option<&LogEntry> {
+        self.log.head()
+    }
+
+    /// The evidence log: every entry, unless the kernel resumed from a snapshot, in which case the
+    /// entries after the snapshot's.
     #[must_use]
     pub fn log(&self) -> &[LogEntry] {
         self.log.entries()
@@ -1028,7 +1104,7 @@ impl Kernel {
     }
 
     fn emit_at(&mut self, hlc: Hlc, body: EventBody) -> Result<Event, KernelError> {
-        let seq = self.log.entries().len() + 1;
+        let seq = self.log.next_seq();
         let event = Event {
             spec: SpecVersion::V0_1,
             id: EventId(format!("{seq}@{}", self.kernel.0)),
@@ -1146,4 +1222,179 @@ fn worst(a: Seiqr, b: Seiqr) -> Seiqr {
         Seiqr::Quarantined => 3,
     };
     if severity(b) > severity(a) { b } else { a }
+}
+
+/// Builds a kernel, or resumes one, with options that [`Kernel::new`] and [`Kernel::resume`] do
+/// not take.
+#[derive(Debug, Clone)]
+pub struct KernelBuilder {
+    config: KernelConfig,
+    validated: Option<String>,
+}
+
+impl KernelBuilder {
+    /// A builder for a kernel configured by `config`.
+    #[must_use]
+    pub fn new(config: KernelConfig) -> Self {
+        Self {
+            config,
+            validated: None,
+        }
+    }
+
+    /// Skips validating the policies against the schema when `key` is [`Kernel::policy_key`] of
+    /// exactly the configured policies, as stored by a caller after an earlier build validated
+    /// them. Any other key is ignored and the policies are validated.
+    #[must_use]
+    pub fn validated_policies(mut self, key: impl Into<String>) -> Self {
+        self.validated = Some(key.into());
+        self
+    }
+
+    /// The kernel.
+    ///
+    /// # Errors
+    /// As [`Kernel::new`].
+    pub fn build(self) -> Result<Kernel, KernelError> {
+        Kernel::build(self.config, self.validated.as_deref())
+    }
+
+    /// As [`Kernel::resume`].
+    ///
+    /// # Errors
+    /// As [`Kernel::resume`].
+    pub fn resume(self, entries: Vec<LogEntry>) -> Result<Kernel, KernelError> {
+        let problems = evidence::verify_chain(&entries);
+        Kernel::resume_checked(self.build()?, entries, &problems)
+    }
+
+    /// As [`Kernel::resume_trusted`].
+    ///
+    /// # Errors
+    /// As [`Kernel::resume_trusted`].
+    pub fn resume_trusted(self, entries: Vec<LogEntry>) -> Result<Kernel, KernelError> {
+        let problems = evidence::verify_links(&entries);
+        Kernel::resume_checked(self.build()?, entries, &problems)
+    }
+
+    /// Resumes from `snapshot`, taken after the log entry `base`, then replays `tail`, the
+    /// entries after `base`. The result is the kernel [`Kernel::resume_trusted`] would rebuild
+    /// from the whole log, without reading the entries up to `base`.
+    ///
+    /// # Errors
+    /// Fails, so the caller replays the log instead, if another kernel build, kernel or episode
+    /// wrote the snapshot, its authentication code does not match, it does not follow `base`,
+    /// `tail` does not continue `base`, or replaying `tail` fails as in
+    /// [`Kernel::resume_trusted`].
+    pub fn resume_from_snapshot(
+        self,
+        snapshot: Snapshot,
+        base: LogEntry,
+        tail: Vec<LogEntry>,
+    ) -> Result<Kernel, KernelError> {
+        let stale =
+            |why: &str| KernelError::InvalidRequest(format!("the snapshot does not apply: {why}"));
+        if snapshot.format != SNAPSHOT_FORMAT || snapshot.build != Kernel::BUILD {
+            return Err(stale("another kernel build wrote it"));
+        }
+        if base.seq != snapshot.seq || base.entry_hash != snapshot.entry_hash {
+            return Err(stale("it follows another log entry"));
+        }
+        let mut prev = &base.entry_hash;
+        for (offset, entry) in (1..).zip(&tail) {
+            let seq = base.seq + offset;
+            if entry.seq != seq || &entry.prev_hash != prev {
+                return Err(KernelError::InvalidRequest(format!(
+                    "the log does not verify: entry {seq} does not continue the snapshot's entry"
+                )));
+            }
+            prev = &entry.entry_hash;
+        }
+        let mut kernel = self.build()?;
+        if snapshot.kernel != kernel.kernel || snapshot.episode != kernel.episode {
+            return Err(stale("another kernel or episode wrote it"));
+        }
+        if snapshot.mac_under(&kernel.snapshot_key)? != snapshot.mac {
+            return Err(stale("its authentication code does not match"));
+        }
+        kernel.check_entry(&base)?;
+        let state: SnapshotState = serde_json::from_value(snapshot.state)?;
+        kernel.graph = state.graph;
+        kernel.graph.restore()?;
+        kernel.endorsements = state.endorsements;
+        kernel.holdings = state.holdings;
+        kernel.revoked = state.revoked;
+        let last = kernel
+            .replay_entries(&tail, Some(base.event.hlc.clone()))?
+            .unwrap_or_else(|| base.event.hlc.clone());
+        kernel.check_consistency()?;
+        kernel.clock.advance_past(&last);
+        kernel.log = EvidenceLog::continuing_from(base, tail);
+        Ok(kernel)
+    }
+}
+
+/// Version of [`Snapshot`]'s own fields.
+const SNAPSHOT_FORMAT: u32 = 1;
+
+/// A kernel's state after one of its log entries, so that a later process can resume from it and
+/// replay only the entries after it ([`KernelBuilder::resume_from_snapshot`]).
+///
+/// A snapshot is a cache, never a record: the log stays the state. A snapshot names the kernel
+/// build that wrote it ([`Kernel::BUILD`]) and no other build reads it, it is authenticated with
+/// a key derived from the kernel's key seed, and resuming from it checks it against the log
+/// entry it follows. A caller that cannot resume from a snapshot replays the log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// The format of these fields.
+    pub format: u32,
+    /// [`Kernel::BUILD`] of the kernel that wrote it.
+    pub build: String,
+    /// The kernel.
+    pub kernel: NodeId,
+    /// Its episode.
+    pub episode: String,
+    /// Sequence number of the log entry the state follows.
+    pub seq: u64,
+    /// That entry's hash.
+    pub entry_hash: String,
+    /// The state, in the layout of the build that wrote it.
+    pub state: serde_json::Value,
+    /// HMAC-SHA256, in hex, over the canonical JSON of the other fields.
+    pub mac: String,
+}
+
+impl Snapshot {
+    fn mac_under(&self, key: &[u8; 32]) -> Result<String, KernelError> {
+        let mut fields = serde_json::to_value(self)?;
+        if let Some(fields) = fields.as_object_mut() {
+            fields.remove("mac");
+        }
+        let signed = evidence::canonical_json(&fields)?;
+        Ok(hex::encode(evidence::hmac_sha256(key, signed.as_bytes())))
+    }
+
+    /// The canonical JSON of its state, for comparing two snapshots of one log.
+    ///
+    /// # Errors
+    /// Fails if the state cannot be serialized.
+    pub fn state_json(&self) -> Result<String, KernelError> {
+        evidence::canonical_json(&self.state)
+    }
+}
+
+#[derive(Serialize)]
+struct SnapshotStateRef<'a> {
+    graph: &'a Graph,
+    endorsements: &'a Endorsements,
+    holdings: &'a BTreeMap<NodeId, BTreeSet<NodeId>>,
+    revoked: &'a BTreeSet<NodeId>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotState {
+    graph: Graph,
+    endorsements: Endorsements,
+    holdings: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    revoked: BTreeSet<NodeId>,
 }

@@ -245,12 +245,10 @@ impl PolicyEngine {
     /// # Errors
     /// Fails if a policy does not parse or validate.
     pub fn new(extra: &str) -> Result<Self, KernelError> {
-        let mut policies = PolicySet::new();
-        add_policies(&mut policies, BASELINE_POLICIES, None)?;
-        add_policies(&mut policies, extra, Some("extra:"))?;
+        let engine = Self::unvalidated(extra)?;
         let schema = Schema::from_json_str(CEDAR_SCHEMA_JSON)
             .map_err(|error| KernelError::Policy(error.to_string()))?;
-        let validation = Validator::new(schema).validate(&policies, ValidationMode::Strict);
+        let validation = Validator::new(schema).validate(&engine.policies, ValidationMode::Strict);
         if !validation.validation_passed() {
             // Cedar reports errors in hash order; sort them so the message is deterministic.
             let mut errors = validation
@@ -264,6 +262,19 @@ impl PolicyEngine {
             }
             return Err(KernelError::Policy(message));
         }
+        Ok(engine)
+    }
+
+    /// The baseline combined with `extra`, parsed but not validated against the schema: for
+    /// policies this kernel build validated before (see [`crate::Kernel::policy_key`]).
+    /// Validation is deterministic, and the schema is most of what building an engine costs.
+    ///
+    /// # Errors
+    /// Fails if a policy does not parse.
+    pub(crate) fn unvalidated(extra: &str) -> Result<Self, KernelError> {
+        let mut policies = PolicySet::new();
+        add_policies(&mut policies, BASELINE_POLICIES, None)?;
+        add_policies(&mut policies, extra, Some("extra:"))?;
         Ok(Self {
             policies,
             extra: extra.to_owned(),

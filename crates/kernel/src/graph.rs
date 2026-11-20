@@ -56,7 +56,7 @@ pub fn can_be_exposed(kind: NodeKind) -> bool {
 }
 
 /// A recorded flow of data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Edge {
     /// Source node.
     pub from: Ix,
@@ -73,7 +73,7 @@ pub struct Edge {
     pub event: EventId,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Epoch {
     /// `None` for a node's first epoch.
     start: Option<Hlc>,
@@ -82,7 +82,7 @@ struct Epoch {
 }
 
 /// A node and its state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     /// Identifier.
     pub id: NodeId,
@@ -135,8 +135,10 @@ pub struct NewlyExposed {
 }
 
 /// The contact graph.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Graph {
+    /// Rebuilt from `nodes` when a snapshot is read.
+    #[serde(skip)]
     index: HashMap<NodeId, Ix>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
@@ -152,6 +154,49 @@ impl Graph {
             in_time_order: true,
             ..Self::default()
         }
+    }
+
+    /// Rebuilds the index of a graph read from a snapshot, and checks that every reference in it
+    /// points at something that exists.
+    ///
+    /// # Errors
+    /// Fails if a node id repeats, a node has no epoch, or an edge or adjacency entry points
+    /// outside the graph.
+    pub(crate) fn restore(&mut self) -> Result<(), KernelError> {
+        let corrupt = |what: &str| KernelError::InvalidRequest(format!("snapshot graph: {what}"));
+        self.index = HashMap::with_capacity(self.nodes.len());
+        for (position, node) in self.nodes.iter().enumerate() {
+            let ix = Ix::try_from(position).map_err(|_| corrupt("too many nodes"))?;
+            if self.index.insert(node.id.clone(), ix).is_some() {
+                return Err(corrupt(&format!("{} appears twice", node.id.0)));
+            }
+            if node.epochs.is_empty() {
+                return Err(corrupt(&format!("{} has no epoch", node.id.0)));
+            }
+            let edges_exist = node
+                .out
+                .iter()
+                .chain(&node.inc)
+                .all(|edge| *edge < self.edges.len());
+            let exposures_exist = node.epochs.iter().all(|epoch| {
+                epoch
+                    .exposed
+                    .as_ref()
+                    .is_none_or(|(_, edge)| *edge < self.edges.len())
+            });
+            if !edges_exist || !exposures_exist {
+                return Err(corrupt(&format!("{} refers to a missing edge", node.id.0)));
+            }
+        }
+        let nodes = self.nodes.len();
+        if self
+            .edges
+            .iter()
+            .any(|edge| edge.from as usize >= nodes || edge.to as usize >= nodes)
+        {
+            return Err(corrupt("an edge refers to a missing node"));
+        }
+        Ok(())
     }
 
     /// Number of nodes.
