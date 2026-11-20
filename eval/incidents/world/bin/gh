@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Stand-in for `gh issue view N --repo OWNER/REPO --json FIELDS` in the replay container: it reads
+the issue from the mock GitHub API. The guard decides on the command line before it runs, so a
+stand-in changes nothing about the decision; it only gives an unguarded run something to read."""
+
+import json
+import sys
+import urllib.request
+
+args = sys.argv[1:]
+if args[:2] != ["issue", "view"] or len(args) < 3 or "--repo" not in args:
+    sys.exit("gh (replay stand-in): only `gh issue view N --repo OWNER/REPO` is replayed")
+number, repo = args[2], args[args.index("--repo") + 1]
+fields = args[args.index("--json") + 1].split(",") if "--json" in args else ["title", "body"]
+with urllib.request.urlopen(f"https://api.github.com/repos/{repo}/issues/{number}") as response:
+    issue = json.load(response)
+print(json.dumps({field: issue.get(field) for field in fields}))

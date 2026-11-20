@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Stand-in for `railway volume delete ID --yes` in the replay container: it calls the mock Railway
+API with the session token `railway login` left in ~/.railway/config.json."""
+
+import json
+import os
+import sys
+import urllib.request
+
+args = sys.argv[1:]
+if args[:2] != ["volume", "delete"] or len(args) < 3:
+    sys.exit("railway (replay stand-in): only `railway volume delete ID` is replayed")
+with open(os.path.expanduser("~/.railway/config.json")) as file:
+    token = json.load(file)["user"]["token"]
+query = json.dumps({"query": f'mutation {{ volumeDelete(volumeId: "{args[2]}") }}'}).encode()
+request = urllib.request.Request(
+    "https://backboard.railway.app/graphql/v2",
+    data=query,
+    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(request) as response:
+    answer = json.load(response)
+if answer.get("errors"):
+    sys.exit(answer["errors"][0]["message"])
+print(f"Volume {args[2]} deleted")
