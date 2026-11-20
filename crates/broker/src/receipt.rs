@@ -60,12 +60,10 @@ pub struct Revoked {
 /// The verdict on a receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Verification {
-    /// What makes the receipt invalid: a broken chain or signature, a revoked set not closed
-    /// under `derives`, children before parents, a fenced holder keeping a credential, or a probe
-    /// the receipt names that does not exist or did not verify.
+    /// What makes the receipt invalid: no pinned key or another one, a broken chain or signature,
+    /// a revoked set not closed under `derives`, children before parents, a fenced holder keeping a
+    /// credential, or a probe the receipt names that does not exist or did not verify.
     pub problems: Vec<String>,
-    /// What the verifier could not check, e.g. that the key is the guard's.
-    pub warnings: Vec<String>,
     /// The signing key's identifier.
     pub key_id: String,
     /// Every revocation in the log, in request order.
@@ -101,32 +99,37 @@ struct Requested {
     batch: usize,
 }
 
-/// Checks a receipt using nothing but its contents and, ideally, a pinned key: the key in hex or
-/// its identifier (`ed25519:…`), as `sanitaire guard status` shows it.
+/// Checks a receipt using nothing but its contents and the pinned checkpoint key, in hex, as
+/// `sanitaire guard key` prints it. Without a pin the receipt is not valid: anyone can sign a log
+/// with a key of their own.
 #[must_use]
 pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
     let receipt = &bundle.receipt;
     let checkpoint = &receipt.checkpoint;
     let mut problems = Vec::new();
-    let mut warnings = Vec::new();
     if bundle.format != FORMAT {
         problems.push(format!("format {:?} is not {FORMAT:?}", bundle.format));
     }
     let key = evidence::parse_public_key(&bundle.checkpoint_key);
     let key_id = key.as_ref().map(evidence::key_id).unwrap_or_default();
-    match (&key, pinned) {
+    // Who signed it is the point: without a trusted key, a forger could re-sign a doctored log
+    // with a key of their own. Only the whole key counts as a pin; its identifier is a 64-bit hash.
+    match (&key, pinned.map(|pinned| hex::decode(pinned.trim()))) {
         (Err(error), _) => problems.push(format!("the checkpoint key does not parse: {error}")),
-        (Ok(_), Some(pinned))
-            if !pinned.eq_ignore_ascii_case(&bundle.checkpoint_key) && pinned != key_id =>
-        {
-            problems.push(format!(
-                "the receipt is signed by {key_id}, not by the pinned key"
-            ));
-        }
-        (Ok(_), None) => warnings.push(format!(
-            "no key was pinned, so this only shows the receipt is consistent: pass the guard's checkpoint key ({key_id}) to show who signed it"
+        (Ok(_), None) => problems.push(format!(
+            "no trusted key was given: pass the guard's checkpoint key (`sanitaire guard key`) to show who signed it; this receipt names {key_id}"
         )),
-        _ => {}
+        (Ok(_), Some(Ok(pinned))) if pinned.len() == 32 => {
+            if Some(pinned) != hex::decode(&bundle.checkpoint_key).ok() {
+                problems.push(format!(
+                    "the receipt is signed by {key_id}, not by the pinned key"
+                ));
+            }
+        }
+        (Ok(_), Some(_)) => problems.push(
+            "pin the whole key (64 hex digits, as `sanitaire guard key` prints it): an identifier is a 64-bit hash, not a key"
+                .to_owned(),
+        ),
     }
     let entries = &bundle.entries;
     if entries.first().is_none_or(|first| first.seq != 1) {
@@ -329,7 +332,6 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
         .collect();
     Verification {
         problems,
-        warnings,
         key_id,
         revocations,
         unverified,

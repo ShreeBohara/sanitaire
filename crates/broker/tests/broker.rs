@@ -136,9 +136,11 @@ fn a_clean_session_gets_a_scoped_token_and_exposure_revokes_it_with_proof() {
     let mut truncated = bundles[0].clone();
     truncated.entries.pop();
     assert!(!receipt::verify(&truncated, Some(&key)).valid());
-    let other_key = "ed25519:0000000000000000";
-    assert!(!receipt::verify(&bundles[0], Some(other_key)).valid());
-    assert!(!receipt::verify(&bundles[0], None).warnings.is_empty());
+    // Only the guard's whole key counts as a pin: not another key, not the key's identifier, and
+    // not nothing.
+    assert!(!receipt::verify(&bundles[0], Some(&"00".repeat(32))).valid());
+    assert!(!receipt::verify(&bundles[0], Some(&verification.key_id)).valid());
+    assert!(!receipt::verify(&bundles[0], None).valid());
 }
 
 #[test]
@@ -164,6 +166,10 @@ fn derived_credentials_are_revoked_with_their_parent_even_where_the_backend_woul
         .unwrap()
         .grant;
     assert_eq!(child.parent.as_deref(), Some(parent.id.as_str()));
+    assert!(
+        child.expires_ms <= parent.expires_ms + 60_000,
+        "a child does not outlive its parent"
+    );
     // A child may not ask for more than its parent has.
     let error = issue(&fixture, "shop-admin", Some(&parent.id)).unwrap_err();
     assert!(error.contains("exceeds the parent"), "{error}");
@@ -542,4 +548,21 @@ fn the_hook_does_not_wait_for_another_broker_process() {
     let report = broker(&fixture).cascade(SESSION, Duration::from_secs(3));
     assert_eq!(report.verified.len(), 1, "{report:?}");
     assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn a_github_credential_cannot_be_derived_once_it_would_outlive_its_parent() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut parent = issue(&fixture, "shop-push", None).unwrap().grant;
+    // Ten minutes into the parent's hour, a fresh GitHub token would outlive it by ten.
+    parent.expires_ms -= 600_000;
+    broker(&fixture).store().save(&parent).unwrap();
+    let error = issue(&fixture, "shop-read", Some(&parent.id)).unwrap_err();
+    assert!(error.contains("outliving it"), "{error}");
+    assert_eq!(
+        fixture.github.live_tokens(),
+        1,
+        "nothing was minted for the child"
+    );
 }
