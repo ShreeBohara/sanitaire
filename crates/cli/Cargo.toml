@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true }
 sanitaire-guard = { workspace = true }
+sanitaire-tui = { workspace = true }
 sanitaire-kernel = { workspace = true }
 sanitaire-scan = { workspace = true }
 sanitaire-schema = { workspace = true }
