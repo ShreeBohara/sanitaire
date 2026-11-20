@@ -98,10 +98,21 @@ An approval is bound to the SHA-256 of the canonical action: the session, the to
 its input that decide what it does, and the content of any script or `package.json` the call runs.
 Approving one command never approves another, and approving `sh release.sh` does not carry over
 to a changed `release.sh`. Reusing
-one approval for a different operation (Loopjacking) is exactly what this prevents. Approving
-requires a person: the command refuses inside a Claude Code session (whose tools run with
-`CLAUDECODE` set) and when its standard input is not a terminal, and the hook denies any agent
-command that runs it, unsets `CLAUDECODE`, or drives a terminal. The endorsement records whether
+one approval for a different operation (Loopjacking) is exactly what this prevents.
+
+Approving requires a person, at a terminal they opened themselves:
+- The command refuses inside a Claude Code session, whose tools run with `CLAUDECODE` set, and
+  when its standard input is not a terminal.
+- It also refuses in a terminal that Claude Code or the Claude app started, such as the app's
+  terminal panel, which agents can type into. It finds out by walking up the processes that
+  started it, which a cleared `CLAUDECODE`, a borrowed pseudo-terminal or a renamed binary does
+  not change.
+- The hook denies agent commands that run it or `sanitaire tui`, inside quoted scripts and git or
+  gh aliases too, and commands that unset `CLAUDECODE`. That includes commands an MCP tool runs or
+  types into a terminal, such as `run_in_terminal`. Those get every shell rule, and their approval
+  prompt names the command.
+
+The endorsement records whether
 you approved in the permission prompt, in a terminal or in [the TUI](#watching-sessions). Claude
 Code shows a hook's prompt to you even in auto mode.
 
@@ -149,9 +160,9 @@ The selected session has four views:
 
 Approving and releasing in the TUI are as deliberate as `sanitaire guard approve`. The dialog
 shows the exact action and asks you to type a number shown only on screen, so keystrokes piped in
-blindly cannot confirm. Both are off when the TUI runs inside a Claude Code session, and the hook
-denies agent commands that open `sanitaire tui`, as it denies those that run
-`sanitaire guard approve`.
+blindly cannot confirm. Both are off in a terminal a person did not open themselves, by the
+same checks as `sanitaire guard approve`, and the hook denies agent commands that open
+`sanitaire tui`.
 
 The TUI reads the state directory without taking any session's lock, so watching never slows a
 hook down. `sanitaire tui --snapshot screen.svg` writes the current screen as an image, without a

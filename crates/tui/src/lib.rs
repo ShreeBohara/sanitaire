@@ -32,11 +32,12 @@ pub use theme::Theme;
 /// How often the TUI rereads the state directory.
 pub const REFRESH: Duration = Duration::from_secs(1);
 
-/// Why approving and releasing should be off in this process, if they should: inside a Claude
-/// Code session, whatever runs is the agent's.
+/// Why approving and releasing should be off in this process, if they should: whatever runs in a
+/// terminal Claude Code or the Claude app started could be an agent's
+/// ([`sanitaire_guard::person`]).
 #[must_use]
 pub fn read_only_reason() -> Option<String> {
-    std::env::var_os("CLAUDECODE").map(|_| "inside a Claude Code session".to_owned())
+    sanitaire_guard::person::absent_reason()
 }
 
 /// Runs the TUI until the user quits.

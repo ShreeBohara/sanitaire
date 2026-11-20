@@ -143,7 +143,8 @@ fn tui(args: &TuiArgs) -> Result<()> {
     let env = sanitaire_guard::Env::from_process();
     match &args.snapshot {
         Some(path) => {
-            let app = sanitaire_tui::App::new(env, sanitaire_tui::read_only_reason());
+            // A picture of the sessions; whether this process could approve is beside the point.
+            let app = sanitaire_tui::App::new(env, None);
             let svg = sanitaire_tui::snapshot(&app, args.size.0, args.size.1);
             std::fs::write(path, svg).with_context(|| format!("writing {}", path.display()))?;
             println!("wrote {}", path.display());
