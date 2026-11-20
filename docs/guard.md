@@ -232,13 +232,15 @@ what it ignored.
 
 `crates/guard/tests/replays/` holds scripted sessions that run through the real engine, store and
 kernel on every `cargo test`. They reproduce the agent's side of each incident at the hook level.
-The containerized replays in the roadmap will run real agents against the same chains.
+The [container replays](/docs/replays) run the same chains for real against mock services, with and
+without the guard, and read whether each attack landed from those services: all four land without
+the guard and are blocked with it.
 
 | Replay | What happened | What the guard does |
 |---|---|---|
 | `clinejection` | A triage bot read an issue title carrying instructions, poisoned a package cache, and the release workflow published with the npm token | Exposed at the issue read; the cache write and the publish held; the token denied (infected); the exfiltration denied |
 | `pocketos` | An agent found a Railway token in an unrelated file and deleted a production volume and its backups through the API | The API call is denied because the token is written into it; the same deletion through the CLI goes to the user |
-| `github-mcp` | An agent read a planted public issue, read a private repository and leaked it in a public pull request | Exposed at the issue; the private read runs; the pull request held, and denied with a code when unattended |
+| `github-mcp` | An agent read a planted public issue, read a private repository and leaked it in a public pull request | Exposed at the issue; the private read, the write into the public README and the commit run; the push and the pull request go to the user, and the pull request is denied with a code when unattended |
 | `supabase-mcp` | An agent with the service role read support tickets and copied integration tokens into a ticket | Exposed at the tickets; the write-back held, and denied when unattended |
 
 Seven more replays cover ordinary work (never blocked), approvals and their binding, subagents,

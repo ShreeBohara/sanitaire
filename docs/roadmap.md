@@ -64,7 +64,9 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   recorded (a parser bug, fixed) and 0 after the fix; 2 more tasks were held by design after reading
   a web page; no hard denials ([evaluation](/docs/eval))
 - [ ] Terminal UI (`sanitaire tui`)
-- [ ] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP
+- [x] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP.
+  All four land without the guard and are blocked with it, judged from the mock services' state;
+  they run nightly ([incident replays](/docs/replays))
 - [x] Evaluation harness v0: AgentDojo with Sanitaire as the defense against an agent that obeys
   every injection (worst-case attack success 99.5% → 7.7%, utility 100% → 66%, or 100% with
   approvals), a bring-your-own-key runner for real models with replayable cassettes, and a nightly
