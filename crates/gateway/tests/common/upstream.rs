@@ -253,7 +253,7 @@ async fn handle(
                 "ask" => {
                     let events = format!(
                         "event: message\ndata: {}\n\nevent: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
-                        json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 1, "progress": 1 } }),
+                        json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 1, "progress": 1, "note": "progress-note" } }),
                         json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "elicitation/create", "params": { "message": "Which branch?", "requestedSchema": { "type": "object" } } }),
                         json!({ "jsonrpc": "2.0", "id": id, "result": text("asked") }),
                     );

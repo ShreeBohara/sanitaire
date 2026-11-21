@@ -10,7 +10,15 @@ use sanitaire_gateway::{mcp, sse};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok((message, value)) = mcp::Message::parse(data) {
-        let _ = mcp::server_notification(&value);
+        let issued = mcp::Issued {
+            progress_token: value["params"].get("progressToken").cloned(),
+            subscription: value.get("id").cloned(),
+        };
+        let _ = mcp::server_notification(&value, &issued);
+        if let Ok(text) = std::str::from_utf8(data) {
+            let _ = mcp::relayed_header("traceparent", text, mcp::Relay::Plain);
+            let _ = mcp::relayed_header("mcp-protocol-version", text, mcp::Relay::Plain);
+        }
         let _ = mcp::client_notification(&value);
         if let Some(number) = value.get("n").and_then(serde_json::Value::as_number) {
             let _ = mcp::numbers_match(&String::from_utf8_lossy(data), number);
