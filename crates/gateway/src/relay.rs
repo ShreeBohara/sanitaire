@@ -107,15 +107,18 @@ pub async fn post(
             request(app, upstream, caller, id, method, params, raw, &headers).await
         }
         Message::Notification { method } => {
-            if !mcp::CLIENT_NOTIFICATIONS.contains(&method.as_str()) {
+            // Rebuilt from the protocol's fields, so it carries nothing else to the server.
+            let Some(rebuilt) = mcp::client_notification(&raw) else {
                 return rpc_error(
                     StatusCode::BAD_REQUEST,
                     &Value::Null,
                     mcp::REFUSED,
-                    &format!("{method} is not relayed: only the protocol's own notifications are"),
+                    &format!(
+                        "{method} is not relayed: only the protocol's own notifications are, with their own fields"
+                    ),
                 );
-            }
-            notification(&app, &upstream, &caller, &raw, &headers).await
+            };
+            notification(&app, &upstream, &caller, &rebuilt, &headers).await
         }
         Message::Response { id } => {
             client_response(&app, &upstream, &caller, &id, &raw, &headers).await
@@ -868,15 +871,15 @@ fn on_message(
             on_server_request(app, upstream, context, message, &method)
         }
         // A notification with words in it (a log message, a progress message, a task's result)
-        // reaches the caller like a result.
-        Some(_) if mcp::notification_carries_content(message) => {
-            if record_read(app, context).is_ok() {
-                Disposition::Relay
-            } else {
-                Disposition::Drop
+        // reaches the caller like a result. One without words loses anything else it carried.
+        Some(_) => {
+            let (relayed, carries_content) = mcp::server_notification(message);
+            if carries_content && record_read(app, context).is_err() {
+                return Disposition::Drop;
             }
+            *message = relayed;
+            Disposition::Relay
         }
-        Some(_) => Disposition::Relay,
     }
 }
 

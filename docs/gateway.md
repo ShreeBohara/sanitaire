@@ -127,7 +127,8 @@ an elicitation, is refused. An escalation needs a person, and the gateway has no
 is a refusal.
 
 Clients may send only the protocol's own notifications (`initialized`, `cancelled`, `progress`,
-`roots/list_changed`); anything else could carry data past the gate.
+`roots/list_changed`), rebuilt from their protocol fields: a cancellation's free-text reason, a
+progress message or a field of the client's own could carry data past the gate.
 
 ### Server profiles
 
@@ -177,7 +178,8 @@ A `sanitaire/` key a server sets itself is removed, so no server can claim a lab
 
 A server's notifications are flows too when they carry words: log messages, progress messages,
 task notifications and anything the gateway does not know. List changes, resource updates (a URI)
-and progress without a message are relayed as they are.
+and progress without a message carry none, and are rebuilt from their protocol fields before they
+are relayed, so nothing else a server puts in them gets through unlabelled.
 
 ### Definitions
 
@@ -222,7 +224,8 @@ otherwise the answer is 400 with error -32020, as the spec requires of servers. 
 must carry `MCP-Protocol-Version` (its `_meta` version), `Mcp-Method`, and `Mcp-Name` for the
 methods that define it. A legacy request needs none, but may not claim a modern version or name
 another method or tool. An `Mcp-Param-*` header must be one the tool declares with `x-mcp-header`,
-learned from the listings the gateway relays, and carry the argument's value; before the gateway
+learned from the listings the gateway relays, and carry the argument's value (numbers compared
+exactly, so two large integers that round to the same float stay apart); before the gateway
 has relayed the tool's definition, a client lists the tools and retries, as the spec has clients do
 after a header error. The gateway relays exactly the values it checked, so nothing between it and
 the server can route on a different one.
