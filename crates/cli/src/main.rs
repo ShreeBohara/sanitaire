@@ -2,11 +2,13 @@
 //!
 //! `scan` finds attack paths for AI agents in a repository. `guard` is a provenance guard for
 //! Claude Code, run through its hooks. `broker` issues credentials through the gate and revokes
-//! them with proof, and `mcp run` starts MCP servers with them. Schema and conformance tooling
-//! serve code generation.
-//! `gateway`, `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
+//! them with proof, and `mcp run` starts MCP servers with them. `gateway` serves MCP servers over
+//! HTTP, gating every call for callers that prove a SPIFFE identity, and the same decisions
+//! through the AuthZEN API. Schema and conformance tooling serve code generation.
+//! `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
 
 mod broker;
+mod gateway;
 mod guard;
 mod mcp;
 
@@ -45,6 +47,10 @@ enum Command {
     /// Run MCP servers with a withheld environment and credentials bound to the session.
     #[command(subcommand)]
     Mcp(mcp::McpCommand),
+    /// Serve MCP servers over HTTP to callers that prove a SPIFFE identity, gating every call on
+    /// provenance, and answer AuthZEN decision requests.
+    #[command(subcommand)]
+    Gateway(gateway::GatewayCommand),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -144,6 +150,7 @@ fn main() -> Result<()> {
         Command::Tui(args) => tui(&args),
         Command::Broker(command) => broker::run(command),
         Command::Mcp(command) => mcp::run(command),
+        Command::Gateway(command) => gateway::run(command),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),

@@ -1,6 +1,6 @@
 [package]
 name = "sanitaire-fuzz"
-description = "cargo-fuzz targets for the kernel's untrusted inputs: API requests, tokens, policies and events."
+description = "cargo-fuzz targets for untrusted inputs: the kernel's API requests, tokens, policies and events, and the gateway's messages."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -12,6 +12,8 @@ cargo-fuzz = true
 [dependencies]
 biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
 libfuzzer-sys = "0.4.13"
+ring = "0.17.14"
+sanitaire-gateway = { path = "../crates/gateway" }
 sanitaire-kernel = { path = "../crates/kernel" }
 sanitaire-schema = { path = "../crates/schema" }
 serde_json = "1.0.154"
@@ -37,6 +39,13 @@ bench = false
 [[bin]]
 name = "verify_delegation"
 path = "fuzz_targets/verify_delegation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_messages"
+path = "fuzz_targets/gateway_messages.rs"
 test = false
 doc = false
 bench = false

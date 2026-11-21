@@ -945,12 +945,15 @@ fn guard_command(words: &[Word]) -> bool {
     };
     // `sanitaire broker` issues and revokes credentials and uses the broker's own keys: that is
     // for people, so agents may not run its commands (reading a receipt or the status is fine).
+    // Nor may they run `sanitaire gateway token`: an agent that could mint itself a new identity
+    // would leave its exposure behind with the old one.
     let brokers = |tokens: &[&str], index: usize| {
-        tokens.get(index) == Some(&"broker")
+        (tokens.get(index) == Some(&"broker")
             && matches!(
                 tokens.get(index + 1),
                 Some(&("issue" | "exchange" | "revoke" | "verify" | "doctor"))
-            )
+            ))
+            || (tokens.get(index) == Some(&"gateway") && tokens.get(index + 1) == Some(&"token"))
     };
     // `sanitaire mcp run` starts a server with credentials; run by an agent, the server could
     // print them. The program is the guard, a path that could be a renamed copy of it, or anything

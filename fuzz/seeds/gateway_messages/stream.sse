@@ -1,0 +1,6 @@
+id: 1
+event: message
+data: {"jsonrpc":"2.0","id":"srv-1","method":"elicitation/create","params":{}}
+
+data: {"jsonrpc":"2.0","id":3,"result":{"content":[]}}
+
