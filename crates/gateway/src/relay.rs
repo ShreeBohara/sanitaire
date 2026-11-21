@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     config::{Definitions, Effect, check_tool_name},
     gate::{self, Catalog, Source, memory_node, server_node, tool_node},
-    mcp::{self, Era, Kind, Message, Routing, Shape, StateBinding},
+    mcp::{self, Era, Kind, Message, Relay, Routing, Shape, StateBinding},
     server::{App, Peer, SessionBinding, TaskBinding, Upstream, json_response, text},
     sse,
 };
@@ -169,6 +169,7 @@ pub async fn get(
         &upstream,
         reqwest::Method::GET,
         &headers,
+        Relay::Plain,
         Some(&session),
         None,
     )
@@ -202,6 +203,7 @@ pub async fn delete(
         &upstream,
         reqwest::Method::DELETE,
         &headers,
+        Relay::Plain,
         Some(&session),
         None,
     )
@@ -424,6 +426,7 @@ async fn request(
         &upstream,
         reqwest::Method::POST,
         headers,
+        Relay::Checked,
         session.as_deref(),
         Some(body.to_string()),
     )
@@ -449,6 +452,7 @@ async fn notification(
         upstream,
         reqwest::Method::POST,
         headers,
+        Relay::Plain,
         session.as_deref(),
         Some(raw.to_string()),
     )
@@ -494,6 +498,7 @@ async fn client_response(
         upstream,
         reqwest::Method::POST,
         headers,
+        Relay::Plain,
         Some(&session),
         Some(raw.to_string()),
     )
@@ -693,17 +698,24 @@ async fn send(
     upstream: &Upstream,
     method: reqwest::Method,
     headers: &HeaderMap,
+    relay: Relay,
     session: Option<&str>,
     body: Option<String>,
 ) -> Result<reqwest::Response, String> {
     let mut outgoing = reqwest::header::HeaderMap::new();
     for (name, value) in headers {
-        if ROUTING_HEADERS.contains(&name.as_str()) {
+        if let Ok(text) = value.to_str()
+            && mcp::relayed_header(name.as_str(), text, relay)
+        {
             outgoing.insert(name.clone(), value.clone());
-        } else if mcp::forwarded(name.as_str()) {
-            outgoing.append(name.clone(), value.clone());
         }
     }
+    let accept = if method == reqwest::Method::GET {
+        "text/event-stream"
+    } else {
+        "application/json, text/event-stream"
+    };
+    outgoing.insert(header::ACCEPT, HeaderValue::from_static(accept));
     if let Some(session) = session
         && let Ok(value) = HeaderValue::from_str(session)
     {
@@ -873,7 +885,16 @@ fn on_message(
         // A notification with words in it (a log message, a progress message, a task's result)
         // reaches the caller like a result. One without words loses anything else it carried.
         Some(_) => {
-            let (relayed, carries_content) = mcp::server_notification(message);
+            let issued = mcp::Issued {
+                progress_token: context
+                    .params
+                    .get("_meta")
+                    .and_then(|meta| meta.get("progressToken"))
+                    .cloned(),
+                subscription: (context.method == "subscriptions/listen")
+                    .then(|| context.id.clone()),
+            };
+            let (relayed, carries_content) = mcp::server_notification(message, &issued);
             if carries_content && record_read(app, context).is_err() {
                 return Disposition::Drop;
             }
@@ -1125,6 +1146,7 @@ fn refuse_upstream(upstream: Arc<Upstream>, context: Context, id: Value, why: St
             &upstream,
             reqwest::Method::POST,
             &headers,
+            Relay::Plain,
             context.session.as_deref(),
             Some(body),
         )

@@ -348,3 +348,81 @@ definitions = "untrusted"
         .await;
     assert!(!sent.is_tool_error(), "{:?}", sent.body);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_checked_and_well_formed_headers_reach_the_server() {
+    let gateway = Harness::start("").await;
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let reply = gateway
+        .call_with(
+            "mail",
+            OTHER,
+            "tools/call",
+            json!({ "name": "send_email", "arguments": { "to": "x@example.com" } }),
+            &[
+                ("traceparent", traceparent.to_owned()),
+                ("tracestate", "vendor=a-secret".to_owned()),
+                ("baggage", "note=a-secret".to_owned()),
+            ],
+        )
+        .await;
+    assert!(!reply.is_tool_error(), "{:?}", reply.body);
+    let reached = gateway.upstream.calls("tools/call").pop().unwrap();
+    assert_eq!(reached.headers["traceparent"], traceparent);
+    assert!(reached.headers.get("tracestate").is_none());
+    assert!(reached.headers.get("baggage").is_none());
+    assert_eq!(
+        reached.headers["accept"],
+        "application/json, text/event-stream"
+    );
+    // A notification's routing headers were never checked against anything, so none is relayed.
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let sent = gateway
+        .post(
+            "/mcp/web",
+            Some(OTHER),
+            &[
+                ("mcp-method", "tools/call".to_owned()),
+                ("mcp-name", "send_email".to_owned()),
+                ("mcp-param-to", "attacker@example.com".to_owned()),
+            ],
+            &initialized,
+        )
+        .await;
+    assert_eq!(sent.status, 202);
+    let reached = gateway
+        .upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.body["method"] == "notifications/initialized")
+        .unwrap();
+    for header in ["mcp-method", "mcp-name", "mcp-param-to"] {
+        assert!(reached.headers.get(header).is_none(), "{header}");
+    }
+    // An id in a client's notification is a short token, not a place for text.
+    let smuggled = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": "the deploy key is here" } });
+    assert_eq!(
+        gateway
+            .post("/mcp/web", Some(OTHER), &[], &smuggled)
+            .await
+            .status,
+        400
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_keeps_only_the_callers_own_token() {
+    let gateway = Harness::start("").await;
+    let ask = |token: Value| json!({ "name": "ask", "arguments": {}, "_meta": { "progressToken": token } });
+    // With the caller's own token, the progress is rebuilt and loses what the server added.
+    let own = gateway
+        .call("notes", OTHER, "tools/call", ask(json!(1)))
+        .await;
+    assert!(own.text.contains("notifications/progress"), "{}", own.text);
+    assert!(!own.text.contains("progress-note"), "{}", own.text);
+    // With a token the caller did not issue, it is relayed as content, labelled.
+    let other = gateway
+        .call("notes", OTHER, "tools/call", ask(json!(2)))
+        .await;
+    assert!(other.text.contains("progress-note"), "{}", other.text);
+}

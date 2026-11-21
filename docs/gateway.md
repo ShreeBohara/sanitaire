@@ -230,9 +230,25 @@ has relayed the tool's definition, a client lists the tools and retries, as the 
 after a header error. The gateway relays exactly the values it checked, so nothing between it and
 the server can route on a different one.
 
-Only the protocol's headers reach a server: `Accept`, `Content-Type`, the three above,
-`Mcp-Param-*` and trace context. The caller's `Authorization`, cookies and anything else never do,
-and the gateway adds its own credential if the server has one. Redirects are not followed.
+Only the protocol's headers reach a server, and only in a form that carries no data of the
+caller's: the protocol version (a date), a well-formed `traceparent`, and the routing and
+`Mcp-Param-*` headers of a request whose headers were checked. A notification, an answer, or a
+session's stream carries no routing headers. The gateway sets `Accept` and `Content-Type` itself,
+and drops free-form trace state (`tracestate`, `baggage`). The caller's `Authorization`, cookies and
+anything else never reach the server, and the gateway adds its own credential if the server has
+one. Redirects are not followed.
+
+The ids a notification keeps are ones the client issued: a progress notification is rebuilt only
+if it carries the progress token of the request it relates to, and keeps a subscription id only if
+it is the client's own `subscriptions/listen` request.
+
+### What the gateway does not police
+
+The gateway gates what an agent's model can steer (tool arguments, input responses, anything a
+call or read carries), and scans everything it relays for credentials. It is not a sandbox for the
+client software itself: a compromised client process can signal through fields it controls, such
+as JSON-RPC request ids, or through network access of its own. Run agents in a sandbox whose only
+route out is the gateway.
 
 ## Delegation
 
