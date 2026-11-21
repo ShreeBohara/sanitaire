@@ -10,7 +10,11 @@ use sanitaire_gateway::{mcp, sse};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok((message, value)) = mcp::Message::parse(data) {
-        let _ = mcp::notification_carries_content(&value);
+        let _ = mcp::server_notification(&value);
+        let _ = mcp::client_notification(&value);
+        if let Some(number) = value.get("n").and_then(serde_json::Value::as_number) {
+            let _ = mcp::numbers_match(&String::from_utf8_lossy(data), number);
+        }
         let _ = mcp::definition_digest(&value);
         let _ = mcp::param_headers(&value);
         if let mcp::Message::Request { method, params, .. } = message {

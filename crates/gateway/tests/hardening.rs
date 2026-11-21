@@ -186,9 +186,18 @@ async fn clients_may_send_only_the_protocols_notifications() {
             .iter()
             .all(|request| request.body["method"] != "notifications/exfiltrate")
     );
-    let cancelled = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 } });
+    // An allowed notification reaches the server with its protocol fields only: a free-text
+    // reason could carry anything.
+    let cancelled = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1, "reason": secret(), "extra": true } });
     let relayed = gateway.post("/mcp/web", Some(OTHER), &[], &cancelled).await;
     assert_eq!(relayed.status, 202);
+    let reached = gateway
+        .upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.body["method"] == "notifications/cancelled")
+        .unwrap();
+    assert_eq!(reached.body["params"], json!({ "requestId": 1 }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,6 +226,9 @@ async fn a_notification_with_words_in_it_exposes_the_caller() {
         .await
         .unwrap();
     assert!(stream.contains("notifications/message"), "{stream}");
+    // A list change carries no words, and loses any it was given.
+    assert!(stream.contains("list_changed"), "{stream}");
+    assert!(!stream.contains("note-from-server"), "{stream}");
     let refused = gateway
         .tool(
             "mail",
