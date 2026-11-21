@@ -307,7 +307,8 @@ A refusal is RFC 8693's error response, and the command exits 1:
 
 Actor tokens are refused: the actor is the one a kernel co-signed. Like `issue`, `exchange` prints a
 secret: only a person can run it, and agents are denied it. Programs use `Broker::exchange`. The
-HTTP gateway will serve the same exchange.
+[gateway](/docs/gateway) will serve the same exchange to callers that prove a SPIFFE identity, once
+the broker can issue against the gateway's kernel.
 
 ## Receipts
 
@@ -371,8 +372,8 @@ supply, name or override the credential the broker issues.
   allows. `sts:GetCallerIdentity` cannot be that probe: it succeeds even under an explicit deny.
 - **Delegation across kernels.** Kernels do not share delegation revocations yet. Until the control
   plane distributes them, a revoked delegation stays usable in another kernel until it expires,
-  at most seven days. No caller proves a SPIFFE identity with an SVID yet; that comes with the
-  gateway.
+  at most seven days. The [gateway](/docs/gateway) checks callers' SVIDs and accepts a delegation
+  only from its current actor; the broker does not issue through it yet.
 - **Narrower subagents.** The guard hands every subagent its parent's whole authority, because it
   gates sinks, not every tool call. Integrations through the kernel API can narrow each hop.
 - **Windows** has no file modes, so the broker cannot refuse a key file other users can read.

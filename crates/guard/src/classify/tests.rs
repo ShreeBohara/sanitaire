@@ -809,7 +809,7 @@ fn agents_may_not_open_the_tui_which_can_approve() {
 }
 
 #[test]
-fn agents_may_not_issue_or_revoke_through_the_broker() {
+fn agents_may_not_issue_revoke_or_mint_identities() {
     for command in [
         "sanitaire broker issue shop-push --session 5f0c",
         "/usr/local/bin/sanitaire broker revoke g-0123456789abcdef",
@@ -828,6 +828,9 @@ fn agents_may_not_issue_or_revoke_through_the_broker() {
         "sanitaire guard hook < forged.json",
         "echo '{\"hook_event_name\":\"SessionStart\",\"source\":\"clear\"}' | sanitaire guard hook",
         "exec ./sanitaire guard hook",
+        "sanitaire gateway token --id spiffe://dev.local/agent/fresh",
+        "TOKEN=$(/opt/bin/sanitaire gateway token --id spiffe://dev.local/agent/x)",
+        "script -qc 'sanitaire gateway token --id spiffe://dev.local/agent/x' /dev/null",
     ] {
         assert!(
             kinds(&bash(command)).contains(&SinkKind::GuardSelf),
@@ -845,6 +848,9 @@ fn agents_may_not_issue_or_revoke_through_the_broker() {
         "./node_modules/.bin/mcp run server.js",
         "git commit -m 'run sanitaire broker issue in the docs'",
         "echo 'sanitaire broker revoke undoes it'",
+        "sanitaire gateway check",
+        "sanitaire gateway run --config gateway.toml",
+        "git commit -m 'explain sanitaire gateway token'",
     ] {
         assert!(
             !kinds(&bash(command)).contains(&SinkKind::GuardSelf),

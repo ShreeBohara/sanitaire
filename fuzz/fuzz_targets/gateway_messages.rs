@@ -1,0 +1,61 @@
+//! The gateway's untrusted inputs: JSON-RPC messages and routing headers from clients, event
+//! streams from servers, and the request states clients hand back. Nothing may panic, and a
+//! request state the gateway wrapped may only come back with exactly the state it wrapped.
+
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use ring::hmac;
+use sanitaire_gateway::{mcp, sse};
+
+fuzz_target!(|data: &[u8]| {
+    if let Ok((mcp::Message::Request { method, params, .. }, _)) = mcp::Message::parse(data) {
+        let _ = mcp::kind(&method);
+        let _ = mcp::era(&params);
+        let _ = mcp::declares_tasks(&params);
+        let name = mcp::name_of(&method, &params);
+        let routing = mcp::Routing {
+            version: Some(mcp::MODERN_VERSION.to_owned()),
+            method: Some(method.clone()),
+            name,
+        };
+        let _ = mcp::check_routing(&method, &params, &routing);
+        let _ = mcp::StateBinding::of("spiffe://example.org/agent/a", "s", &method, &params);
+    }
+
+    // An event stream, cut at an arbitrary point.
+    let cut = data.first().map_or(0, |byte| usize::from(*byte) % (data.len() + 1));
+    let mut parser = sse::Parser::default();
+    if let Ok(events) = parser.push(&data[..cut]) {
+        for event in events {
+            let _ = event.to_wire();
+        }
+    }
+    let _ = parser.push(&data[cut..]);
+
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    let _ = mcp::decode_header(text);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"fuzzing key");
+    let binding = mcp::StateBinding {
+        caller: "spiffe://example.org/agent/a".to_owned(),
+        server: "notes".to_owned(),
+        method: "tools/call".to_owned(),
+        digest: "0".repeat(64),
+    };
+    // Arbitrary text unwraps only if it is an envelope this key made, which a fuzzer cannot forge.
+    assert!(mcp::unwrap_state(&key, &binding, text, 0).is_err());
+    // A real envelope unwraps to its state, and any change to it either fails or still yields
+    // exactly that state (a Base64 character's unused low bits do not change what it decodes to).
+    let wrapped = mcp::wrap_state(&key, &binding, text, 0).expect("wrapping never fails");
+    assert_eq!(mcp::unwrap_state(&key, &binding, &wrapped, 1).as_deref(), Ok(text));
+    let mut bytes = wrapped.into_bytes();
+    let at = data.len().wrapping_mul(31) % bytes.len();
+    bytes[at] ^= 1 << (data.len() % 7);
+    if let Ok(changed) = String::from_utf8(bytes)
+        && let Ok(state) = mcp::unwrap_state(&key, &binding, &changed, 1)
+    {
+        assert_eq!(state, text);
+    }
+});

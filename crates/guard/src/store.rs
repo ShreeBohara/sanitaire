@@ -139,27 +139,13 @@ impl Store {
     /// Fails if the directory cannot be created or the lock is not acquired within
     /// [`LOCK_TIMEOUT`].
     pub fn lock(&self, session: &str) -> Result<Locked, String> {
-        let dir = self.session_dir(session);
-        fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("lock"))
-            .map_err(|error| error.to_string())?;
-        let deadline = Instant::now() + LOCK_TIMEOUT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Locked { dir, _file: file }),
-                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(fs::TryLockError::WouldBlock) => {
-                    return Err("timed out waiting for the session lock".to_owned());
-                }
-                Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
-            }
-        }
+        lock_dir(self.session_dir(session), LOCK_TIMEOUT)
+    }
+
+    /// The directory of a gateway's state (`sanitaire gateway`).
+    #[must_use]
+    pub fn gateway_dir(&self, name: &str) -> PathBuf {
+        self.root.join("gateway").join(safe_name(name))
     }
 
     /// Records that the Claude process `pid` is running `session`. `SessionStart` writes it, so a
@@ -261,6 +247,36 @@ pub struct StoredSnapshot {
     pub line_start: u64,
     /// Byte offset just past that line, where the entries after it start.
     pub line_end: u64,
+}
+
+/// Locks a directory holding a kernel's log, creating it: a session's, or a gateway's.
+///
+/// # Errors
+/// Fails if the directory cannot be created or the lock is not acquired within `timeout`.
+pub fn lock_dir(dir: PathBuf, timeout: Duration) -> Result<Locked, String> {
+    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Locked { dir, _file: file }),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "timed out waiting for the lock on {}",
+                    dir.display()
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
+        }
+    }
 }
 
 /// A locked session directory. Dropping it releases the lock.
