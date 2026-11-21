@@ -174,6 +174,11 @@ pub struct ServerConfig {
     /// refused on the client's behalf.
     #[serde(default = "default_input")]
     pub input: Vec<String>,
+    /// How its tool definitions and instructions are treated: `pinned` (as first seen, and
+    /// withheld if they change until an operator resets them) or `untrusted` (whatever a listing
+    /// says reaches the caller as a flow from the server).
+    #[serde(default)]
+    pub definitions: Definitions,
     /// The credential the gateway presents upstream. Callers never supply it.
     #[serde(default)]
     pub credential: Option<CredentialSource>,
@@ -199,6 +204,19 @@ fn high() -> Sensitivity {
 
 fn default_input() -> Vec<String> {
     vec!["elicitation".to_owned()]
+}
+
+/// How a server's tool definitions and instructions are treated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Definitions {
+    /// Vouched for by whoever added the server, as first seen: a definition that later changes is
+    /// withheld, and the tool refused, until an operator resets the server's pins.
+    #[default]
+    Pinned,
+    /// Written by someone you do not vouch for: every listing and the instructions reach the
+    /// caller as a flow from the server, labelled with its integrity.
+    Untrusted,
 }
 
 /// Where the upstream credential comes from.

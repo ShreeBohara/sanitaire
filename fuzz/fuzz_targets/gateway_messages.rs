@@ -9,18 +9,30 @@ use ring::hmac;
 use sanitaire_gateway::{mcp, sse};
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok((mcp::Message::Request { method, params, .. }, _)) = mcp::Message::parse(data) {
-        let _ = mcp::kind(&method);
-        let _ = mcp::era(&params);
-        let _ = mcp::declares_tasks(&params);
-        let name = mcp::name_of(&method, &params);
-        let routing = mcp::Routing {
-            version: Some(mcp::MODERN_VERSION.to_owned()),
-            method: Some(method.clone()),
-            name,
-        };
-        let _ = mcp::check_routing(&method, &params, &routing);
-        let _ = mcp::StateBinding::of("spiffe://example.org/agent/a", "s", &method, &params);
+    if let Ok((message, value)) = mcp::Message::parse(data) {
+        let _ = mcp::notification_carries_content(&value);
+        let _ = mcp::definition_digest(&value);
+        let _ = mcp::param_headers(&value);
+        if let mcp::Message::Request { method, params, .. } = message {
+            let _ = mcp::kind(&method);
+            let era = mcp::era(&params);
+            let _ = mcp::declares_tasks(&params);
+            let name = mcp::name_of(&method, &params);
+            let routing = mcp::Routing {
+                version: Some(mcp::MODERN_VERSION.to_owned()),
+                method: Some(method.clone()),
+                name: name.clone(),
+            };
+            let _ = mcp::check_routing(era, &method, &params, &routing);
+            // The request checked against headers that claim what its own tool declares.
+            let declared = mcp::param_headers(&value["params"]["tool"]);
+            let headers: Vec<(String, Vec<String>)> = declared
+                .keys()
+                .map(|header| (header.clone(), vec![name.clone().unwrap_or_default()]))
+                .collect();
+            let _ = mcp::check_param_headers(&method, &params, Some(&declared), &headers);
+            let _ = mcp::StateBinding::of("spiffe://example.org/agent/a", "s", &method, &params);
+        }
     }
 
     // An event stream, cut at an arbitrary point.

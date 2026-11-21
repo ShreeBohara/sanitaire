@@ -112,11 +112,22 @@ DNS rebinding.
 | `tasks/get`, `tasks/update`, `tasks/cancel` | whether the caller created the task (`tasks/update` is also gated like the task's tool) | "unknown task" |
 | `initialize`, `server/discover`, listings, `subscriptions/listen`, `ping` | nothing: relayed | — |
 
-A call's arguments are labelled by the caller's state, as the guard labels them: untrusted once it
-is exposed, as confidential as the most confidential data it has received, and `secret` if an
-argument holds a credential. The sink rules are the kernel's (§6.2): an exposed agent is denied
-high-sensitivity tools unless a tool is in refined mode and its authority-bearing arguments are
-trusted. An escalation needs a person, and the gateway has no one to ask, so it is a refusal.
+Everything a call sends the server is labelled, not only its arguments. The arguments, the input
+responses of a retry, and any other field the client set are labelled by the caller's state, as the
+guard labels arguments: untrusted once it is exposed, as confidential as the most confidential data
+it has received, and `secret` if a value holds a credential. Fields other than the arguments are
+labelled as `#<field>`, such as `#inputResponses`. The request's `_meta` is labelled `#meta`: client
+metadata, so public, unless it holds a credential. A credential headed for a public sink is
+refused wherever it travels in the request.
+
+The sink rules are the kernel's (§6.2): an exposed agent is denied high-sensitivity tools unless a
+tool is in refined mode and its authority-bearing arguments are trusted. Refined mode covers only a
+tool's arguments, so a call from an exposed agent that carries anything else, such as an answer to
+an elicitation, is refused. An escalation needs a person, and the gateway has no one to ask, so it
+is a refusal.
+
+Clients may send only the protocol's own notifications (`initialized`, `cancelled`, `progress`,
+`roots/list_changed`); anything else could carry data past the gate.
 
 ### Server profiles
 
@@ -131,6 +142,7 @@ Each server's entry says how to label what it returns and what its tools are:
 | `sensitivity` | `high` | Sensitivity of tools without an entry, and of its other methods |
 | `accepts` | `internal` | The most confidential data its tools may receive |
 | `input` | `["elicitation"]` | Input it may ask the client for: `elicitation`, `sampling`, `roots` |
+| `definitions` | `pinned` | Its tool definitions and instructions: `pinned` as first seen, or `untrusted`, in which case every listing reaches the caller as a flow from the server |
 | `credential` | none | The header (`header`, `prefix`) and secret (`env` or `file`) the gateway presents upstream |
 | `ca` | system roots | Authorities for its TLS certificate |
 | `tools.<name>` | | `sensitivity`, `authority_args`, `refined`, `accepts`, `escalate`, and `effect` on a stateful server: `read`, `write`, `read_write` (the default) or `none` |
@@ -162,7 +174,28 @@ gateway's label:
 ```
 
 A `sanitaire/` key a server sets itself is removed, so no server can claim a label.
-Notifications (progress, log messages, list changes) are relayed as they are, unlabelled.
+
+A server's notifications are flows too when they carry words: log messages, progress messages,
+task notifications and anything the gateway does not know. List changes, resource updates (a URI)
+and progress without a message are relayed as they are.
+
+### Definitions
+
+What a listing or a handshake says about a server reaches the client's model too: its tools'
+descriptions and schemas, and its instructions. By default they are **pinned**: the first
+definitions the gateway sees are vouched for by whoever added the server, and a server that later
+changes one (a rug pull) gets the tool withheld from listings and its calls refused, and changed
+instructions are not relayed. Pins are kept in the gateway's state, so they survive restarts. After
+reviewing the change, an operator resets the server's pins and the next definitions seen are
+pinned:
+
+```bash
+curl https://gateway.example.org/sanitaire/v1/pins/reset -H "Authorization: Bearer $OPERATOR_JWT_SVID" \
+  -d '{"server": "notes"}'
+```
+
+For a server whose authors you do not vouch for, set `definitions = "untrusted"`: every listing and
+its instructions then reach the caller as a flow from the server, labelled with its integrity.
 
 ### Handles a server issues
 
@@ -184,10 +217,15 @@ callers apart. Every handle it issues is therefore bound to its caller by the ga
 
 ### Headers
 
-A modern request's `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` must match its body (Base64
-sentinels decoded), and each may appear only once; otherwise the answer is 400 with error -32020,
-as the spec requires of servers. The gateway relays exactly the values it checked, so nothing
-between it and the server can route on a different one.
+Every routing header a request carries must match its body, in either era, and appear only once;
+otherwise the answer is 400 with error -32020, as the spec requires of servers. A modern request
+must carry `MCP-Protocol-Version` (its `_meta` version), `Mcp-Method`, and `Mcp-Name` for the
+methods that define it. A legacy request needs none, but may not claim a modern version or name
+another method or tool. An `Mcp-Param-*` header must be one the tool declares with `x-mcp-header`,
+learned from the listings the gateway relays, and carry the argument's value; before the gateway
+has relayed the tool's definition, a client lists the tools and retries, as the spec has clients do
+after a header error. The gateway relays exactly the values it checked, so nothing between it and
+the server can route on a different one.
 
 Only the protocol's headers reach a server: `Accept`, `Content-Type`, the three above,
 `Mcp-Param-*` and trace context. The caller's `Authorization`, cookies and anything else never do,
@@ -275,7 +313,8 @@ curl https://gateway.example.org/sanitaire/v1/release -H "Authorization: Bearer 
 ```
 
 Release contains the agent and releases it into a fresh epoch, approved by a principal named after
-the operator. Its context still holds what it read, so restart the agent too.
+the operator. Its context still holds what it read, so restart the agent too. Operators also reset
+a server's [pins](#definitions).
 
 The gateway's state is one evidence log in `~/.sanitaire/gateway/<name>/`, signed with the guard's
 key, with a verified snapshot so a restart replays only what follows it. The gateway holds the
@@ -288,15 +327,13 @@ restarted.
   through the broker, revoked when the caller is fenced, needs the broker to work against the
   gateway's kernel; so does serving the RFC 8693 exchange over HTTP.
 - **Plugins for agentgateway and ContextForge.** They will call the AuthZEN API and the flows route.
-- **Pinned tool definitions.** Tool names, descriptions and schemas, and a server's instructions,
-  reach the client's model unlabelled: the operator who adds a server vouches for them. A server
-  that changes them after review (a rug pull) is not caught yet.
+- **Definitions on first sight.** Pinned definitions are vouched for as the gateway first sees
+  them: a server that is malicious from the start needs `definitions = "untrusted"`. Prompt and
+  resource listings are not pinned.
 - **Approvals.** Escalations are refused, because the gateway has no person to ask.
 - **Handles across restarts.** Sessions, tasks and request states are bound in memory, so clients
   start again after a restart.
 - **`Mcp-Param-*` headers** are relayed for the server to check, not checked by the gateway.
-- **Notifications are not labelled.** A server's progress and log messages reach the client as they
-  are; whether a client shows them to its model is up to the client.
 - **Bindings are bounded, not per caller.** Ten thousand sessions, tasks and relayed requests are
   remembered at once; a caller that opens more pushes the oldest out, and their callers start again.
 
@@ -315,6 +352,8 @@ request. They cover:
 - filtered tool lists, and refusals as tool errors;
 - request states, tasks and legacy sessions presented by the wrong caller;
 - the gateway's credential in place of the caller's;
+- credentials smuggled outside a call's arguments, routing and `Mcp-Param-*` headers that disagree
+  with the body in either era, notifications, and a server that rewrites a tool's description;
 - delegation tokens;
 - the AuthZEN API and the flows route;
 - exposure surviving a restart.

@@ -43,22 +43,35 @@ no gateway need one of ours. Several facts shaped it:
   that read before the write is not exposed (time-respecting paths, §5.2).
 - **Every call is a gate decision.** `tools/call` is `call_tool` on `tool://mcp/<server>/<tool>`.
   `resources/read`, `prompts/get`, `completion/complete` and unknown methods are `call_tool` on the
-  server's node. Arguments are labelled by the caller's state: untrusted once it is exposed, as
-  confidential as the most confidential data it has received, and secret if they hold a credential.
+  server's node. Everything a call sends is labelled by the caller's state, not only its
+  arguments: input responses and any other field the client set too, and `_meta` as client
+  metadata. Values are untrusted once the caller is exposed, as confidential as the most
+  confidential data it has received, and secret if they hold a credential. Refined mode covers only
+  a tool's arguments, so an exposed caller's call that carries anything else is refused. Clients
+  may send only the protocol's own notifications.
   Refusals of tool calls come back as tool errors (`isError`), so the model can carry on with safe
   work. Escalations need a person, and the gateway has no one to ask, so they are refused.
 - **What a server returns is a flow, recorded before it is relayed.** Results, errors, task results
   and sampling requests reach the caller's model, labelled with the integrity and confidentiality
   the configuration gives their server: untrusted unless the operator vouches for everything the
-  server can return. If the flow cannot be recorded, the result is withheld. An elicitation is
+  server can return. If the flow cannot be recorded, the result is withheld. Notifications that
+  carry words (log and progress messages, task notifications) are flows too. An elicitation is
   addressed to the person and a roots request carries nothing from the server, so neither exposes
   the caller; otherwise an untrusted server's confirmation dialog would block every action that
-  asks for one. The gateway attaches
+  asks for one.
+- **Definitions are pinned.** Tool definitions and a server's instructions reach the client's model,
+  so the first ones seen are pinned, vouched for by whoever added the server. A tool whose
+  definition later changes is withheld and refused, and changed instructions are not relayed, until
+  an operator resets the server's pins. A server whose authors are not vouched for is configured
+  `definitions = "untrusted"`, and its listings are flows into the caller. The gateway attaches
   its label under `_meta["sanitaire/label"]`, and strips any `sanitaire/` key a server set.
 - **`tools/list` shows only what the caller could be allowed to call** (§6.3), and a modern
   result's cache scope becomes private.
-- **Both eras are relayed, not translated.** A modern request must carry routing headers that
-  match its body, each once; the gateway relays exactly the values it checked. A legacy session is
+- **Both eras are relayed, not translated.** Every routing header a request carries must match its
+  body and appear once, in either era: a modern request must carry `MCP-Protocol-Version`,
+  `Mcp-Method` and `Mcp-Name`, and an `Mcp-Param-*` header must be one the tool declares
+  (`x-mcp-header`, learned from relayed listings) and carry the argument's value. The gateway
+  relays exactly the values it checked. A legacy session is
   bound to the caller whose `initialize` opened it; a session id from anyone else gets 404. The
   server's own requests on a legacy stream are relayed only if the configuration lets that server
   ask for that kind of input (elicitation by default; sampling and roots by choice). Otherwise the
@@ -98,12 +111,10 @@ no gateway need one of ours. Several facts shaped it:
 - **One upstream credential per server for now.** Credentials are not yet issued per caller
   through the broker, and the RFC 8693 exchange is not yet served over HTTP. Both need the broker to
   work against the gateway's kernel, not only guard sessions.
-- **Tool definitions are trusted as configured.** Tool descriptions and a server's instructions
-  reach the client's model unlabelled, vouched for by whoever added the server. A server that
-  changes them after review (a rug pull) is not caught yet; pinning definitions is planned.
+- **Pinning trusts first sight.** A server that is malicious from its first listing is caught only
+  if it is configured `definitions = "untrusted"`; a later rewrite is caught either way. Prompt and
+  resource listings are not pinned.
 - **Restarting forgets handles.** Sessions, tasks and request states are bound in memory, so after a
   restart clients start again; the contact graph and every decision survive in the log.
-- **`Mcp-Param-*` headers are relayed, not checked.** The gateway decides on the body, and the
-  server checks the headers against it.
 - **One process.** The gateway holds its state directory for as long as it runs; a second gateway
   needs its own name and its own graph until the control plane joins them (Phase 7).

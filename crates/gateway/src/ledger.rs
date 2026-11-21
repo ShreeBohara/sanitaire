@@ -76,6 +76,22 @@ impl Ledger {
         })
     }
 
+    /// Reads a JSON file of the gateway's next to its log, if there is one that parses.
+    #[must_use]
+    pub fn read_json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        let text = std::fs::read(self.locked.dir().join(name)).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
+
+    /// Replaces a JSON file of the gateway's next to its log, atomically.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn write_json<T: serde::Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        let text = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+        self.locked.write_file(name, &text)
+    }
+
     /// The kernel, to read.
     ///
     /// # Errors
