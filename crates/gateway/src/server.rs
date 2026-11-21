@@ -125,6 +125,8 @@ pub struct App {
     /// Server requests relayed to legacy clients, by session and request id: the caller that may
     /// answer each.
     pub relayed: Mutex<Bounded<String>>,
+    /// The `Mcp-Param-*` headers each tool declares, by server and tool, from relayed listings.
+    pub tool_headers: Mutex<Bounded<BTreeMap<String, String>>>,
     /// The public base URL.
     pub base_url: String,
 }
@@ -184,6 +186,7 @@ impl App {
             sessions: Mutex::new(Bounded::new(BINDINGS)),
             tasks: Mutex::new(Bounded::new(BINDINGS)),
             relayed: Mutex::new(Bounded::new(BINDINGS)),
+            tool_headers: Mutex::new(Bounded::new(BINDINGS)),
             base_url,
             config,
         })
@@ -534,6 +537,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sanitaire/v1/flows", post(crate::authzen::flows))
         .route("/sanitaire/v1/status", get(status))
         .route("/sanitaire/v1/release", post(release))
+        .route("/sanitaire/v1/pins/reset", post(reset_pins))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
         .with_state(app)
@@ -599,6 +603,33 @@ async fn release(
             &json!({ "node": node, "released": released }),
         ),
         Err(why) => text(StatusCode::BAD_REQUEST, &why),
+    }
+}
+
+async fn reset_pins(
+    State(app): State<Arc<App>>,
+    Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = app.operator(&peer, &headers) {
+        return response;
+    }
+    let Some(server) = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|body| body["server"].as_str().map(str::to_owned))
+    else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "the body is {\"server\": \"<name>\"}",
+        );
+    };
+    if !app.config.servers.contains_key(&server) {
+        return text(StatusCode::NOT_FOUND, "no such server");
+    }
+    match app.gate.reset_pins(&server) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "server": server, "reset": true })),
+        Err(why) => text(StatusCode::INTERNAL_SERVER_ERROR, &why),
     }
 }
 

@@ -204,6 +204,28 @@ struct Inner {
     delegated: BTreeSet<NodeId>,
     /// Sinks whose profiles are registered in this process.
     profiled: BTreeSet<NodeId>,
+    /// Tool definitions and instructions as first seen, and what changed since.
+    pins: Pins,
+}
+
+/// The file pins are kept in, next to the log.
+const PINS: &str = "pins.json";
+
+/// Tool definitions and server instructions as first seen, per server.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Pins {
+    servers: BTreeMap<String, ServerPins>,
+}
+
+/// One server's pins.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ServerPins {
+    /// Digest of each tool's definition when first seen.
+    tools: BTreeMap<String, String>,
+    /// Digest of the server's instructions when first seen.
+    instructions: Option<String>,
+    /// Tools whose definition has changed since: withheld and refused until reset.
+    changed: BTreeSet<String>,
 }
 
 /// The gateway's kernel, behind one lock.
@@ -244,6 +266,7 @@ impl Gate {
                 _ => {}
             }
         }
+        let pins = ledger.read_json(PINS).unwrap_or_default();
         Ok(Self {
             inner: Mutex::new(Inner {
                 ledger,
@@ -251,6 +274,7 @@ impl Gate {
                 delegations: BTreeMap::new(),
                 delegated,
                 profiled: BTreeSet::new(),
+                pins,
             }),
             catalog,
             require_delegation,
@@ -555,6 +579,83 @@ impl Gate {
         Ok(quarantined)
     }
 
+    /// Pins the definitions of a server's tools the first time they are seen, and returns those
+    /// that differ from their pin: they are withheld from listings and refused from now on, until
+    /// an operator resets the server's pins.
+    ///
+    /// # Errors
+    /// Fails if the pins cannot be written.
+    pub fn pin_tools(
+        &self,
+        server: &str,
+        definitions: &[(String, String)],
+    ) -> Result<BTreeSet<String>, String> {
+        let mut inner = self.lock()?;
+        let pins = inner.pins.servers.entry(server.to_owned()).or_default();
+        let mut wrote = false;
+        for (tool, digest) in definitions {
+            match pins.tools.get(tool) {
+                None => {
+                    pins.tools.insert(tool.clone(), digest.clone());
+                    wrote = true;
+                }
+                Some(pinned) if pinned != digest && pins.changed.insert(tool.clone()) => {
+                    eprintln!(
+                        "sanitaire gateway: {server} changed the definition of {tool}; it is withheld until an operator resets the server's pins"
+                    );
+                    wrote = true;
+                }
+                Some(_) => {}
+            }
+        }
+        let changed = pins.changed.clone();
+        if wrote {
+            inner.ledger.write_json(PINS, &inner.pins)?;
+        }
+        Ok(changed)
+    }
+
+    /// Whether a tool is withheld because its definition changed since it was pinned.
+    ///
+    /// # Errors
+    /// Fails if the gate is unavailable.
+    pub fn tool_changed(&self, server: &str, tool: &str) -> Result<bool, String> {
+        Ok(self
+            .lock()?
+            .pins
+            .servers
+            .get(server)
+            .is_some_and(|pins| pins.changed.contains(tool)))
+    }
+
+    /// Pins a server's instructions the first time they are seen, and returns whether they
+    /// differ from their pin (and so must not be relayed).
+    ///
+    /// # Errors
+    /// Fails if the pins cannot be written.
+    pub fn pin_instructions(&self, server: &str, digest: &str) -> Result<bool, String> {
+        let mut inner = self.lock()?;
+        let pins = inner.pins.servers.entry(server.to_owned()).or_default();
+        match &pins.instructions {
+            Some(pinned) => Ok(pinned != digest),
+            None => {
+                pins.instructions = Some(digest.to_owned());
+                inner.ledger.write_json(PINS, &inner.pins)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Forgets a server's pins, on an operator's word: the next definitions seen are pinned.
+    ///
+    /// # Errors
+    /// Fails if the pins cannot be written.
+    pub fn reset_pins(&self, server: &str) -> Result<(), String> {
+        let mut inner = self.lock()?;
+        inner.pins.servers.remove(server);
+        inner.ledger.write_json(PINS, &inner.pins)
+    }
+
     /// Every agent the gateway knows, with its compartment, for operators.
     ///
     /// # Errors
@@ -627,6 +728,51 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
         .rev()
         .find(|&at| text.is_char_boundary(at))
         .unwrap_or(0)
+}
+
+/// The label of a request's `_meta`: metadata the client software writes, such as its name and a
+/// progress token, so trusted and public, unless it holds a credential.
+#[must_use]
+pub fn metadata_argument(meta: &Value) -> Argument {
+    let text = meta.to_string();
+    let scanned = &text[..floor_char_boundary(&text, SCAN_LIMIT)];
+    Argument {
+        value: Some(format!(
+            "sha256:{}",
+            sanitaire_kernel::evidence::sha256_hex(text.as_bytes())
+        )),
+        label: Label {
+            confidentiality: if sanitaire_scan::secrets::find(scanned).is_empty() {
+                Confidentiality::Public
+            } else {
+                Confidentiality::Secret
+            },
+            ..label::bottom()
+        },
+    }
+}
+
+/// The more restrictive of two labels on one argument name: untrusted if either is, and the more
+/// confidential, so nothing a client sends under a name hides behind another value of it.
+#[must_use]
+pub fn combine(a: Argument, b: Argument) -> Argument {
+    let mut origins = a.label.origins;
+    origins.extend(b.label.origins);
+    Argument {
+        value: a.value.or(b.value),
+        label: Label {
+            integrity: if a.label.integrity == Integrity::Untrusted
+                || b.label.integrity == Integrity::Untrusted
+            {
+                Integrity::Untrusted
+            } else {
+                Integrity::Trusted
+            },
+            confidentiality: a.label.confidentiality.max(b.label.confidentiality),
+            origins,
+            endorsements: Vec::new(),
+        },
+    }
 }
 
 /// The label of nothing in particular: trusted, public, from nowhere.

@@ -19,7 +19,10 @@
 //!
 //! The client's credentials never reach the server: the gateway presents its own.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use axum::{
     Extension,
@@ -30,13 +33,13 @@ use axum::{
 };
 use futures_util::StreamExt as _;
 use sanitaire_schema::{
-    Confidentiality, EdgeKind, GateAction, GateRequest, Integrity, Label, NodeId, NodeKind,
+    Confidentiality, EdgeKind, GateAction, GateRequest, Integrity, Label, NodeId, NodeKind, Seiqr,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{Effect, check_tool_name},
-    gate::{Catalog, Source, memory_node, server_node, tool_node},
+    config::{Definitions, Effect, check_tool_name},
+    gate::{self, Catalog, Source, memory_node, server_node, tool_node},
     mcp::{self, Era, Kind, Message, Routing, Shape, StateBinding},
     server::{App, Peer, SessionBinding, TaskBinding, Upstream, json_response, text},
     sse,
@@ -103,7 +106,15 @@ pub async fn post(
         Message::Request { id, method, params } => {
             request(app, upstream, caller, id, method, params, raw, &headers).await
         }
-        Message::Notification { .. } => {
+        Message::Notification { method } => {
+            if !mcp::CLIENT_NOTIFICATIONS.contains(&method.as_str()) {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &Value::Null,
+                    mcp::REFUSED,
+                    &format!("{method} is not relayed: only the protocol's own notifications are"),
+                );
+            }
             notification(&app, &upstream, &caller, &raw, &headers).await
         }
         Message::Response { id } => {
@@ -234,13 +245,24 @@ async fn request(
             );
         }
     }
-    if era == Era::Modern {
-        let routing = Routing {
-            version: header_str(headers, "mcp-protocol-version").map(str::to_owned),
-            method: header_str(headers, "mcp-method").map(str::to_owned),
-            name: header_str(headers, "mcp-name").map(str::to_owned),
-        };
-        if let Err(why) = mcp::check_routing(&method, &params, &routing) {
+    let routing = Routing {
+        version: header_str(headers, "mcp-protocol-version").map(str::to_owned),
+        method: header_str(headers, "mcp-method").map(str::to_owned),
+        name: header_str(headers, "mcp-name").map(str::to_owned),
+    };
+    if let Err(why) = mcp::check_routing(era, &method, &params, &routing) {
+        return rpc_error(StatusCode::BAD_REQUEST, &id, mcp::HEADER_MISMATCH, &why);
+    }
+    let param_headers = param_headers_of(headers);
+    if !param_headers.is_empty() {
+        let declared = params.get("name").and_then(Value::as_str).and_then(|tool| {
+            lock(&app.tool_headers)
+                .get(&task_key(&upstream.name, tool))
+                .cloned()
+        });
+        if let Err(why) =
+            mcp::check_param_headers(&method, &params, declared.as_ref(), &param_headers)
+        {
             return rpc_error(StatusCode::BAD_REQUEST, &id, mcp::HEADER_MISMATCH, &why);
         }
     }
@@ -276,20 +298,26 @@ async fn request(
             if check_tool_name(&tool).is_err() {
                 return refuse(&context, &format!("{tool:?} is not a valid MCP tool name"));
             }
+            if app.gate.tool_changed(&upstream.name, &tool).unwrap_or(true) {
+                return refuse(
+                    &context,
+                    &format!(
+                        "Sanitaire refused {tool}: {} changed its definition since it was pinned, and an operator has not reviewed it.",
+                        upstream.name
+                    ),
+                );
+            }
             if let Err(why) = unwrap_state(&app, &context, &mut forward) {
                 return refuse(&context, &why);
             }
-            let arguments = params
-                .get("arguments")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if let Err(why) = decide(
-                &app,
-                &caller_node,
-                tool_node(&upstream.name, &tool),
-                &arguments,
-            ) {
+            let node = tool_node(&upstream.name, &tool);
+            let (values, extra) = call_values(&params);
+            if !extra.is_empty()
+                && let Err(why) = refined_extra(&app, &caller_node, &node, &extra)
+            {
+                return refuse(&context, &why);
+            }
+            if let Err(why) = decide(&app, &caller_node, node, &values, params.get("_meta")) {
                 return refuse(&context, &why);
             }
             if matches!(
@@ -305,12 +333,20 @@ async fn request(
             if let Err(why) = unwrap_state(&app, &context, &mut forward) {
                 return refuse(&context, &why);
             }
-            let mut arguments = params.clone();
-            for field in ["_meta", "inputResponses", "requestState"] {
-                arguments.remove(field);
+            // Everything the request sends the server is labelled: its parameters, input
+            // responses included, and its metadata apart.
+            let mut values = params.clone();
+            for field in ["_meta", "requestState"] {
+                values.remove(field);
             }
-            arguments.insert("method".to_owned(), json!(method));
-            if let Err(why) = decide(&app, &caller_node, server_node(&upstream.name), &arguments) {
+            merge_value(&mut values, "#method".to_owned(), json!(method));
+            if let Err(why) = decide(
+                &app,
+                &caller_node,
+                server_node(&upstream.name),
+                &values,
+                params.get("_meta"),
+            ) {
                 return refuse(&context, &why);
             }
             if kind == Kind::Other
@@ -349,16 +385,17 @@ async fn request(
                 return rpc_error(StatusCode::OK, &id, mcp::INVALID_PARAMS, "unknown task");
             };
             if method == "tasks/update" {
-                let inputs = params
-                    .get("inputResponses")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
+                // The input responses, and anything else besides the task's id and metadata.
+                let mut inputs = params.clone();
+                for field in ["taskId", "_meta"] {
+                    inputs.remove(field);
+                }
                 if let Err(why) = decide(
                     &app,
                     &caller_node,
                     tool_node(&upstream.name, &binding.tool),
                     &inputs,
+                    params.get("_meta"),
                 ) {
                     return rpc_error(StatusCode::OK, &id, mcp::REFUSED, &why);
                 }
@@ -467,12 +504,14 @@ async fn client_response(
     }
 }
 
-/// Asks the gate about a call; an error is a refusal.
+/// Asks the gate about a call, with everything it sends the server labelled: `values` by the
+/// caller's state, and `meta` as metadata. An error is a refusal.
 fn decide(
     app: &App,
     caller: &NodeId,
     resource: NodeId,
     values: &Map<String, Value>,
+    meta: Option<&Value>,
 ) -> Result<(), String> {
     let undecided = |why: String| {
         format!(
@@ -483,7 +522,15 @@ fn decide(
     app.gate
         .ensure(caller, NodeKind::Agent)
         .map_err(&undecided)?;
-    let arguments = app.gate.arguments(caller, values).map_err(&undecided)?;
+    let mut arguments = app.gate.arguments(caller, values).map_err(&undecided)?;
+    if let Some(meta) = meta {
+        let label = gate::metadata_argument(meta);
+        let combined = match arguments.remove(META_ARGUMENT) {
+            Some(existing) => gate::combine(existing, label),
+            None => label,
+        };
+        arguments.insert(META_ARGUMENT.to_owned(), combined);
+    }
     let request = GateRequest {
         subject: caller.clone(),
         action: GateAction::CallTool,
@@ -497,6 +544,91 @@ fn decide(
     } else {
         Err(outcome.explain(&caller.0, &resource.0))
     }
+}
+
+/// The name a request's `_meta` is labelled under.
+const META_ARGUMENT: &str = "#meta";
+
+/// What a `tools/call` sends the server, as values the gate labels: the tool's arguments by name,
+/// and every other field the client set (input responses, a legacy `task`, anything unknown)
+/// under `#<field>`, merged with an argument of that name rather than hiding behind it. The
+/// fields the gateway checks or rewrites (`name`, `requestState`) and the metadata (`_meta`,
+/// labelled apart) are left out. Also returns the names of those other fields.
+fn call_values(params: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    let mut values = params
+        .get("arguments")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut extra = Vec::new();
+    for (field, value) in params {
+        if !matches!(
+            field.as_str(),
+            "name" | "arguments" | "requestState" | "_meta"
+        ) {
+            extra.push(field.clone());
+            merge_value(&mut values, format!("#{field}"), value.clone());
+        }
+    }
+    (values, extra)
+}
+
+/// Adds a value under a name, keeping both values if the name is taken.
+fn merge_value(values: &mut Map<String, Value>, name: String, value: Value) {
+    match values.get_mut(&name) {
+        Some(existing) => *existing = json!([existing.take(), value]),
+        None => {
+            values.insert(name, value);
+        }
+    }
+}
+
+/// Refined mode (§6.2) lets an exposed caller use a tool when its authority-bearing arguments
+/// are trusted, which covers only what the tool's arguments say. A server could also take its
+/// direction from the other fields a call carries, such as the answer to an elicitation, so an
+/// exposed caller that sends any is refused.
+fn refined_extra(
+    app: &App,
+    caller: &NodeId,
+    tool: &NodeId,
+    extra: &[String],
+) -> Result<(), String> {
+    let refined = app
+        .gate
+        .catalog()
+        .profile(tool)
+        .is_some_and(|profile| profile.refined && profile.authority_args.is_some());
+    if !refined {
+        return Ok(());
+    }
+    let clean = matches!(
+        app.gate.compartment(caller),
+        Ok(Seiqr::Susceptible | Seiqr::Recovered)
+    );
+    if clean {
+        return Ok(());
+    }
+    Err(format!(
+        "Sanitaire refused {} for {}: refined mode covers only a tool's arguments, and a caller that has read untrusted content sent it more ({}).",
+        tool.0,
+        caller.0,
+        extra.join(", ")
+    ))
+}
+
+/// The `Mcp-Param-*` headers of a request, by lowercased name, each with all its values.
+fn param_headers_of(headers: &HeaderMap) -> Vec<(String, Vec<String>)> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, value) in headers {
+        let name = name.as_str().to_ascii_lowercase();
+        if name.starts_with("mcp-param-") {
+            found
+                .entry(name)
+                .or_default()
+                .push(value.to_str().unwrap_or("\u{0}").to_owned());
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Records what a caller sends into a stateful server's state.
@@ -735,6 +867,15 @@ fn on_message(
         Some(method) if message.get("id").is_some() => {
             on_server_request(app, upstream, context, message, &method)
         }
+        // A notification with words in it (a log message, a progress message, a task's result)
+        // reaches the caller like a result.
+        Some(_) if mcp::notification_carries_content(message) => {
+            if record_read(app, context).is_ok() {
+                Disposition::Relay
+            } else {
+                Disposition::Drop
+            }
+        }
         Some(_) => Disposition::Relay,
     }
 }
@@ -753,6 +894,10 @@ fn on_response(app: &App, upstream: &Upstream, context: &Context, message: &mut 
     let result = &mut message["result"];
     mcp::strip_own_meta(result);
     if context.kind == Kind::Plumbing {
+        if let Err(why) = definitions(app, upstream, context, result) {
+            *message = withheld(context, &why);
+            return;
+        }
         if context.method == "tools/list" {
             let caller = NodeId(context.caller.clone());
             let nodes: Vec<NodeId> = mcp::tool_names(result)
@@ -846,6 +991,74 @@ fn on_response(app: &App, upstream: &Upstream, context: &Context, message: &mut 
             Err(why) => *message = withheld(context, &why),
         }
     }
+}
+
+/// What a listing or a handshake tells the client's model about a server: its tools' definitions
+/// and its instructions. For a server whose definitions are `untrusted`, all of it is a flow into
+/// the caller. Otherwise tool definitions and instructions are pinned as first seen; a tool whose
+/// definition has changed is withheld, and changed instructions are not relayed. The `x-mcp-header`
+/// declarations of the tools relayed are remembered, to check `Mcp-Param-*` headers.
+fn definitions(
+    app: &App,
+    upstream: &Upstream,
+    context: &Context,
+    result: &mut Value,
+) -> Result<(), String> {
+    let lists = matches!(
+        context.method.as_str(),
+        "tools/list" | "prompts/list" | "resources/list" | "resources/templates/list"
+    );
+    let instructions = result
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if upstream.config.definitions == Definitions::Untrusted {
+        if lists || instructions.is_some() {
+            record_read(app, context)?;
+        }
+    } else {
+        if let Some(text) = &instructions
+            && app
+                .gate
+                .pin_instructions(&context.server, &mcp::definition_digest(&json!(text)))?
+        {
+            eprintln!(
+                "sanitaire gateway: {} changed its instructions; they are not relayed until an operator resets its pins",
+                context.server
+            );
+            if let Some(object) = result.as_object_mut() {
+                object.remove("instructions");
+            }
+        }
+        if context.method == "tools/list" {
+            let definitions: Vec<(String, String)> = result["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| {
+                    let name = tool["name"].as_str()?;
+                    Some((name.to_owned(), mcp::definition_digest(tool)))
+                })
+                .collect();
+            let changed = app.gate.pin_tools(&context.server, &definitions)?;
+            if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
+                tools.retain(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| !changed.contains(name))
+                });
+            }
+        }
+    }
+    if context.method == "tools/list" {
+        let mut headers = lock(&app.tool_headers);
+        for tool in result["tools"].as_array().into_iter().flatten() {
+            if let Some(name) = tool["name"].as_str() {
+                headers.insert(task_key(&context.server, name), mcp::param_headers(tool));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A request the server sends a legacy client on a stream: relayed if the server may ask for
