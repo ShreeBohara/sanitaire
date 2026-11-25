@@ -541,3 +541,37 @@ fn bindings_survive_a_restart_and_typed_acceptances_do_not() {
         assert_eq!(kernel.evaluate(&replay).unwrap().verdict, Verdict::Deny);
     }
 }
+
+#[test]
+fn a_list_is_bound_when_every_value_in_it_is() {
+    let mut kernel = kernel();
+    kernel
+        .mint_delegation(
+            &node(ALICE),
+            &node(AGENT),
+            vec![grant("call_tool", "tool://mail/*")],
+            &[bind(
+                "tool://mail/*",
+                "to",
+                &[json!("boss@example.com"), json!("ceo@example.com")],
+            )],
+            3_600_000,
+            1,
+        )
+        .unwrap();
+    expose(&mut kernel);
+    let both = request(
+        SEND,
+        &[("to", json!(["boss@example.com", "ceo@example.com"]))],
+    );
+    assert_eq!(kernel.evaluate(&both).unwrap().verdict, Verdict::Allow);
+    // One value the principal did not name makes the whole list unbound.
+    let smuggled = request(
+        SEND,
+        &[("to", json!(["boss@example.com", "attacker@evil.example"]))],
+    );
+    assert_eq!(kernel.evaluate(&smuggled).unwrap().verdict, Verdict::Deny);
+    // An empty list names no one the principal bound.
+    let empty = request(SEND, &[("to", json!([]))]);
+    assert_eq!(kernel.evaluate(&empty).unwrap().verdict, Verdict::Deny);
+}

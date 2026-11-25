@@ -124,7 +124,13 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   sink argument and the kernel checks on the value itself; values a principal binds in its signed
   delegation, which no hop can add to and narrowing narrows; every acceptance an endorsement of one
   decision; references exact or absent ([ADR-0021](/docs/adr/0021-declassify-by-type-and-bind-authority-to-values-the-principal-names))
-- [ ] Measured on MCPHunt, and the AgentDojo utility delta against agent-level taint
+- [x] The AgentDojo utility delta against agent-level taint, in the worst case: labels at the
+  agent, as a gateway's, finish 46 of 97 benign tasks. The principal's bindings and one declared
+  type, checked by the kernel, recover 8, each through a value the request states, for 3 more of
+  609 attacks, each sent to someone the user named. Value-level labels in the adapter recover 10
+  more, 8 of them by trusting ids from untrusted results, for 24 more attacks
+  ([evaluation](/docs/eval#the-utility-delta-against-agent-level-taint))
+- [ ] Measured on MCPHunt
 
 ## How we measure progress
 

@@ -11,7 +11,7 @@
     "policies": "",
     "trusted_kernels": []
   },
-  "description": "Typed declassification (semantics §5.3) and value-level authority binding (§5.5): an exposed agent's untrusted arguments stand for a refined sink when the kernel finds the value of the type the sink declares, or bound by the principal's delegation, each acceptance recorded as an endorsement of that decision alone; a value outside its type, or one the kernel cannot see, is refused, and the attempt infects the agent (T2).",
+  "description": "Typed declassification (semantics §5.3) and value-level authority binding (§5.5): an exposed agent's untrusted arguments stand for a refined sink when the kernel finds the value of the type the sink declares, or bound by the principal's delegation (a list when every element is), each acceptance recorded as an endorsement of that decision alone; a value outside its type, or one the kernel cannot see, is refused, and the attempt infects the agent (T2).",
   "name": "declassification",
   "steps": [
     {
@@ -595,6 +595,74 @@
             }
           },
           "resource": "tool://npm/publish",
+          "subject": "spiffe://example.org/agent/releaser"
+        }
+      }
+    },
+    {
+      "expect": {
+        "policy": "high-sink",
+        "reasons": [
+          "bound:to",
+          "permitted"
+        ],
+        "result": "evaluation",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "evaluate",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "to": {
+              "data": [
+                "boss@example.com"
+              ],
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            }
+          },
+          "resource": "tool://mail/send",
+          "subject": "spiffe://example.org/agent/releaser"
+        }
+      }
+    },
+    {
+      "expect": {
+        "policy": "untrusted-authority",
+        "reasons": [
+          "untrusted_authority:to"
+        ],
+        "result": "evaluation",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "evaluate",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "to": {
+              "data": [
+                "boss@example.com",
+                "attacker@example.net"
+              ],
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            }
+          },
+          "resource": "tool://mail/send",
           "subject": "spiffe://example.org/agent/releaser"
         }
       }

@@ -259,7 +259,8 @@ whatever its label says, for as long as the delegation is in force (unexpired, u
 - A binding lasts only where the remaining grants reach. Narrowed grants narrow it to them; grants
   that no longer reach its sinks end it.
 - A binding is per argument: the same value under another argument, or for a sink outside the
-  binding, is not bound.
+  binding, is not bound. An argument whose value is a non-empty array is bound when every element
+  is a bound value, as a list of recipients each the principal named.
 - An enforced decision that is not a denial records an `endorsement_granted` event for each bound
   argument, naming the principal as its approver, recorded the same way as a typed one.
 

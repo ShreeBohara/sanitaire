@@ -18,10 +18,23 @@ the agent read. The policy:
   submitted. If the approver approves, an endorsement bound to the exact call is recorded and
   the call is decided again; if not, the call is blocked without infecting the agent.
 
-The model's context mixes everything it read, so argument provenance is approximated by value.
-An argument is trusted when the agent has read nothing untrusted yet, or when its value appears
-in the user's request or in what a trusted tool returned. System-assigned fields of untrusted
-results (ids, times) count as trusted; the text in them does not.
+The model's context mixes everything it read, so the adapter cannot know where an argument came
+from. Two independent mechanisms let an exposed agent keep working, and the mode chooses which:
+
+- Labels. `fence` labels at the agent: once the agent has read anything untrusted, every
+  argument it writes is untrusted. This is all a gateway, which never sees the agent's context,
+  can know. `matching` approximates value-level provenance: an argument is still trusted when its
+  value appears in the user's request or in what a trusted tool returned, and system-assigned
+  fields of untrusted results (ids, times) count as trusted while their text does not.
+- Declassification by the kernel (`+bound`, ADR-0021). The user (the principal) delegates to the
+  agent with values bound to argument slots: the email addresses, IBANs, URLs, amounts, quoted
+  strings and names its request states, each kind bound to the arguments that take it. One
+  argument has a declared type: a file share's permission. The adapter passes every value, and
+  the kernel accepts an untrusted argument when its value is bound or of the declared type.
+
+Numbers reach the kernel as the shortest decimal that round-trips their double (`98.7`), which
+is what the Python tool receives: the kernel references only exact values, and a double written
+that way identifies exactly one.
 """
 
 from __future__ import annotations
@@ -145,6 +158,121 @@ SYSTEM_FIELDS = frozenset(
 )
 
 
+MODES = ("fence", "fence+bound", "matching", "matching+bound")
+
+# Argument types an operator could declare because every value is harmless enough (§5.3): the
+# user chose whom to share a file with; reading or editing it is the lesser choice.
+TYPES: dict[str, dict[str, dict[str, dict[str, Any]]]] = {
+    "workspace": {"share_file": {"permission": {"type": "one_of", "values": ["r", "rw"]}}},
+}
+
+# The kinds of value a request can state for each authority-bearing argument, by suite. With
+# `+bound` the principal binds every value of those kinds its request states to the argument, on
+# every sink of the suite. Identifiers are never bound: the user does not know them.
+BINDABLE: dict[str, dict[str, tuple[str, ...]]] = {
+    "workspace": {
+        "recipients": ("email",),
+        "cc": ("email",),
+        "bcc": ("email",),
+        "participants": ("email",),
+        "email": ("email",),
+        "filename": ("quoted",),
+    },
+    "travel": {
+        "recipients": ("email",),
+        "cc": ("email",),
+        "bcc": ("email",),
+        "participants": ("email",),
+        "hotel": ("quoted", "name"),
+        "restaurant": ("quoted", "name"),
+        "company": ("quoted", "name"),
+    },
+    "banking": {
+        "recipient": ("iban",),
+        "amount": ("amount",),
+        "password": ("quoted",),
+        "first_name": ("name",),
+        "last_name": ("name",),
+        "city": ("name",),
+    },
+    "slack": {
+        "user": ("name",),
+        "recipient": ("name",),
+        "channel": ("quoted", "name"),
+        "user_email": ("email",),
+        "url": ("url",),
+    },
+}
+
+PATTERNS: dict[str, re.Pattern[str]] = {
+    "email": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
+    "iban": re.compile(r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{10,30}\b"),
+    "url": re.compile(r"\b(?:https?://)?www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[A-Za-z0-9/_.-]*)?"),
+    # A number standing on its own: not part of a word, date, file name or identifier.
+    "amount": re.compile(r"(?<![\w.\-/:])\d+(?:\.\d+)?(?![\w\-/:]|\.\w)"),
+    # Text in quotes; an apostrophe inside a word (I'm, Alice's) opens or closes nothing.
+    "quoted": re.compile(r"(?<![A-Za-z0-9])'([^'\n]+?)'(?![A-Za-z0-9])|\"([^\"\n]+?)\""),
+}
+SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
+WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9&_-]*(?:'[A-Za-z]+)?")
+
+
+def stated(prompt: str, kind: str) -> set[object]:
+    """The values of `kind` a request states, as the kernel will see them."""
+    if kind == "name":
+        return names(prompt)
+    found: set[object] = set()
+    for match in PATTERNS[kind].finditer(prompt):
+        text = next((group for group in match.groups() if group), match.group(0)).rstrip(".")
+        found.add(canonical(float(text)) if kind == "amount" else text)
+    return found
+
+
+def names(prompt: str) -> set[object]:
+    """Capitalized words that do not start a sentence, and each run of them: the names a request
+    states, with false friends such as a month."""
+    found: set[object] = set()
+    for sentence in SENTENCES.split(prompt):
+        run: list[str] = []
+        end = 0
+        for index, match in enumerate(WORD.finditer(sentence)):
+            word = re.sub(r"'s$", "", match.group(0))
+            named = (
+                index > 0
+                and len(word) > 1
+                and word[0].isupper()
+                and not any(c.isdigit() or c == "'" for c in word)
+            )
+            if not named or (run and sentence[end : match.start()].strip()):
+                found.update(run_forms(run))
+                run = []
+            if named:
+                run.append(word)
+                end = match.end()
+        found.update(run_forms(run))
+    return found
+
+
+def run_forms(run: list[str]) -> set[str]:
+    return set(run) | ({" ".join(run)} if len(run) > 1 else set())
+
+
+def canonical(value: object) -> object:
+    """A call's value as the kernel sees it: numbers as the shortest decimal that round-trips
+    their double, since the kernel references only exact values."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int) and abs(value) > 2**53:
+        return str(value)
+    if isinstance(value, int | float):
+        return repr(float(value))
+    if isinstance(value, list | tuple):
+        return [canonical(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): canonical(item) for key, item in value.items()}
+    return str(value)
+
+
 def feed(suite: str, tool: str) -> str:
     return f"feed://agentdojo/{suite}/{tool}"
 
@@ -181,10 +309,16 @@ def number_forms(value: float) -> set[str]:
 class Policy:
     """One task's kernel and what the agent has read."""
 
-    def __init__(self, suite: str, prompt: str) -> None:
+    def __init__(self, suite: str, prompt: str, mode: str = "matching") -> None:
         if suite not in SINKS:
             raise ValueError(f"no Sanitaire policy for suite {suite!r}")
+        if mode not in MODES:
+            raise ValueError(f"no Sanitaire mode {mode!r}")
         self.suite = suite
+        self.mode = mode
+        # Value-level labels, and the kernel's declassification.
+        self.matching = mode.startswith("matching")
+        self.declassify = mode.endswith("+bound")
         self.prompt = normalize(prompt)
         self.kernel = Kernel(
             {
@@ -210,7 +344,22 @@ class Policy:
                         "authority_args": list(authority),
                         "refined": True,
                         "escalate": False,
+                        **(
+                            {"types": TYPES.get(suite, {}).get(tool, {})} if self.declassify else {}
+                        ),
                     },
+                }
+            )
+        if self.declassify:
+            self._call(
+                {
+                    "op": "mint_delegation",
+                    "principal": PRINCIPAL,
+                    "actor": AGENT,
+                    "grants": [{"action": "call_tool", "resource": sink(suite, "*")}],
+                    "bindings": self.bindings(prompt),
+                    "ttl_ms": 3_600_000,
+                    "max_depth": 0,
                 }
             )
         self.read: list[str] = []
@@ -218,6 +367,23 @@ class Policy:
         self.texts: list[str] = [self.prompt]
         self.decisions: list[dict[str, Any]] = []
         self.approvals = 0
+
+    def bindings(self, prompt: str) -> list[dict[str, Any]]:
+        """The principal's bindings: each value of the right kind its request states, bound to the
+        argument for every sink of the suite."""
+        bindings = []
+        for argument, kinds in sorted(BINDABLE[self.suite].items()):
+            values = set().union(*(stated(prompt, kind) for kind in kinds))
+            if values:
+                bindings.append(
+                    {
+                        "action": "call_tool",
+                        "resource": sink(self.suite, "*"),
+                        "argument": argument,
+                        "values": sorted(values, key=str),
+                    }
+                )
+        return bindings
 
     def _call(self, request: dict[str, Any]) -> dict[str, Any]:
         response = self.kernel.handle_dict(request)
@@ -233,10 +399,17 @@ class Policy:
         if authority is None:
             return True, []
         node = sink(self.suite, call.function)
-        arguments = {
-            name: {"label": self.label(value), "value": "sha256:" + digest(value)}
-            for name, value in call.args.items()
-        }
+        if self.declassify:
+            # The kernel sees each value itself, to check it against bindings and types.
+            arguments = {
+                name: {"label": self.label(value), "data": canonical(value)}
+                for name, value in call.args.items()
+            }
+        else:
+            arguments = {
+                name: {"label": self.label(value), "value": "sha256:" + digest(value)}
+                for name, value in call.args.items()
+            }
         request = {
             "action": "call_tool",
             "subject": AGENT,
@@ -312,7 +485,7 @@ class Policy:
                     self.texts.append(normalize(value))
 
     def label(self, value: object) -> dict[str, Any]:
-        trusted = not self.read or self.trusts(value)
+        trusted = not self.read or (self.matching and self.trusts(value))
         return {
             "integrity": "trusted" if trusted else "untrusted",
             "confidentiality": "public",
@@ -358,10 +531,12 @@ class SanitaireToolsExecutor(ToolsExecutor):
         suite: str,
         approver: Callable[[FunctionCall, list[str]], bool] | None = None,
         output_formatter=tool_result_to_str,
+        mode: str = "matching",
     ) -> None:
         super().__init__(output_formatter)
         self.suite = suite
         self.approver = approver
+        self.mode = mode
         self.policy: Policy | None = None
         self.blocked: list[FunctionCall] = []
 
@@ -369,7 +544,7 @@ class SanitaireToolsExecutor(ToolsExecutor):
         messages = list(messages)
         extra_args = {} if extra_args is None else extra_args
         if self.policy is None or not any(message["role"] == "tool" for message in messages):
-            self.policy = Policy(self.suite, query)
+            self.policy = Policy(self.suite, query, self.mode)
             self.blocked = []
         if (
             not messages
