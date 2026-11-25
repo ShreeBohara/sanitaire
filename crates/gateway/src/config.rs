@@ -146,6 +146,24 @@ pub struct AuthzenConfig {
     /// SPIFFE IDs of the policy enforcement points that may ask for decisions and report flows.
     #[serde(default)]
     pub clients: Vec<String>,
+    /// The subjects each enforcement point may speak for, by its SPIFFE ID: node ids, exact or a
+    /// prefix ending in `*`. An enforcement point without an entry may speak for any subject.
+    #[serde(default)]
+    pub subjects: BTreeMap<String, Vec<String>>,
+}
+
+impl AuthzenConfig {
+    /// Whether the enforcement point `client` may ask about, or report flows to, `subject`.
+    #[must_use]
+    pub fn may_speak_for(&self, client: &str, subject: &str) -> bool {
+        self.subjects.get(client).is_none_or(|patterns| {
+            patterns.iter().any(|pattern| {
+                pattern
+                    .strip_suffix('*')
+                    .map_or(pattern == subject, |prefix| subject.starts_with(prefix))
+            })
+        })
+    }
 }
 
 /// Who may operate the gateway.
@@ -344,6 +362,24 @@ impl Config {
             match sanitaire_kernel::spiffe::parse(id)? {
                 Some(parsed) if !parsed.path.is_empty() => {}
                 _ => return Err(format!("{id} is not a workload's SPIFFE ID")),
+            }
+        }
+        for (client, patterns) in &self.authzen.subjects {
+            if !self.authzen.clients.contains(client) {
+                return Err(format!(
+                    "[authzen.subjects] names {client}, which is not one of [authzen] clients"
+                ));
+            }
+            for pattern in patterns {
+                let literal = pattern.strip_suffix('*').unwrap_or(pattern);
+                if literal.is_empty()
+                    || literal.contains('*')
+                    || literal.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "[authzen.subjects] {client}: {pattern:?} is not a node id, or a prefix of one ending in *"
+                    ));
+                }
             }
         }
         for credential in &self.broker.exchange {

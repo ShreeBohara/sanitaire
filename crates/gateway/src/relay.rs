@@ -1217,24 +1217,9 @@ fn record_read(app: &App, context: &Context) -> Result<Label, String> {
         })
 }
 
-/// Where what a server returns comes from: its stored state when the tool reads it, or the tool
-/// or server itself.
+/// Where what a server returns comes from.
 fn source_node(catalog: &Catalog, context: &Context) -> (NodeId, NodeKind) {
-    match &context.tool {
-        Some(tool) => match catalog.effect(&context.server, tool) {
-            Some(Effect::Read | Effect::ReadWrite) => {
-                (memory_node(&context.server), NodeKind::Memory)
-            }
-            _ => (tool_node(&context.server, tool), NodeKind::Tool),
-        },
-        None if catalog
-            .server(&context.server)
-            .is_some_and(|server| server.stateful) =>
-        {
-            (memory_node(&context.server), NodeKind::Memory)
-        }
-        None => (server_node(&context.server), NodeKind::McpServer),
-    }
+    catalog.origin(&context.server, context.tool.as_deref())
 }
 
 async fn read_bounded(response: reqwest::Response) -> Result<Vec<u8>, String> {

@@ -1,6 +1,6 @@
 [package]
 name = "sanitaire-fuzz"
-description = "cargo-fuzz targets for untrusted inputs: the kernel's API requests, tokens, policies and events, and the gateway's messages."
+description = "cargo-fuzz targets for untrusted inputs: the kernel's API requests, tokens, policies and events, the gateway's messages, and agentgateway's ExtMcp checks."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -12,7 +12,9 @@ cargo-fuzz = true
 [dependencies]
 biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
 libfuzzer-sys = "0.4.13"
+prost = "0.10.4"
 ring = "0.17.14"
+sanitaire-agentgateway = { path = "../crates/agentgateway" }
 sanitaire-broker = { path = "../crates/broker" }
 sanitaire-gateway = { path = "../crates/gateway" }
 sanitaire-kernel = { path = "../crates/kernel" }
@@ -61,6 +63,13 @@ bench = false
 [[bin]]
 name = "evidence"
 path = "fuzz_targets/evidence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agentgateway_messages"
+path = "fuzz_targets/agentgateway_messages.rs"
 test = false
 doc = false
 bench = false

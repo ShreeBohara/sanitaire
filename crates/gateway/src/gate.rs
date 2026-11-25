@@ -181,6 +181,26 @@ impl Catalog {
         )
     }
 
+    /// Where what a server returns comes from: its stored state when the tool reads it (or, for
+    /// its other methods, when it keeps any), or else the tool or the server itself.
+    #[must_use]
+    pub fn origin(&self, server: &str, tool: Option<&str>) -> (NodeId, NodeKind) {
+        match tool {
+            Some(tool) => match self.effect(server, tool) {
+                Some(Effect::Read | Effect::ReadWrite) => (memory_node(server), NodeKind::Memory),
+                _ => (tool_node(server, tool), NodeKind::Tool),
+            },
+            None if self
+                .servers
+                .get(server)
+                .is_some_and(|config| config.stateful) =>
+            {
+                (memory_node(server), NodeKind::Memory)
+            }
+            None => (server_node(server), NodeKind::McpServer),
+        }
+    }
+
     /// What a tool does with its server's state, if the server keeps any and the tool touches it.
     #[must_use]
     pub fn effect(&self, server: &str, tool: &str) -> Option<Effect> {

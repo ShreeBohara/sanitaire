@@ -4,9 +4,11 @@
 //! Claude Code, run through its hooks. `broker` issues credentials through the gate and revokes
 //! them with proof, and `mcp run` starts MCP servers with them. `gateway` serves MCP servers over
 //! HTTP, gating every call for callers that prove a SPIFFE identity, and the same decisions
-//! through the AuthZEN API. Schema and conformance tooling serve code generation.
+//! through the AuthZEN API, and `agentgateway` makes agentgateway ask the same gate. Schema and
+//! conformance tooling serve code generation.
 //! `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
 
+mod agentgateway;
 mod broker;
 mod gateway;
 mod guard;
@@ -51,6 +53,10 @@ enum Command {
     /// provenance, and answer AuthZEN decision requests.
     #[command(subcommand)]
     Gateway(gateway::GatewayCommand),
+    /// Serve agentgateway's remote guardrail processor (ExtMcp), so every MCP call it relays is a
+    /// decision of a Sanitaire gateway.
+    #[command(subcommand)]
+    Agentgateway(agentgateway::AgentgatewayCommand),
     /// Schema tooling used by code generation.
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -151,6 +157,7 @@ fn main() -> Result<()> {
         Command::Broker(command) => broker::run(command),
         Command::Mcp(command) => mcp::run(command),
         Command::Gateway(command) => gateway::run(command),
+        Command::Agentgateway(command) => agentgateway::run(command),
         Command::Schema(SchemaCommand::Export { out }) => export_schema(&out),
         Command::Schema(SchemaCommand::Fixtures { out }) => write_fixtures(&out),
         Command::Conformance(ConformanceCommand::Fill { dir }) => fill_vectors(&dir),
