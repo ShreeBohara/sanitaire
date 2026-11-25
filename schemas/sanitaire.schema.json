@@ -2613,7 +2613,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;\nat most 256 of them. Equal means equal canonical JSON.",
+          "description": "One of the listed values: strings (at most 256 bytes each), integers within ±2^53, booleans\nor `null`; at most 256 of them. Equal means equal canonical JSON.",
           "properties": {
             "type": {
               "const": "one_of",

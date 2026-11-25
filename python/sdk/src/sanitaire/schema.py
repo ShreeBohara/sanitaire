@@ -797,8 +797,8 @@ class BooleanType(BaseModel):
 
 class OneOfType(BaseModel):
     """
-    One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;
-    at most 256 of them. Equal means equal canonical JSON.
+    One of the listed values: strings (at most 256 bytes each), integers within ±2^53, booleans
+    or `null`; at most 256 of them. Equal means equal canonical JSON.
     """
 
     model_config = ConfigDict(

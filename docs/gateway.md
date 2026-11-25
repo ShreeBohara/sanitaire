@@ -170,7 +170,7 @@ region = { type = "one_of", values = ["eu-west-1", "us-east-1"] }
 | Type | Accepts |
 |---|---|
 | `{ type = "boolean" }` | `true` or `false` |
-| `{ type = "one_of", values = [...] }` | One of the listed strings, numbers, booleans or `null` (at most 256), compared exactly: `Latest` is not `latest`, and a Cyrillic `а` is not an `a` |
+| `{ type = "one_of", values = [...] }` | One of the listed strings, integers, booleans or `null` (at most 256), compared exactly: `Latest` is not `latest`, a Cyrillic `а` is not an `a`, and `3.0` is not `3` |
 | `{ type = "integer", minimum = 1, maximum = 10 }` | A whole number within the bounds, written without a fraction or exponent |
 | `{ type = "date" }` | A calendar date, `YYYY-MM-DD` |
 | `{ type = "semver" }` | A Semantic Versioning 2.0.0 version, at most 64 bytes |
@@ -180,7 +180,9 @@ region = { type = "one_of", values = ["eu-west-1", "us-east-1"] }
   the type, so choose a type whose every value is acceptable at the tool: a region from your list,
   yes; an email recipient, never (bind it instead, below).
 - **The kernel checks the value itself.** The gateway passes each argument's JSON to the kernel,
-  which checks it against the type; nothing a client or server claims makes a value typed.
+  which checks it against the type; nothing a client or server claims makes a value typed. Numbers
+  count only as integers within ±2^53, written as integers: a fraction or exponent can stand for a
+  decimal its double does not equal, so such a value is never typed (use a string, or cents).
 - **Each acceptance is on the record** as an `endorsement_granted` event naming the value's hash, the
   type, the tool and the argument, for that call alone. The decision's reasons say `typed:<argument>`.
 - **A type raises integrity only.** A value from confidential data stays confidential.

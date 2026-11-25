@@ -99,8 +99,8 @@ pub enum ValueType {
     /// `true` or `false`.
     #[schemars(title = "BooleanType")]
     Boolean,
-    /// One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;
-    /// at most 256 of them. Equal means equal canonical JSON.
+    /// One of the listed values: strings (at most 256 bytes each), integers within ±2^53, booleans
+    /// or `null`; at most 256 of them. Equal means equal canonical JSON.
     #[schemars(title = "OneOfType")]
     OneOf {
         /// The values.
