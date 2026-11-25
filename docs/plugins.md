@@ -128,16 +128,20 @@ plugins:
       url: "https://sanitaire.example.org"
       token_file: "/run/spire/contextforge.jwt"
       subject: "agent://contextforge/{id}"
-      servers: { notes-server: "notes" }
-      resources: { "notes://": "notes" }
+      gateways: { "4f2a9c0e8b7d4e1f9a3b5c6d7e8f9012": "notes" }   # by gateway id
 ```
 
 - **Callers.** A caller is the user ContextForge authenticated, by email. Give every agent an
   identity of its own: agents that share one share exposure.
-- **Servers.** A tool call carries its upstream gateway, so `servers` maps a gateway's slug, name
-  or id; a gateway not listed keeps its slug. A prompt is found by the gateway slug its name starts
-  with. A resource carries only its URI, so `resources` maps URI prefixes. What the plugin cannot
-  attribute goes to `contextforge-unmapped`, treated as any unknown server unless you profile it.
+- **Servers.** A server's label decides whether reading it exposes a caller, so the plugin
+  attributes an answer to a server only by what neither the server nor the client chooses. A tool
+  call carries its gateway's id and the tool's upstream name from ContextForge's own records, and
+  `gateways` maps gateway ids to the Sanitaire gateway's servers. Slugs and display names are not
+  used: users choose them, and they are not unique.
+- **Resources and prompts** reach their hooks with only a URI or a name, which upstream servers
+  and clients choose, so they are always from `contextforge-unmapped`. So is a tool of an unlisted
+  gateway. The Sanitaire gateway treats it as any server it does not know (untrusted, high
+  sensitivity), so reading a resource or prompt through ContextForge exposes the caller.
 - **What a refused agent sees.** An MCP client gets a tool result with `isError`, saying which
   plugin blocked the call and why.
 - **Failures.** Every error is a refusal, whatever ContextForge's `fail_on_plugin_error` says.
@@ -151,6 +155,8 @@ plugins:
 - **Definitions are pinned only from listings the relay sees.** A tool whose pinned definition
   changed is refused through every gateway, but a server reached only through another gateway is
   not pinned.
+- **Resources and prompts through ContextForge are untrusted.** ContextForge does not tell their
+  hooks which gateway they come from, so the plugin cannot give them their server's label.
 - **Per-caller credentials** are issued only for servers the Sanitaire gateway relays.
 - **Delegation tokens** are not passed through.
 - **Not yet checked live.** Both integrations are tested against a real Sanitaire gateway: the

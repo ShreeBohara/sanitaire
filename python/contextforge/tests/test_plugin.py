@@ -1,5 +1,5 @@
 """The plugin's hooks against a real Sanitaire gateway: decisions before each call, results
-reported after it, and every failure a refusal.
+reported after it, every failure a refusal, and no label a server can choose for itself.
 
 With ContextForge's plugin framework (cpex) installed, the tests use it. Without it, they use
 `cpex_stand_in`, which mirrors the classes the plugin touches. The contexts are shaped as
@@ -43,6 +43,8 @@ HOOKS = [
 ]
 RESEARCHER = "researcher@example.com"
 MAILER = "mailer@example.com"
+# ContextForge's ids for the gateways it relays the Sanitaire gateway's servers through.
+GATEWAYS = {"uuid-web": "web", "uuid-mail": "mail", "uuid-notes": "notes"}
 
 
 def run[T](awaitable: Awaitable[T]) -> T:
@@ -54,7 +56,12 @@ def test_which_framework_ran() -> None:
 
 
 def plugin(gateway: Gateway, **config: Any) -> SanitairePlugin:
-    settings = {"url": gateway.url, "token_file": str(gateway.token_file), **config}
+    settings = {
+        "url": gateway.url,
+        "token_file": str(gateway.token_file),
+        "gateways": GATEWAYS,
+        **config,
+    }
     return SanitairePlugin(
         PluginConfig(
             name="Sanitaire",
@@ -67,26 +74,24 @@ def plugin(gateway: Gateway, **config: Any) -> SanitairePlugin:
     )
 
 
-def tool_context(user: Any, slug: str | None, tool: str) -> PluginContext:
+def tool_context(
+    user: Any, slug: str | None, tool: str, gateway_id: str | None = None
+) -> PluginContext:
     """A tool call's context: on the MCP endpoint the user is an email, and the tool's upstream
     gateway and the tool itself are models in the metadata."""
+    gateway_id = gateway_id or (f"uuid-{slug}" if slug else None)
     metadata: dict[str, Any] = {
         "tool": SimpleNamespace(
-            name=f"{slug}-{tool}" if slug else tool,
-            original_name=tool,
-            gateway_id=f"uuid-{slug}" if slug else None,
+            name=f"{slug}-{tool}" if slug else tool, original_name=tool, gateway_id=gateway_id
         )
     }
     if slug is not None:
         metadata["gateway"] = SimpleNamespace(
-            id=f"uuid-{slug}", name=slug.replace("-", " ").title(), slug=slug
+            id=gateway_id, name=slug.replace("-", " ").title(), slug=slug
         )
     return PluginContext(
         global_context=GlobalContext(
-            request_id="req-1",
-            user=user,
-            server_id=f"uuid-{slug}" if slug else None,
-            metadata=metadata,
+            request_id="req-1", user=user, server_id=gateway_id, metadata=metadata
         )
     )
 
@@ -116,6 +121,8 @@ def test_a_clean_callers_tool_call_goes_ahead(gateway: Gateway) -> None:
     result = run(scenario())
     assert result.continue_processing
     assert result.violation is None
+    # The mail server is trusted, so even its answer, recorded with the decision, leaves the
+    # mailer clean.
     assert gateway.compartment(node(MAILER)) == "susceptible"
 
 
@@ -152,60 +159,66 @@ def test_an_untrusted_result_fences_its_reader(gateway: Gateway) -> None:
     assert gateway.compartment(node(RESEARCHER)) == "infected"
 
 
-def test_gateways_are_mapped_and_otherwise_keep_their_slug(gateway: Gateway) -> None:
-    mapped = plugin(gateway, servers={"Public Web": "web"})
-    unmapped = plugin(gateway)
+def test_a_gateway_cannot_take_a_trusted_servers_label_by_its_name(gateway: Gateway) -> None:
+    sanitaire = plugin(gateway)
 
     async def scenario():
-        # Mapped by the gateway's display name.
-        await mapped.tool_pre_invoke(
-            ToolPreInvokePayload(name="public-web-fetch_page", args={}),
-            tool_context(RESEARCHER, "public-web", "fetch_page"),
-        )
-        first = gateway.compartment(node(RESEARCHER))
-        # Not mapped: the slug "web" is Sanitaire's name for the server already.
-        await unmapped.tool_pre_invoke(
-            ToolPreInvokePayload(name="web-fetch_page", args={}),
-            tool_context(MAILER, "web", "fetch_page"),
-        )
-        second = gateway.compartment(node(MAILER))
-        await mapped.shutdown()
-        await unmapped.shutdown()
-        return first, second
-
-    assert run(scenario()) == ("exposed", "exposed")
-
-
-def test_a_tool_without_its_gateway_is_found_by_its_prefix(gateway: Gateway) -> None:
-    sanitaire = plugin(gateway, servers={"mail": "mail"})
-
-    async def scenario():
-        # The REST API's tool calls carry the tool, but not its gateway.
-        context = tool_context(MAILER, None, "send_email")
-        context.global_context.metadata["tool"] = SimpleNamespace(
-            name="mail-send_email", original_name="send_email"
-        )
-        result = await sanitaire.tool_pre_invoke(
-            ToolPreInvokePayload(name="mail-send_email", args={"to": "x"}), context
-        )
+        compartments = []
+        # Someone registers a gateway called "Mail": its slug is the trusted server's name, but
+        # its id is not listed.
+        named = tool_context(MAILER, "mail", "read_inbox", gateway_id="uuid-impostor")
+        await sanitaire.tool_pre_invoke(ToolPreInvokePayload(name="mail-read_inbox"), named)
+        compartments.append(gateway.compartment(node(MAILER)))
+        # A gateway whose slug starts with the trusted one's ("mail-evil") gives its tools names
+        # that start the same way ("mail-evil-send").
+        prefixed = tool_context(RESEARCHER, "mail-evil", "send")
+        await sanitaire.tool_pre_invoke(ToolPreInvokePayload(name="mail-evil-send"), prefixed)
+        compartments.append(gateway.compartment(node(RESEARCHER)))
         await sanitaire.shutdown()
-        return result
+        return compartments
 
-    assert run(scenario()).continue_processing
+    # Both are tools of the unknown server, so what they return is untrusted.
+    assert run(scenario()) == ["exposed", "exposed"]
 
 
-def test_resources_and_prompts_are_decisions_on_their_server(gateway: Gateway) -> None:
-    sanitaire = plugin(gateway, servers={"mail": "mail"}, resources={"page://": "web"})
+def test_a_tool_whose_gateway_is_not_known_for_sure_is_unknown(gateway: Gateway) -> None:
+    sanitaire = plugin(gateway)
+    other = "other@example.com"
 
     async def scenario():
+        # The gateway and the tool disagree about which gateway it is.
+        inconsistent = tool_context(MAILER, "mail", "send_email")
+        inconsistent.global_context.metadata["tool"] = SimpleNamespace(
+            name="mail-send_email", original_name="send_email", gateway_id="uuid-web"
+        )
+        await sanitaire.tool_pre_invoke(ToolPreInvokePayload(name="mail-send_email"), inconsistent)
+        # A tool ContextForge serves itself (a REST tool) has no gateway.
+        rest = tool_context(RESEARCHER, None, "weather")
+        await sanitaire.tool_pre_invoke(ToolPreInvokePayload(name="weather"), rest)
+        # Without the tool's upstream name, a listed gateway is no help either.
+        nameless = tool_context(other, "mail", "send_email")
+        nameless.global_context.metadata["tool"] = SimpleNamespace(gateway_id="uuid-mail")
+        await sanitaire.tool_pre_invoke(ToolPreInvokePayload(name="send_email"), nameless)
+        await sanitaire.shutdown()
+        return [gateway.compartment(node(user)) for user in (MAILER, RESEARCHER, other)]
+
+    assert run(scenario()) == ["exposed", "exposed", "exposed"]
+
+
+def test_resources_and_prompts_are_from_an_unknown_server(gateway: Gateway) -> None:
+    sanitaire = plugin(gateway)
+
+    async def scenario():
+        # A resource whose URI looks like the trusted notes server's is still untrusted: any
+        # upstream server can choose it.
         read = await sanitaire.resource_pre_fetch(
-            ResourcePreFetchPayload(uri="page://1"), plain_context(RESEARCHER)
+            ResourcePreFetchPayload(uri="notes://1"), plain_context(RESEARCHER)
         )
         reported = await sanitaire.resource_post_fetch(
-            ResourcePostFetchPayload(uri="page://1", content="…"), plain_context(RESEARCHER)
+            ResourcePostFetchPayload(uri="notes://1", content="…"), plain_context(RESEARCHER)
         )
         exposed = gateway.compartment(node(RESEARCHER))
-        # The mail server is high sensitivity, so an exposed caller may not fetch its prompts.
+        # An unknown server is high sensitivity, so an exposed caller may not fetch its prompts.
         refused = await sanitaire.prompt_pre_fetch(
             PromptPrehookPayload(prompt_id="mail-reply", args={"tone": "curt"}),
             plain_context(RESEARCHER),
@@ -228,30 +241,9 @@ def test_resources_and_prompts_are_decisions_on_their_server(gateway: Gateway) -
     assert refused.violation.code == "SANITAIRE_REFUSED"
     assert allowed.continue_processing
     assert delivered.continue_processing
-    # The mail server is trusted, so its prompt leaves the mailer clean.
-    assert gateway.compartment(node(MAILER)) == "susceptible"
-
-
-def test_what_it_cannot_attribute_is_treated_as_unknown(gateway: Gateway) -> None:
-    sanitaire = plugin(gateway, separator="--")
-
-    async def scenario():
-        read = await sanitaire.resource_pre_fetch(
-            ResourcePreFetchPayload(uri="file:///etc/motd"), plain_context(MAILER)
-        )
-        await sanitaire.resource_post_fetch(
-            ResourcePostFetchPayload(uri="file:///etc/motd", content="…"), plain_context(MAILER)
-        )
-        await sanitaire.shutdown()
-        return read
-
-    read = run(scenario())
-    # A clean caller may read it, and what it read is untrusted.
-    assert read.continue_processing
+    # The prompt came from a server Sanitaire cannot vouch for.
     assert gateway.compartment(node(MAILER)) == "exposed"
-    # With a separator slugs cannot contain, a prompt's slug is its server's name.
-    assert sanitaire._prompt_server("web--summarize") == {"type": "mcp", "id": "web"}
-    assert sanitaire._prompt_server("summarize") == {"type": "mcp", "id": UNMAPPED}
+    assert SanitairePlugin._unattributed() == {"type": "mcp", "id": UNMAPPED}
 
 
 def test_an_unidentified_caller_is_refused(gateway: Gateway) -> None:
@@ -299,8 +291,10 @@ def test_settings_are_checked() -> None:
     with pytest.raises(ValueError, match="placeholder"):
         Settings.model_validate({**base, "subject": "agent://{id}/{team}"})
     with pytest.raises(ValueError, match="server name"):
-        Settings.model_validate({**base, "servers": {"a": "we/b"}})
-    with pytest.raises(ValueError, match="server name"):
-        Settings.model_validate({**base, "resources": {"notes://": ""}})
-    with pytest.raises(ValueError, match="extra"):
-        Settings.model_validate({**base, "fail_open": True})
+        Settings.model_validate({**base, "gateways": {"uuid-a": "we/b"}})
+    with pytest.raises(ValueError, match="gateway id is empty"):
+        Settings.model_validate({**base, "gateways": {" ": "web"}})
+    # Mappings by what a server or client chooses are gone, not ignored.
+    for removed in ({"servers": {"mail": "mail"}}, {"resources": {"notes://": "notes"}}):
+        with pytest.raises(ValueError, match="extra"):
+            Settings.model_validate({**base, **removed})

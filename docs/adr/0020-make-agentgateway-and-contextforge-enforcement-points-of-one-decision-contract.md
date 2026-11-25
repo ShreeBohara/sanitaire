@@ -80,9 +80,12 @@ description: agentgateway and ContextForge ask the Sanitaire gateway before ever
   - Its pre hooks are enforced evaluations with `record_result`, and its post hooks are reports.
   - It catches every failure and returns a violation, so it refuses whatever
     `fail_on_plugin_error` says.
-  - It names callers from ContextForge's authenticated user through a template. It finds a tool's
-    server by its gateway's slug, name or id, a prompt's by the slug that prefixes its name, and a
-    resource's by a configured URI prefix. What it cannot attribute goes to
+  - It names callers from ContextForge's authenticated user through a template.
+  - It attributes an answer to a server only by what neither the server nor the client chooses:
+    a tool's gateway id and upstream name, from ContextForge's own records, looked up exactly.
+    Slugs, display names, names prefixed with a slug and resource URIs are chosen by users,
+    upstream servers or clients, so a server could pass for a trusted one by them.
+  - Resources and prompts, whose hooks carry nothing else, and tools of unlisted gateways go to
     `contextforge-unmapped`, which the Sanitaire gateway treats as any server it does not know.
 - **Servers keep one profile.** A server another gateway relays is configured in the Sanitaire
   gateway without a `url`: its labels and sink profiles come from there, whichever route a call
@@ -97,6 +100,9 @@ description: agentgateway and ContextForge ask the Sanitaire gateway before ever
   server then fails. That is the price of covering answers the enforcement point never sees.
 - **The adapter is trusted by position.** It listens on loopback only, and speaks for whoever
   reaches it. Scopes bound what it may assert, as they bound any enforcement point.
+- **Through ContextForge, resources and prompts are untrusted.** Their hooks do not say which
+  gateway they come from, so reading one exposes the caller, and an exposed caller is refused them,
+  until ContextForge passes the gateway to those hooks.
 - **What the relay does that these do not:**
   - Tool listings are not filtered by caller, so refusals come at call time.
   - Only arguments are labelled, so refined mode's check of a call's other fields is the relay's

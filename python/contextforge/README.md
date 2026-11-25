@@ -36,10 +36,8 @@ plugins:
       url: "https://sanitaire.example.org"
       token_file: "/run/spire/contextforge.jwt"
       subject: "agent://contextforge/{id}"
-      servers:
-        notes-server: "notes"
-      resources:
-        "notes://": "notes"
+      gateways:
+        "4f2a9c0e8b7d4e1f9a3b5c6d7e8f9012": "notes"
 ```
 
 - `url` is the Sanitaire gateway.
@@ -49,14 +47,18 @@ plugins:
 - `subject` names each caller in Sanitaire's contact graph. `{id}` is the user ContextForge
   authenticated, by email. Give every agent an identity of its own: agents that share one share
   exposure.
-- `servers` maps ContextForge's upstream gateways, by slug, name or id, to Sanitaire's server
-  names. A tool call carries its gateway; a prompt's name starts with its gateway's slug and
-  `separator` (ContextForge's `GATEWAY_TOOL_NAME_SEPARATOR`, `-` by default). A gateway not listed
-  keeps its own slug.
-- `resources` maps resource URI prefixes to Sanitaire's server names, because ContextForge tells a
-  resource hook only the URI. The longest prefix wins.
-- Whatever the plugin cannot attribute goes to `contextforge-unmapped`. The Sanitaire gateway treats
-  it as any server it does not know, unless you give it a profile by that name.
+- `gateways` maps ContextForge's upstream gateways, by id, to Sanitaire's server names. Find a
+  gateway's id with ContextForge's `GET /gateways`. A server's label decides whether reading it
+  exposes a caller, so the plugin attributes an answer to a server only by what neither the
+  server nor the client chooses: a tool call carries its gateway's id and the tool's upstream name
+  from ContextForge's own records. Slugs and display names are not used, because users choose them
+  and they are not unique.
+- Resources and prompts are always from `contextforge-unmapped`: ContextForge 1.1 tells their
+  hooks only a URI or a name, which upstream servers and clients choose. So is a tool of an
+  unlisted gateway, or of a gateway ContextForge's records disagree about. The Sanitaire gateway
+  treats `contextforge-unmapped` as any server it does not know: untrusted, and high sensitivity.
+  Reading a resource or prompt through ContextForge therefore exposes the caller, and an exposed
+  caller is refused them.
 - Run it after any plugin that rewrites a call (a lower `priority` runs first), so the call it
   decided is the call that is made.
 
