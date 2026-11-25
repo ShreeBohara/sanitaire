@@ -15,25 +15,24 @@ Configuration, in ContextForge's ``plugins/config.yaml``::
           url: "https://sanitaire.example.org"
           token_file: "/run/spire/contextforge.jwt"   # or cert and key, for mutual TLS
           subject: "agent://contextforge/{id}"
-          servers:              # ContextForge's upstream gateways -> Sanitaire's servers
-            notes-server: "notes"
-          resources:            # resource URI prefixes -> Sanitaire's servers
-            "notes://": "notes"
+          gateways:             # ContextForge gateway ids -> Sanitaire's server names
+            "4f2a9c0e8b7d4e1f9a3b5c6d7e8f9012": "notes"
 
 Each caller is the user ContextForge authenticated (its email), named in Sanitaire's contact graph
 by the ``subject`` template. Give each agent an identity of its own: agents that share one share
 exposure.
 
-What ContextForge 1.1 tells a hook about the upstream server differs by hook:
-- a tool call carries its upstream gateway (``metadata["gateway"]``: its slug, name and id) and the
-  tool's upstream name (``metadata["tool"].original_name``);
-- a prompt's name starts with its gateway's slug and ContextForge's separator;
-- a resource carries only its URI.
+A server's label is what keeps an untrusted answer from passing as a trusted one, so the plugin
+attributes an answer to a server only by what neither the upstream server nor the client chooses:
+- a tool call carries its upstream gateway's id and the tool's upstream name, from ContextForge's
+  own records (a tool is unique by the two); the gateway is looked up by its id, exactly;
+- a gateway's slug and display name are not used: users choose them, and they are not unique;
+- a resource carries only its URI, and a prompt only its name, which upstream servers and clients
+  choose; ContextForge 1.1 does not tell those hooks which gateway they come from.
 
-So servers are found by the gateway's slug, name or id, then by a configured slug that prefixes
-the name, then (for resources) by a configured URI prefix. A gateway not listed keeps its own slug.
-Anything else goes to ``contextforge-unmapped``, which Sanitaire treats as it treats every server
-it does not know (untrusted, its tools high sensitivity) unless it is given a profile by that name.
+Anything not attributed that way, an unlisted gateway included, goes to
+``contextforge-unmapped``, which Sanitaire treats as it treats every server it does not know:
+untrusted, and high sensitivity.
 """
 
 from __future__ import annotations
@@ -94,13 +93,8 @@ class Settings(BaseModel):
     #: The node that names a caller in Sanitaire's contact graph; ``{id}`` is the user
     #: ContextForge authenticated.
     subject: str = "agent://contextforge/{id}"
-    #: ContextForge's upstream gateways, by slug, name or id, mapped to Sanitaire's server names.
-    servers: dict[str, str] = Field(default_factory=dict)
-    #: Resource URI prefixes mapped to Sanitaire's server names; the longest match wins.
-    resources: dict[str, str] = Field(default_factory=dict)
-    #: ContextForge's separator between a gateway's slug and a tool's or prompt's name
-    #: (``GATEWAY_TOOL_NAME_SEPARATOR``).
-    separator: str = "-"
+    #: ContextForge's upstream gateways, by id (exact), mapped to Sanitaire's server names.
+    gateways: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("subject")
     @classmethod
@@ -109,21 +103,14 @@ class Settings(BaseModel):
             raise ValueError("subject must contain {id} once, and no other placeholder")
         return value
 
-    @field_validator("servers", "resources")
+    @field_validator("gateways")
     @classmethod
     def _server_names(cls, value: dict[str, str]) -> dict[str, str]:
-        for key, name in value.items():
-            if not key:
-                raise ValueError("a mapping's key is empty")
+        for gateway, name in value.items():
+            if not gateway.strip():
+                raise ValueError("a gateway id is empty")
             if not SERVER_NAME.match(name):
                 raise ValueError(f"{name!r} is not a Sanitaire server name")
-        return value
-
-    @field_validator("separator")
-    @classmethod
-    def _separator(cls, value: str) -> str:
-        if not value:
-            raise ValueError("the separator is empty")
         return value
 
 
@@ -181,52 +168,33 @@ class SanitairePlugin(Plugin):
             raise Unidentified("ContextForge did not identify the caller")
         return self._settings.subject.replace("{id}", identity)
 
-    def _prefixed(self, *names: Any) -> str | None:
-        """The server whose configured slug, with the separator, starts one of `names`."""
-        best: tuple[int, str] | None = None
-        for name in _strings(*names):
-            for slug, server in self._settings.servers.items():
-                if name.startswith(slug + self._settings.separator) and (
-                    best is None or len(slug) > best[0]
-                ):
-                    best = (len(slug), server)
-        return best[1] if best else None
-
-    def _tool(self, name: str, context: PluginContext) -> dict[str, str]:
+    @staticmethod
+    def _gateway_id(context: PluginContext) -> str | None:
+        """The upstream gateway's id, from ContextForge's records of the gateway and the tool:
+        none if they do not say, or do not agree."""
         metadata = context.global_context.metadata
-        gateway, tool = metadata.get("gateway"), metadata.get("tool")
-        keys = list(
+        ids = set(
             _strings(
-                _field(gateway, "slug"),
-                _field(gateway, "name"),
-                _field(gateway, "id"),
-                # For a tool call this is the upstream gateway's id.
-                context.global_context.server_id,
-                _field(tool, "gateway_id"),
+                _field(metadata.get("gateway"), "id"), _field(metadata.get("tool"), "gateway_id")
             )
         )
-        server = next(
-            (self._settings.servers[key] for key in keys if key in self._settings.servers), None
-        )
-        server = server or self._prefixed(name, _field(tool, "name"))
-        if server is None:
-            slug = _field(gateway, "slug")
-            server = slug if isinstance(slug, str) and SERVER_NAME.match(slug) else UNMAPPED
-        upstream = _field(tool, "original_name")
-        return entity("tool", f"mcp/{server}/{upstream if isinstance(upstream, str) else name}")
+        return ids.pop() if len(ids) == 1 else None
 
-    def _prompt_server(self, name: str) -> dict[str, str]:
-        server = self._prefixed(name)
-        if server is None and self._settings.separator != "-" and self._settings.separator in name:
-            # With a separator that slugs cannot contain, the slug is unambiguous.
-            slug = name.split(self._settings.separator, 1)[0]
-            server = slug if SERVER_NAME.match(slug) else None
-        return entity("mcp", server or UNMAPPED)
+    def _tool(self, name: str, context: PluginContext) -> dict[str, str]:
+        """A tool's node: its server by its gateway's id, and its upstream name. Otherwise it is
+        a tool of the unknown server, named as the client named it."""
+        upstream = _field(context.global_context.metadata.get("tool"), "original_name")
+        gateway = self._gateway_id(context)
+        server = self._settings.gateways.get(gateway) if gateway is not None else None
+        if server is not None and isinstance(upstream, str):
+            return entity("tool", f"mcp/{server}/{upstream}")
+        return entity("tool", f"mcp/{UNMAPPED}/{upstream if isinstance(upstream, str) else name}")
 
-    def _resource_server(self, uri: str) -> dict[str, str]:
-        matches = [prefix for prefix in self._settings.resources if uri.startswith(prefix)]
-        server = self._settings.resources[max(matches, key=len)] if matches else UNMAPPED
-        return entity("mcp", server)
+    @staticmethod
+    def _unattributed() -> dict[str, str]:
+        """A resource's or prompt's server: unknown, because nothing in the hook says which
+        gateway it comes from that its server or the client could not choose."""
+        return entity("mcp", UNMAPPED)
 
     # Hooks.
 
@@ -342,7 +310,7 @@ class SanitairePlugin(Plugin):
             payload,
             context,
             "resources/read",
-            lambda: self._resource_server(payload.uri),
+            self._unattributed,
             # As Sanitaire's relay labels a read: what the request sends, and its method.
             {"uri": payload.uri, "#method": "resources/read"},
         )
@@ -351,9 +319,7 @@ class SanitairePlugin(Plugin):
         self, payload: ResourcePostFetchPayload, context: PluginContext
     ) -> ResourcePostFetchResult:
         """Reports the resource before the caller sees it, or withholds it."""
-        return await self._report(
-            ResourcePostFetchResult, payload, context, lambda: self._resource_server(payload.uri)
-        )
+        return await self._report(ResourcePostFetchResult, payload, context, self._unattributed)
 
     async def prompt_pre_fetch(
         self, payload: PromptPrehookPayload, context: PluginContext
@@ -364,7 +330,7 @@ class SanitairePlugin(Plugin):
             payload,
             context,
             "prompts/get",
-            lambda: self._prompt_server(payload.prompt_id),
+            self._unattributed,
             {
                 "name": payload.prompt_id,
                 "arguments": dict(payload.args or {}),
@@ -380,5 +346,5 @@ class SanitairePlugin(Plugin):
             PromptPosthookResult,
             payload,
             context,
-            lambda: self._prompt_server(payload.prompt_id),
+            self._unattributed,
         )
