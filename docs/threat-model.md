@@ -228,6 +228,8 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | (g) Use a value the principal bound for another purpose | A binding names its action, sink pattern and argument; the same value elsewhere is not bound |
 | (h) Leak confidential data through typed values, a bit per call | A type never lowers confidentiality: the value keeps its sources' confidentiality, and the sink's `accepts` still applies |
 | (i) Repeat accepted calls to chain small effects | Residual: there is no budget on repeated acceptances yet |
+| (j) Steer the agent to a bound value: send the attacker's message, or the user's secrets, to a recipient the principal named | A binding authorizes a value for one argument, never the content beside it. Residual: in the AgentDojo worst case, bindings admit 3 of 609 attacks, each a send to someone the user named ([evaluation](/docs/eval#what-it-costs)) |
+| (k) Slip an unbound value into a list of bound ones | A list is bound only when every element is a bound value; one stranger leaves the argument untrusted |
 
 ## 8. Residual risks
 
@@ -261,3 +263,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.17 (2026-11-25): from automated review: AT9 (f), the ContextForge plugin attributes answers only by gateway id: a gateway named like a trusted server, a slug prefix and a resource URI could each have passed for one.
 - v0.1.18 (2026-11-25): AT10, typed declassification and value-level authority binding (ADR-0021).
 - v0.1.19 (2026-11-25): from automated review: AT10 (c), only integers within ±2^53 written as integers count as exact; a fraction or exponent could stand for a decimal its double does not equal.
+- v0.1.20 (2026-11-25): AT10 (j), steering to bound values, measured on AgentDojo; (k), a list is bound only when every element is.

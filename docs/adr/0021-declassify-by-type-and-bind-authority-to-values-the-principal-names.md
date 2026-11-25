@@ -54,7 +54,7 @@ description: An exposed agent's untrusted argument stands for a refined sink whe
   carry bindings: within a grant, an action, a resource pattern, an argument, and the references
   of the values bound to it.
   - An argument bound to the value it carries stands for that sink, exposed agent or not, while the
-    delegation is in force.
+    delegation is in force. A list, such as several recipients, is bound when every element is.
   - Only the authority block binds; a hop carrying a binding is outside the vocabulary and refused.
   - Narrowed grants narrow the bindings, and revocation ends them.
   - Bindings travel with the delegation chain, so a sub-agent that receives narrowed authority keeps

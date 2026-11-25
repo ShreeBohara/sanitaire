@@ -32,7 +32,8 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
    endorsement merely claimed in a label proves nothing), it is bound to this exact value, it names
    this sink and argument, and it has not expired. An untrusted argument also stands in two more
    ways, both checked on the value itself:
-   - **bound:** its principal's delegation binds this argument of this sink to this value (§5.5);
+   - **bound:** its principal's delegation binds this argument of this sink to this value, or the
+     value is a list and the delegation binds every element of it (§5.5);
    - **typed:** the sink's profile declares a low-capacity type for it, and the value is of that
      type (§5.3).
 
@@ -182,8 +183,9 @@ A principal can also bind authority-bearing arguments to exact values when it mi
 `bindings` on `mint_delegation`, each an action and resource pattern within a grant, an argument,
 and the values. The token carries their references. An argument bound to the value it carries
 stands for that sink even after the agent is exposed: the address the principal asked for is still
-reachable, the one an injected page supplied is not. Only the authority block binds; a hop that
-carries a binding is refused, and narrowed grants narrow the bindings with them.
+reachable, the one an injected page supplied is not. A list, such as several recipients, is bound
+when every element is. Only the authority block binds; a hop that carries a binding is refused, and
+narrowed grants narrow the bindings with them.
 
 The gate checks delegated authority as a Cedar fact, `in_scope`. The baseline's
 `outside-delegation` forbid denies an action outside the subject's latest delegation. It also

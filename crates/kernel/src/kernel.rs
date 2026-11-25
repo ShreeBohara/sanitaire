@@ -920,7 +920,7 @@ impl Kernel {
                     request.action,
                     &request.resource,
                     name,
-                    &reference,
+                    (&reference, argument.data.as_ref()),
                     now,
                 ) {
                     Some(Acceptance::Bound)
@@ -1848,30 +1848,42 @@ impl Kernel {
         Ok(events)
     }
 
-    /// Whether `subject`'s principal bound `argument` of `action` on `resource` to the value
-    /// `reference`, through a delegation still in force at `now` (§5.5).
+    /// Whether `subject`'s principal bound `argument` of `action` on `resource` to its value,
+    /// through a delegation still in force at `now` (§5.5): the value itself (by `reference`), or,
+    /// for a non-empty array, every element of it (a list of recipients each the principal named).
     fn bound(
         &self,
         subject: &NodeId,
         action: GateAction,
         resource: &NodeId,
         argument: &str,
-        reference: &str,
+        (reference, data): (&str, Option<&serde_json::Value>),
         now: &Hlc,
     ) -> bool {
         self.authority.get(subject).is_some_and(|authority| {
-            now.wall_ms <= authority.expires_ms
-                && !authority
-                    .revocation_ids
-                    .iter()
-                    .any(|id| self.revoked_delegations.contains(id))
-                && delegation::binds(
+            let binds = |reference: &str| {
+                delegation::binds(
                     &authority.bindings,
                     action_name(action),
                     &resource.0,
                     argument,
                     reference,
                 )
+            };
+            now.wall_ms <= authority.expires_ms
+                && !authority
+                    .revocation_ids
+                    .iter()
+                    .any(|id| self.revoked_delegations.contains(id))
+                && (binds(reference)
+                    || data
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|items| !items.is_empty())
+                        .is_some_and(|items| {
+                            items.iter().all(|item| {
+                                value::reference(item).is_some_and(|element| binds(&element))
+                            })
+                        }))
         })
     }
 

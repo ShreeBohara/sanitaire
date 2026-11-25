@@ -379,8 +379,9 @@ Mint it with `bindings` on the kernel's `mint_delegation`:
 After the researcher reads an untrusted page, a refined `send_email` to the boss still goes
 through: the decision's reasons say `bound:to`, and an `endorsement_granted` event names Alice as
 the approver. A send to the address the page supplied is refused, and the attempt infects the
-researcher. Only the principal binds: a hop that tries to add a binding makes the token invalid, and
-a hop that narrows the grants narrows the bindings with them.
+researcher. A list of recipients goes through when the principal bound each of them. Only the
+principal binds: a hop that tries to add a binding makes the token invalid, and a hop that narrows
+the grants narrows the bindings with them.
 
 ## Token exchange
 
