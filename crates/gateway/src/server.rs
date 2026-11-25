@@ -37,11 +37,16 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use sanitaire_guard::store::Store;
 use sanitaire_schema::{ClockConfig, KernelConfig, NodeId};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 use zeroize::Zeroizing;
 
 use crate::{
     config::{Config, ServerConfig},
+    credentials::{self, Credentials},
     gate::{Catalog, Gate},
     identity::{Bundle, Caller, Proof, SvidVerifier, TrustBundles, svid_id},
     mcp::Bounded,
@@ -109,7 +114,9 @@ pub struct App {
     /// The configuration.
     pub config: Config,
     /// The decisions.
-    pub gate: Gate,
+    pub gate: Arc<Gate>,
+    /// The credentials the broker issues through the gateway.
+    pub credentials: Arc<Credentials>,
     /// Trusted trust domains.
     pub bundles: Arc<TrustBundles>,
     /// Audiences a JWT-SVID may name.
@@ -151,12 +158,17 @@ impl App {
         let seed = store.key_seed()?;
         let bundles = load_bundles(&config)?;
         let kernel = kernel_config(&config, &seed)?;
-        let gate = Gate::open(
+        let gate = Arc::new(Gate::open(
+            &config.gateway.name,
             store.gateway_dir(&config.gateway.name),
             kernel,
             Catalog::new(&config),
             config.gateway.require_delegation,
-        )?;
+        )?);
+        let credentials = Arc::new(Credentials::new(
+            gate.clone(),
+            credentials::open_broker(&config, home)?,
+        )?);
         let mut upstreams = BTreeMap::new();
         for (name, server) in &config.servers {
             let Some(url) = &server.url else { continue };
@@ -181,6 +193,7 @@ impl App {
             audiences: config.audiences(),
             bundles: Arc::new(bundles),
             gate,
+            credentials,
             upstreams,
             state_key,
             sessions: Mutex::new(Bounded::new(BINDINGS)),
@@ -378,6 +391,7 @@ pub fn describe(config: &Config, home: &Path) -> Result<String, String> {
             upstream(name, server, url)?;
         }
     }
+    let broker = credentials::open_broker(config, home)?;
     let gateway = &config.gateway;
     let tls = match &gateway.tls {
         Some(tls) if tls.require_client_cert => "TLS, X.509-SVID required",
@@ -411,12 +425,27 @@ pub fn describe(config: &Config, home: &Path) -> Result<String, String> {
             wire_name(&server.sensitivity),
             server.tools.len(),
             server.input,
-            if server.credential.is_some() {
-                ", gateway credential"
-            } else {
-                ""
+            match &server.credential {
+                Some(source) => match &source.broker {
+                    Some(name) => format!(", each caller's own {name} from the broker"),
+                    None => ", gateway credential".to_owned(),
+                },
+                None => String::new(),
             },
         ));
+    }
+    match &broker {
+        Some(broker) => out.push_str(&format!(
+            "broker: {} credential{} configured; token exchange at /oauth2/token for {:?}\n",
+            broker.config().credentials.len(),
+            if broker.config().credentials.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            config.broker.exchange,
+        )),
+        None => out.push_str("broker: not configured\n"),
     }
     out.push_str(&format!(
         "AuthZEN clients: {:?}\noperators: {:?}\n",
@@ -466,7 +495,9 @@ fn upstream(name: &str, server: &ServerConfig, url: &str) -> Result<Upstream, St
         .build()
         .map_err(|error| format!("server {name}: {error}"))?;
     let credential = match &server.credential {
+        // Issued to each caller by the broker, when it calls.
         None => None,
+        Some(source) if source.broker.is_some() => None,
         Some(source) => {
             let secret = match (&source.env, &source.file) {
                 (Some(variable), _) => std::env::var(variable).map_err(|_| {
@@ -538,6 +569,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sanitaire/v1/status", get(status))
         .route("/sanitaire/v1/release", post(release))
         .route("/sanitaire/v1/pins/reset", post(reset_pins))
+        .route("/oauth2/token", post(crate::exchange::token))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
         .with_state(app)
@@ -573,7 +605,10 @@ async fn status(
         return response;
     }
     match app.gate.status() {
-        Ok(status) => json_response(StatusCode::OK, &status),
+        Ok(mut status) => {
+            status["credentials"] = app.credentials.status();
+            json_response(StatusCode::OK, &status)
+        }
         Err(why) => text(StatusCode::INTERNAL_SERVER_ERROR, &why),
     }
 }
@@ -640,15 +675,20 @@ pub struct Running {
     pub addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    quit: watch::Sender<bool>,
+    revocations: JoinHandle<()>,
 }
 
 impl Running {
-    /// Stops accepting connections and waits for the accept loop to end.
+    /// Stops accepting connections and revoking, and waits for both to end: then nothing holds
+    /// the gateway's state any longer.
     pub async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        let _ = self.quit.send(true);
         let _ = (&mut self.task).await;
+        let _ = (&mut self.revocations).await;
     }
 }
 
@@ -691,6 +731,8 @@ pub async fn start(app: App, listener: Option<TcpListener>) -> Result<Running, S
         let scheme = if tls.is_some() { "https" } else { "http" };
         app.base_url = format!("{scheme}://{addr}");
     }
+    let (quit, quitting) = watch::channel(false);
+    let revocations = tokio::spawn(app.credentials.clone().revocations(quitting));
     let router = router(Arc::new(app));
     let (stop, mut stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -733,6 +775,8 @@ pub async fn start(app: App, listener: Option<TcpListener>) -> Result<Running, S
         addr,
         stop: Some(stop),
         task,
+        quit,
+        revocations,
     })
 }
 

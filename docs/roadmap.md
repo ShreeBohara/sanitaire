@@ -10,7 +10,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
-| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation and the gateway |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, and the gateway with credentials per caller |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
 | 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
@@ -108,7 +108,12 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   upstream credential, never the caller's; AuthZEN 1.0 over the same kernel
   ([guide](/docs/gateway), [ADR-0018](/docs/adr/0018-gate-mcp-over-http-for-spiffe-callers-in-one-contact-graph))
 - [ ] agentgateway and ContextForge plugins
-- [ ] Credentials issued per caller through the gateway, and the RFC 8693 exchange over HTTP
+- [x] Credentials issued per caller through the gateway, and the RFC 8693 exchange over HTTP: the
+  broker issues and revokes through a ledger interface that guard sessions and the gateway both
+  implement; each caller's credential is presented upstream on its requests only, and revoked with
+  probes and a receipt once it is fenced; `/oauth2/token` for listed credentials
+  ([guide](/docs/gateway#credentials-per-caller),
+  [ADR-0019](/docs/adr/0019-issue-gateway-credentials-per-caller-through-the-brokers-ledger))
 - [ ] Typed declassification and value-level authority binding
 - [ ] Measured on MCPHunt, and the AgentDojo utility delta against agent-level taint
 

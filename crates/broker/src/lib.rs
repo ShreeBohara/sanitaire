@@ -18,6 +18,7 @@ pub mod config;
 pub mod exchange;
 pub mod http;
 pub mod jwt;
+pub mod ledger;
 pub mod receipt;
 pub mod seal;
 pub mod store;
@@ -31,7 +32,7 @@ use std::{
 use sanitaire_guard::{
     Env, Revoker,
     engine::{BROKER_CREDENTIALS, now_ms},
-    ops::{self, Issue},
+    ops,
 };
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -39,6 +40,7 @@ use zeroize::Zeroizing;
 use crate::{
     backend::{Backend, Held, OnBehalf, Probe, Scope, Sight},
     config::{Config, CredentialConfig},
+    ledger::{GuardSession, Issue, Ledger},
     seal::Sealer,
     store::{Grant, Lock, ProbeRecord, Revocation, Store, new_grant_id},
 };
@@ -70,6 +72,19 @@ pub struct IssueRequest {
     pub parent: Option<String>,
     /// A delegation token the requester presented (RFC 8693's subject token): its current actor
     /// holds the credential, and it must cover the credential as well as the gate allowing it.
+    pub delegation: Option<String>,
+}
+
+/// A request to issue a credential in a given ledger ([`Broker::issue_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRequest {
+    /// The configured credential's name.
+    pub credential: String,
+    /// The holder's agent node; the ledger's default agent when `None`.
+    pub holder: Option<String>,
+    /// The grant to derive it from, if any. Its holder mints it for the new holder.
+    pub parent: Option<String>,
+    /// A delegation token the requester presented (RFC 8693's subject token).
     pub delegation: Option<String>,
 }
 
@@ -221,7 +236,13 @@ impl Broker {
     /// Carries out the queued and pending revocations of every session that has any.
     #[must_use]
     pub fn cascade_all(&self, budget: Duration) -> Vec<CascadeReport> {
-        let mut sessions = self.store.pending_sessions();
+        // A gateway's ledger is locked by the running gateway, which carries out its own.
+        let mut sessions: Vec<String> = self
+            .store
+            .pending_sessions()
+            .into_iter()
+            .filter(|session| !ledger::is_gateway(session))
+            .collect();
         for (session, _) in self.env.store().sessions() {
             if self.env.store().has_queued_revocations(&session) && !sessions.contains(&session) {
                 sessions.push(session);
@@ -262,6 +283,27 @@ impl Broker {
     /// credential's probe cannot see it live (so it could never prove it revoked), or the grant
     /// cannot be recorded. In the last two cases the credential is revoked again at once.
     pub fn issue(&self, request: &IssueRequest) -> Result<Issued, String> {
+        self.issue_in(
+            &GuardSession::new(&self.env, &request.session),
+            &CredentialRequest {
+                credential: request.credential.clone(),
+                holder: request.holder.clone(),
+                parent: request.parent.clone(),
+                delegation: request.delegation.clone(),
+            },
+        )
+    }
+
+    /// Issues a credential to an agent of `ledger`, if its gate allows: [`Broker::issue`] for
+    /// any ledger, such as a gateway's.
+    ///
+    /// # Errors
+    /// As [`Broker::issue`].
+    pub fn issue_in(
+        &self,
+        ledger: &dyn Ledger,
+        request: &CredentialRequest,
+    ) -> Result<Issued, String> {
         let config = self.credential(&request.credential)?;
         let backend = self.backend(&config.backend)?;
         let now = now_ms();
@@ -271,7 +313,7 @@ impl Broker {
                     .store
                     .grant(id)?
                     .ok_or_else(|| format!("no grant {id}"))?;
-                if parent.session != request.session {
+                if parent.session != ledger.id() {
                     return Err(format!(
                         "{id} belongs to another session; derived credentials stay in their parent's session"
                     ));
@@ -321,19 +363,15 @@ impl Broker {
         let id = new_grant_id()?;
         let root = format!("{BROKER_CREDENTIALS}{}", request.credential);
         let node = format!("{root}/{id}");
-        // The session stays locked from the gate's answer until the grant is recorded.
-        let issuing = ops::begin_issue(
-            &self.env,
-            &Issue {
-                session: request.session.clone(),
-                holder: request.holder.clone(),
-                root,
-                grant: node.clone(),
-                parent: parent.as_ref().map(|parent| parent.node.clone()),
-                sensitivity: config.sensitivity,
-                delegation: request.delegation.clone(),
-            },
-        )?;
+        // The ledger records nothing until the credential exists, and checks again then.
+        let issuing = ledger.begin_issue(&Issue {
+            holder: request.holder.clone(),
+            root,
+            grant: node.clone(),
+            parent: parent.as_ref().map(|parent| parent.node.clone()),
+            sensitivity: config.sensitivity,
+            delegation: request.delegation.clone(),
+        })?;
         let holder = issuing.holder().to_owned();
         let (principal, act) = issuing.delegation().map_or((None, None), |delegation| {
             (
@@ -405,7 +443,7 @@ impl Broker {
             kind: backend.kind().to_owned(),
             node,
             parent: parent.map(|parent| parent.id),
-            session: request.session.clone(),
+            session: ledger.id().to_owned(),
             holder,
             issued_ms: now,
             expires_ms: minted.expires_ms,
@@ -427,7 +465,7 @@ impl Broker {
             "credential": grant.credential,
             "holder": grant.holder,
         });
-        if let Err(error) = issuing.record(&self.env, journal) {
+        if let Err(error) = issuing.record(journal) {
             let result = undo(format!(
                 "could not record the grant in the session's log ({error})"
             ));
@@ -457,6 +495,12 @@ impl Broker {
                 .store
                 .grant(id)?
                 .ok_or_else(|| format!("no grant {id}"))?;
+            if ledger::is_gateway(&grant.session) {
+                return Err(format!(
+                    "{id} was issued through {}, whose ledger only the running gateway can change: release or quarantine its holder there",
+                    grant.session
+                ));
+            }
             by_session
                 .entry(grant.session.clone())
                 .or_default()
@@ -464,8 +508,9 @@ impl Broker {
         }
         let mut reports = Vec::new();
         for (session, nodes) in by_session {
-            ops::revoke_credentials(&self.env, &session, &nodes, "sanitaire-broker")?;
-            reports.push(self.cascade(&session, budget));
+            let ledger = GuardSession::new(&self.env, &session);
+            ledger.revoke_credentials(&nodes, "sanitaire-broker")?;
+            reports.push(self.cascade_in(&ledger, budget));
         }
         Ok(reports)
     }
@@ -475,24 +520,47 @@ impl Broker {
     /// evidence log and, once nothing is pending, writes a receipt. Waits for another broker
     /// process that is already at work.
     pub fn cascade(&self, session: &str, budget: Duration) -> CascadeReport {
-        match self.store.lock() {
-            Ok(lock) => self.cascade_locked(&lock, session, budget),
-            Err(error) => CascadeReport {
+        if ledger::is_gateway(session) {
+            return CascadeReport {
                 session: session.to_owned(),
+                errors: vec![gateway_owned(session)],
+                ..CascadeReport::default()
+            };
+        }
+        self.cascade_in(&GuardSession::new(&self.env, session), budget)
+    }
+
+    /// [`Broker::cascade`] for any ledger, such as a gateway's.
+    pub fn cascade_in(&self, ledger: &dyn Ledger, budget: Duration) -> CascadeReport {
+        match self.store.lock() {
+            Ok(lock) => self.cascade_locked(&lock, ledger, budget),
+            Err(error) => CascadeReport {
+                session: ledger.id().to_owned(),
                 errors: vec![error],
                 ..CascadeReport::default()
             },
         }
     }
 
-    fn cascade_locked(&self, _lock: &Lock, session: &str, budget: Duration) -> CascadeReport {
+    /// Whether `ledger` has revocations queued or still to verify: what [`Broker::cascade_in`]
+    /// would work on.
+    #[must_use]
+    pub fn has_work(&self, ledger: &dyn Ledger) -> bool {
+        self.store.has_pending(ledger.id())
+            || ledger
+                .queued_revocations()
+                .is_ok_and(|queued| !queued.is_empty())
+    }
+
+    fn cascade_locked(&self, _lock: &Lock, ledger: &dyn Ledger, budget: Duration) -> CascadeReport {
+        let session = ledger.id();
         let deadline = Instant::now() + budget;
         let mut report = CascadeReport {
             session: session.to_owned(),
             ..CascadeReport::default()
         };
         self.erase_expired_secrets(&mut report);
-        let queued = match ops::queued_revocations(&self.env, session) {
+        let queued = match ledger.queued_revocations() {
             Ok(queued) => queued,
             Err(error) => {
                 report.errors.push(error);
@@ -735,7 +803,7 @@ impl Broker {
             }
         }
         let mut settled_now = 0;
-        match ops::record_probes(&self.env, session, &to_log) {
+        match ledger.record_probes(&to_log) {
             Ok(()) => {
                 settled_now = settling.len();
                 for index in settling {
@@ -793,14 +861,14 @@ impl Broker {
             })
             .cloned()
             .collect();
-        if let Err(error) = ops::dequeue_revocations(&self.env, session, &done) {
+        if let Err(error) = ledger.dequeue_revocations(&done) {
             report.errors.push(error);
         }
         if let Err(error) = self.store.set_pending(session, !report.pending.is_empty()) {
             report.errors.push(error);
         }
         if report.pending.is_empty() && settled_now > 0 && report.errors.is_empty() {
-            match self.write_receipt(session) {
+            match self.write_receipt_in(ledger) {
                 Ok(path) => report.receipt = Some(path),
                 Err(error) => report
                     .errors
@@ -827,10 +895,21 @@ impl Broker {
     /// # Errors
     /// Fails if the log cannot be sealed or the receipt written.
     pub fn write_receipt(&self, session: &str) -> Result<PathBuf, String> {
-        let sealed = ops::seal_log(&self.env, session)?;
+        if ledger::is_gateway(session) {
+            return Err(gateway_owned(session));
+        }
+        self.write_receipt_in(&GuardSession::new(&self.env, session))
+    }
+
+    /// [`Broker::write_receipt`] for any ledger, such as a gateway's.
+    ///
+    /// # Errors
+    /// Fails if the log cannot be sealed or the receipt written.
+    pub fn write_receipt_in(&self, ledger: &dyn Ledger) -> Result<PathBuf, String> {
+        let sealed = ledger.seal_log()?;
         let seq = sealed.checkpoint.seq;
-        let bundle = receipt::build(session, sealed);
-        let path = self.store.receipt_path(session, seq);
+        let bundle = receipt::build_for(ledger.id(), sealed, ledger.patient_zero());
+        let path = self.store.receipt_path(ledger.id(), seq);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         }
@@ -844,6 +923,13 @@ impl Broker {
             report.errors.push(error);
         }
     }
+}
+
+/// Why the broker leaves a gateway's ledger alone outside the gateway.
+fn gateway_owned(id: &str) -> String {
+    format!(
+        "{id}'s ledger belongs to the running gateway, which carries out its revocations and writes its receipts"
+    )
 }
 
 fn load_backend<'a>(
@@ -888,7 +974,7 @@ fn open_secret(
 
 /// Whether a revocation is finished: proven (or found unrevocable) and recorded in the log.
 fn settled(revocation: &Revocation) -> bool {
-    revocation.logged && (revocation.verified_ms.is_some() || revocation.unrevocable)
+    revocation.settled()
 }
 
 /// Settles the revocation of a credential whose secret was erased after it expired: the backend
@@ -955,7 +1041,9 @@ impl Revoker for BrokerRevoker {
                 let budget = Duration::from_millis(broker.config.budget_ms());
                 // Another broker process is already at work; the queue keeps until a later call.
                 match broker.store.try_lock() {
-                    Ok(Some(lock)) => broker.cascade_locked(&lock, session, budget).notice(),
+                    Ok(Some(lock)) => broker
+                        .cascade_locked(&lock, &GuardSession::new(env, session), budget)
+                        .notice(),
                     Ok(None) => None,
                     Err(error) => Some(format!("sanitaire broker cannot revoke: {error}")),
                 }

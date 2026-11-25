@@ -110,7 +110,7 @@ no gateway need one of ours. Several facts shaped it:
   a stateful server's tools.
 - **One upstream credential per server for now.** Credentials are not yet issued per caller
   through the broker, and the RFC 8693 exchange is not yet served over HTTP. Both need the broker to
-  work against the gateway's kernel, not only guard sessions.
+  work against the gateway's kernel, not only guard sessions. (Superseded by ADR-0019.)
 - **Pinning trusts first sight.** A server that is malicious from its first listing is caught only
   if it is configured `definitions = "untrusted"`; a later rewrite is caught either way. Prompt and
   resource listings are not pinned.

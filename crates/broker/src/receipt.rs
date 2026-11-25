@@ -32,7 +32,7 @@ pub const FORMAT: &str = "sanitaire.receipt/v1";
 pub struct Bundle {
     /// [`FORMAT`].
     pub format: String,
-    /// The Claude Code session the log belongs to.
+    /// The ledger the log belongs to: a Claude Code session's id, or `gateway:<name>`.
     pub session: String,
     /// What the log shows, and the checkpoint over it.
     pub receipt: Receipt,
@@ -344,6 +344,22 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
 /// each brokered revocation.
 #[must_use]
 pub fn build(session: &str, sealed: sanitaire_guard::ops::SealedLog) -> Bundle {
+    build_for(
+        session,
+        sealed,
+        sanitaire_guard::engine::main_agent(session),
+    )
+}
+
+/// The receipt for any ledger's sealed log ([`build`] for a session), naming `fallback` as
+/// patient zero if no agent in the log was fenced.
+#[must_use]
+pub fn build_for(
+    ledger: &str,
+    sealed: sanitaire_guard::ops::SealedLog,
+    fallback: String,
+) -> Bundle {
+    let session = ledger;
     let mut compartments: BTreeMap<String, Seiqr> = BTreeMap::new();
     let mut first_fenced: Option<String> = None;
     let mut verified: BTreeMap<String, EventId> = BTreeMap::new();
@@ -385,9 +401,7 @@ pub fn build(session: &str, sealed: sanitaire_guard::ops::SealedLog) -> Bundle {
         session: session.to_owned(),
         receipt: Receipt {
             incident: format!("revocation:{session}:{seq}"),
-            patient_zero: NodeId(
-                first_fenced.unwrap_or_else(|| sanitaire_guard::engine::main_agent(session)),
-            ),
+            patient_zero: NodeId(first_fenced.unwrap_or(fallback)),
             exposed,
             cut: Vec::new(),
             actions: Vec::new(),

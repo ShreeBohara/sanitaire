@@ -121,6 +121,14 @@ pub struct Revocation {
     pub logged: bool,
 }
 
+impl Revocation {
+    /// Whether it is finished: proven (or found unrevocable) and recorded in the holder's log.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.logged && (self.verified_ms.is_some() || self.unrevocable)
+    }
+}
+
 impl Grant {
     /// Whether it is revoked and a probe showed it dead.
     #[must_use]

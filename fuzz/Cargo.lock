@@ -2229,6 +2229,7 @@ dependencies = [
  "biscuit-auth",
  "libfuzzer-sys",
  "ring",
+ "sanitaire-broker",
  "sanitaire-gateway",
  "sanitaire-kernel",
  "sanitaire-schema",

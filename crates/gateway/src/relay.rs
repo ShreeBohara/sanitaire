@@ -39,6 +39,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     config::{Definitions, Effect, check_tool_name},
+    credentials::{Credentials, Header},
     gate::{self, Catalog, Source, memory_node, server_node, tool_node},
     mcp::{self, Era, Kind, Message, Relay, Routing, Shape, StateBinding},
     server::{App, Peer, SessionBinding, TaskBinding, Upstream, json_response, text},
@@ -165,8 +166,13 @@ pub async fn get(
         session: Some(session.clone()),
         version: header_str(&headers, "mcp-protocol-version").map(str::to_owned),
     };
+    let auth = match app.credentials.header(&upstream, &context.caller).await {
+        Ok(auth) => auth,
+        Err(why) => return text(StatusCode::FORBIDDEN, &why),
+    };
     match send(
         &upstream,
+        auth.as_ref(),
         reqwest::Method::GET,
         &headers,
         Relay::Plain,
@@ -199,8 +205,13 @@ pub async fn delete(
         Ok(None) => return text(StatusCode::METHOD_NOT_ALLOWED, "no session to end"),
         Err(()) => return text(StatusCode::NOT_FOUND, "session not found"),
     };
+    let auth = match app.credentials.header(&upstream, &caller).await {
+        Ok(auth) => auth,
+        Err(why) => return text(StatusCode::FORBIDDEN, &why),
+    };
     let result = send(
         &upstream,
+        auth.as_ref(),
         reqwest::Method::DELETE,
         &headers,
         Relay::Plain,
@@ -422,8 +433,13 @@ async fn request(
         raw["params"] = Value::Object(forward);
         raw
     };
+    let auth = match app.credentials.header(&upstream, &context.caller).await {
+        Ok(auth) => auth,
+        Err(why) => return refuse(&context, &why),
+    };
     match send(
         &upstream,
+        auth.as_ref(),
         reqwest::Method::POST,
         headers,
         Relay::Checked,
@@ -448,8 +464,13 @@ async fn notification(
         Ok(session) => session,
         Err(()) => return session_not_found(&Value::Null),
     };
+    let auth = match app.credentials.header(upstream, caller).await {
+        Ok(auth) => auth,
+        Err(why) => return text(StatusCode::FORBIDDEN, &why),
+    };
     match send(
         upstream,
+        auth.as_ref(),
         reqwest::Method::POST,
         headers,
         Relay::Plain,
@@ -494,8 +515,13 @@ async fn client_response(
     {
         return rpc_error(StatusCode::OK, &Value::Null, mcp::REFUSED, &why);
     }
+    let auth = match app.credentials.header(upstream, caller).await {
+        Ok(auth) => auth,
+        Err(why) => return rpc_error(StatusCode::OK, &Value::Null, mcp::REFUSED, &why),
+    };
     match send(
         upstream,
+        auth.as_ref(),
         reqwest::Method::POST,
         headers,
         Relay::Plain,
@@ -694,8 +720,12 @@ fn withheld(context: &Context, why: &str) -> Value {
     }
 }
 
+/// Sends a request to the server, with `auth` (the gateway's credential, or the caller's from the
+/// broker) and only the client headers the relay policy lets through.
+#[allow(clippy::too_many_arguments)]
 async fn send(
     upstream: &Upstream,
+    auth: Option<&Header>,
     method: reqwest::Method,
     headers: &HeaderMap,
     relay: Relay,
@@ -721,7 +751,7 @@ async fn send(
     {
         outgoing.insert("mcp-session-id", value);
     }
-    if let Some((name, value)) = &upstream.credential
+    if let Some((name, value)) = auth
         && let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
@@ -1113,6 +1143,7 @@ fn on_server_request(
         }
         _ => {
             refuse_upstream(
+                app.credentials.clone(),
                 upstream.clone(),
                 context.clone(),
                 id,
@@ -1126,9 +1157,21 @@ fn on_server_request(
     }
 }
 
-/// Answers a server's request with an error, as the client would have.
-fn refuse_upstream(upstream: Arc<Upstream>, context: Context, id: Value, why: String) {
+/// Answers a server's request with an error, as the client would have, presenting the caller's
+/// credential if it may still use one.
+fn refuse_upstream(
+    credentials: Arc<Credentials>,
+    upstream: Arc<Upstream>,
+    context: Context,
+    id: Value,
+    why: String,
+) {
     tokio::spawn(async move {
+        let auth = credentials
+            .header(&upstream, &context.caller)
+            .await
+            .ok()
+            .flatten();
         let mut headers = HeaderMap::new();
         headers.insert(
             header::ACCEPT,
@@ -1144,6 +1187,7 @@ fn refuse_upstream(upstream: Arc<Upstream>, context: Context, id: Value, why: St
         let body = mcp::error(&id, -32601, &why).to_string();
         let _ = send(
             &upstream,
+            auth.as_ref(),
             reqwest::Method::POST,
             &headers,
             Relay::Plain,

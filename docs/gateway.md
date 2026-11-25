@@ -1,6 +1,6 @@
 ---
 title: sanitaire gateway
-description: An MCP gateway and AuthZEN decision point. Callers prove a SPIFFE identity, every call is a gate decision in one contact graph shared by all agents, and server handles are bound to the caller they were issued to.
+description: An MCP gateway and AuthZEN decision point. Callers prove a SPIFFE identity, every call is a gate decision in one contact graph shared by all agents, each caller gets its own credentials from the broker, revoked with proof when it is fenced, and server handles are bound to the caller they were issued to.
 ---
 
 The guard and the MCP launcher protect one Claude Code session on one machine. The gateway
@@ -16,9 +16,13 @@ protects agents wherever they run, in any framework, by sitting where their tool
 - **What a server returns is labelled** and recorded before it reaches the caller. An untrusted
   server's answer exposes the agent that reads it, and that agent loses high-sensitivity tools,
   which disappear from its tool list and come back as tool errors when called.
+- **Each caller can get its own credentials** from the broker, presented upstream on its requests
+  only, and revoked with proof once it is fenced. Callers can also trade delegation tokens for
+  credentials (RFC 8693 token exchange).
 - **Other gateways can ask the same questions** through the OpenID AuthZEN Authorization API.
 
-See [ADR-0018](/docs/adr/0018-gate-mcp-over-http-for-spiffe-callers-in-one-contact-graph) for why it
+See [ADR-0018](/docs/adr/0018-gate-mcp-over-http-for-spiffe-callers-in-one-contact-graph) and
+[ADR-0019](/docs/adr/0019-issue-gateway-credentials-per-caller-through-the-brokers-ledger) for why it
 works this way.
 
 ## Try it
@@ -144,7 +148,7 @@ Each server's entry says how to label what it returns and what its tools are:
 | `accepts` | `internal` | The most confidential data its tools may receive |
 | `input` | `["elicitation"]` | Input it may ask the client for: `elicitation`, `sampling`, `roots` |
 | `definitions` | `pinned` | Its tool definitions and instructions: `pinned` as first seen, or `untrusted`, in which case every listing reaches the caller as a flow from the server |
-| `credential` | none | The header (`header`, `prefix`) and secret (`env` or `file`) the gateway presents upstream |
+| `credential` | none | What the gateway presents upstream, in a header (`header`, default `authorization`; `prefix`, default `Bearer `): one secret for every caller (`env` or `file`), or each caller's own from the broker (`broker`, a credential in `broker.toml`; see [Credentials per caller](#credentials-per-caller)) |
 | `ca` | system roots | Authorities for its TLS certificate |
 | `tools.<name>` | | `sensitivity`, `authority_args`, `refined`, `accepts`, `escalate`, and `effect` on a stateful server: `read`, `write`, `read_write` (the default) or `none` |
 
@@ -250,6 +254,61 @@ client software itself: a compromised client process can signal through fields i
 as JSON-RPC request ids, or through network access of its own. Run agents in a sandbox whose only
 route out is the gateway.
 
+## Credentials per caller
+
+A server's credential can be each caller's own, issued by the [broker](/docs/authority) from a
+backend that can revoke it (OpenBao, a GitHub App). Configure the backend and credential in
+`broker.toml`, in the gateway's state directory, and name the credential in the server's entry:
+
+```toml
+# ~/.sanitaire/broker.toml
+[backends.bao]
+kind = "openbao"
+address = "https://bao.example.org:8200"
+token_file = "~/.sanitaire/broker/openbao.token"
+
+[credentials.reports]
+backend = "bao"
+policies = ["reports-read"]
+ttl = "15m"                      # sensitivity = "high" unless set
+```
+
+```toml
+# gateway.toml
+[servers.reports]
+url = "https://reports.example.org/mcp"
+integrity = "trusted"
+[servers.reports.credential]
+broker = "reports"
+```
+
+- **Issued on first use.** The first time a caller calls the server, the broker issues it a
+  credential, if the gate lets that caller obtain it. The caller's SPIFFE ID holds it in the
+  contact graph, under a grant that records on whose behalf it acts when the caller has a
+  delegation.
+- **Presented for that caller only.** The gateway puts it in the header on all of that caller's
+  requests to the server, session streams and endings included, and on no one else's. The caller
+  never sees it. The gateway issues a new one shortly before the old one expires.
+- **Revoked with proof.** When the caller reads something untrusted, the fence requests revocation
+  of every high-sensitivity credential it holds. The gateway stops presenting them at once. The
+  broker revokes each one and probes it until a probe sees it dead, recording every probe in the
+  gateway's evidence log. Once nothing is pending, it writes a receipt under
+  `~/.sanitaire/broker/receipts/` that verifies offline:
+
+  ```bash
+  sanitaire broker receipt verify --key "$(sanitaire guard key)" ~/.sanitaire/broker/receipts/gateway_default-<seq>.json
+  ```
+
+- **No new credential while exposed.** An exposed caller gets no new one, so it loses servers
+  whose credential is high sensitivity entirely, until an operator releases it. A credential
+  marked `sensitivity = "low"` survives exposure.
+
+The gateway's gate is not held while a backend mints a credential. Recording the grant asks the
+gate again, and if the caller became exposed in the meantime, the broker revokes what it minted.
+A revocation requested in the log but lost from the queue, because the gateway stopped between the
+two writes, is carried out when the gateway starts again. `sanitaire broker status` lists the
+gateway's grants under the session `gateway:<name>`; only the running gateway revokes them.
+
 ## Delegation
 
 A caller can present a delegation token (ADR-0017) in a `Sanitaire-Delegation` header. The gateway
@@ -266,6 +325,43 @@ From then on the caller's authority is what the token carries, whether or not la
 present it; a call outside it is refused as `outside-delegation`. With
 `require_delegation = true`, callers are refused until they present one. `sanitaire gateway check`
 prints the gateway's own token key, for other kernels to trust.
+
+## Token exchange
+
+Callers can trade a delegation token for a credential at `/oauth2/token`, by OAuth 2.0 Token
+Exchange (RFC 8693), for the credentials the configuration lists:
+
+```toml
+[broker]
+exchange = ["reports"]
+```
+
+```bash
+curl https://gateway.example.org/oauth2/token -H "Authorization: Bearer $JWT_SVID" \
+  --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  --data-urlencode subject_token="$DELEGATION_TOKEN" \
+  --data-urlencode subject_token_type=urn:sanitaire:params:oauth:token-type:delegation \
+  --data-urlencode resource=credential://broker/reports
+```
+
+```json
+{ "access_token": "…", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer", "expires_in": 899, "sanitaire_grant": "g-1f2e3d4c5b6a7980" }
+```
+
+- **The caller proves a SPIFFE identity**, as on every route. Without one, the answer is 401
+  `invalid_client`.
+- **The token must be the caller's.** Its current actor must be the caller, and its signers must be
+  trusted for their trust domains. It is accepted as the caller's delegation, as the header's would
+  be, and must cover `request_credential` on the credential, such as `credential://broker/reports/*`.
+  Actor tokens are refused: the actor is the one a kernel co-signed.
+- **The gate must allow it.** An exposed caller gets nothing.
+- **Errors are RFC 6749's.** A refused exchange answers 400 with `invalid_request`, an unlisted
+  credential with `invalid_target`. Every answer carries `Cache-Control: no-store`.
+
+An exchanged credential is handed to the caller, unlike one the gateway presents upstream: the
+workload that asked must keep it from its model. The fence revokes it in the same way when the
+caller is exposed.
 
 ## The AuthZEN API
 
@@ -320,7 +416,8 @@ server. The answer is `{"recorded": true, "compartment": "exposed"}`.
 
 ## Operators
 
-The SPIFFE IDs under `[admin] callers` may read the gateway's state and release agents:
+The SPIFFE IDs under `[admin] callers` may read the gateway's state (every agent's compartment,
+and every credential the broker issued through the gateway with its status) and release agents:
 
 ```bash
 curl https://gateway.example.org/sanitaire/v1/status -H "Authorization: Bearer $OPERATOR_JWT_SVID"
@@ -331,9 +428,10 @@ curl https://gateway.example.org/sanitaire/v1/release -H "Authorization: Bearer 
   -d '{"node": "spiffe://example.org/agent/mailer"}'
 ```
 
-Release contains the agent and releases it into a fresh epoch, approved by a principal named after
-the operator. Its context still holds what it read, so restart the agent too. Operators also reset
-a server's [pins](#definitions).
+Release contains the agent, which revokes its high-sensitivity credentials, and releases it into a
+fresh epoch, approved by a principal named after the operator. It can then get new credentials.
+Its context still holds what it read, so restart the agent too. Operators also reset a server's
+[pins](#definitions).
 
 The gateway's state is one evidence log in `~/.sanitaire/gateway/<name>/`, signed with the guard's
 key, with a verified snapshot so a restart replays only what follows it. The gateway holds the
@@ -342,9 +440,8 @@ restarted.
 
 ## What is not done yet
 
-- **Credentials per caller.** Each server has one credential, the gateway's. Issuing them per caller
-  through the broker, revoked when the caller is fenced, needs the broker to work against the
-  gateway's kernel; so does serving the RFC 8693 exchange over HTTP.
+- **Credentials across restarts.** The credentials issued to callers are held in memory, so after a
+  restart callers get new ones, and the old ones expire at their time to live.
 - **Plugins for agentgateway and ContextForge.** They will call the AuthZEN API and the flows route.
 - **Definitions on first sight.** Pinned definitions are vouched for as the gateway first sees
   them: a server that is malicious from the start needs `definitions = "untrusted"`. Prompt and
@@ -352,7 +449,6 @@ restarted.
 - **Approvals.** Escalations are refused, because the gateway has no person to ask.
 - **Handles across restarts.** Sessions, tasks and request states are bound in memory, so clients
   start again after a restart.
-- **`Mcp-Param-*` headers** are relayed for the server to check, not checked by the gateway.
 - **Bindings are bounded, not per caller.** Ten thousand sessions, tasks and relayed requests are
   remembered at once; a caller that opens more pushes the oldest out, and their callers start again.
 
@@ -370,7 +466,11 @@ request. They cover:
   staying clean;
 - filtered tool lists, and refusals as tool errors;
 - request states, tasks and legacy sessions presented by the wrong caller;
-- the gateway's credential in place of the caller's;
+- the gateway's credential in place of the caller's, and each caller's own credential from the
+  broker's mock OpenBao: issued per caller, revoked and probed dead once the caller is exposed, with
+  a receipt that verifies; a low-sensitivity credential that survives exposure; a revocation the
+  queue lost, carried out after a restart; token exchange, including a stolen token and an exposed
+  caller;
 - credentials smuggled outside a call's arguments, routing and `Mcp-Param-*` headers that disagree
   with the body in either era, notifications, and a server that rewrites a tool's description;
 - delegation tokens;
@@ -391,3 +491,13 @@ the client, in both eras:
 Claude Code 2.1.283 was pointed at the gateway with its token in `.mcp.json` headers. After a page
 carrying an injection came back, Claude's `send_email` was refused as a tool error, and Claude told
 the user why.
+
+Credentials per caller were checked the same way: the official SDK's client, one caller in each
+era, called a server built with the SDK that accepts only tokens an OpenBao stand-in reports live.
+- Each caller's requests carried its own token, a legacy session's stream and ending included.
+- Once one caller fetched an untrusted page, its token was revoked and probed dead within the same
+  second, and it was refused a new one. The other caller kept its own.
+- The receipt verified with `sanitaire broker receipt verify`.
+
+The stand-in mirrors the calls the broker makes to OpenBao. The broker itself was checked against a
+real OpenBao in Phase 4.
