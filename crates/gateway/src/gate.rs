@@ -8,9 +8,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
+use sanitaire_broker::ledger::{self as broker_ledger, Issue, Issuing};
+use sanitaire_guard::{
+    engine::BROKER_CREDENTIALS,
+    ops::{Probe, SealedLog},
+};
 use sanitaire_kernel::label;
 use sanitaire_schema::{
     Argument, Confidentiality, DelegationFacts, EdgeKind, EventBody, GateAction, GateRequest,
@@ -18,6 +23,7 @@ use sanitaire_schema::{
     Sensitivity, SinkProfile, Verdict,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 
 use crate::{
     config::{Config, Effect, ServerConfig},
@@ -200,6 +206,9 @@ struct Inner {
     held: BTreeMap<NodeId, Confidentiality>,
     /// A digest of the delegation token last accepted for each caller in this process.
     delegations: BTreeMap<NodeId, String>,
+    /// The delegation token last accepted for each caller in this process: on whose behalf a
+    /// credential issued to it is minted.
+    tokens: BTreeMap<NodeId, String>,
     /// Agents that hold a delegation, from the log: each one's authority is bounded by it.
     delegated: BTreeSet<NodeId>,
     /// Sinks whose profiles are registered in this process.
@@ -233,6 +242,10 @@ pub struct Gate {
     inner: Mutex<Inner>,
     catalog: Catalog,
     require_delegation: bool,
+    /// The broker files what it issues through this gateway under this id.
+    id: String,
+    /// The gateway's own SPIFFE ID.
+    kernel: String,
 }
 
 impl std::fmt::Debug for Gate {
@@ -247,11 +260,14 @@ impl Gate {
     /// # Errors
     /// Fails if the ledger cannot be opened.
     pub fn open(
+        name: &str,
         dir: PathBuf,
         kernel: KernelConfig,
         catalog: Catalog,
         require_delegation: bool,
     ) -> Result<Self, String> {
+        let id = broker_ledger::gateway_id(name);
+        let kernel_id = kernel.kernel.0.clone();
         let ledger = Ledger::open(dir, kernel)?;
         let mut held = BTreeMap::new();
         let mut delegated = BTreeSet::new();
@@ -272,13 +288,59 @@ impl Gate {
                 ledger,
                 held,
                 delegations: BTreeMap::new(),
+                tokens: BTreeMap::new(),
                 delegated,
                 profiled: BTreeSet::new(),
                 pins,
             }),
             catalog,
             require_delegation,
+            id,
+            kernel: kernel_id,
         })
+    }
+
+    /// Wakes `wake` whenever a change queues revocations for the broker.
+    ///
+    /// # Errors
+    /// Fails if the gate is unavailable.
+    pub fn on_revocation(&self, wake: Arc<Notify>) -> Result<(), String> {
+        self.lock()?.ledger.set_wake(wake);
+        Ok(())
+    }
+
+    /// Whether a credential's revocation has been requested.
+    ///
+    /// # Errors
+    /// Fails once the log could not be written.
+    pub fn revoked(&self, node: &NodeId) -> Result<bool, String> {
+        Ok(self.lock()?.ledger.kernel()?.revoked().contains(node))
+    }
+
+    /// Credentials the broker issued whose revocation the log requests, in the order requested.
+    ///
+    /// # Errors
+    /// Fails once the log could not be written.
+    pub fn requested_revocations(&self) -> Result<Vec<String>, String> {
+        let inner = self.lock()?;
+        let mut requested: Vec<String> = Vec::new();
+        for entry in inner.ledger.kernel()?.log() {
+            if let EventBody::RevocationRequested { credential, .. } = &entry.event.body
+                && credential.0.starts_with(BROKER_CREDENTIALS)
+                && !requested.contains(&credential.0)
+            {
+                requested.push(credential.0.clone());
+            }
+        }
+        Ok(requested)
+    }
+
+    /// Queues credentials for the broker to revoke, as a change that requests them would.
+    ///
+    /// # Errors
+    /// Fails if the queue cannot be written.
+    pub fn queue_revocations(&self, credentials: &[String]) -> Result<(), String> {
+        self.lock()?.ledger.queue_revocations(credentials)
     }
 
     /// The configuration's servers.
@@ -507,30 +569,8 @@ impl Gate {
     /// # Errors
     /// Fails if the token does not verify, or its current actor is someone else.
     pub fn delegation(&self, caller: &NodeId, token: &str) -> Result<(), String> {
-        let digest = sanitaire_kernel::evidence::sha256_hex(token.as_bytes());
         let mut inner = self.lock()?;
-        if inner.delegations.get(caller) == Some(&digest) {
-            return Ok(());
-        }
-        ensure(&mut inner, &self.catalog, caller, NodeKind::Agent)?;
-        // Verifying records nothing; it only moves the clock past the token's hops.
-        let facts: DelegationFacts = inner
-            .ledger
-            .apply(|kernel| kernel.verify_delegation(token))
-            .map_err(|error| format!("the delegation token does not verify ({error})"))?;
-        if facts.actor != *caller {
-            return Err(format!(
-                "the delegation token's current actor is {}, not {}",
-                facts.actor.0, caller.0
-            ));
-        }
-        inner
-            .ledger
-            .apply(|kernel| kernel.accept_delegation(token))
-            .map_err(|error| format!("the delegation token was refused ({error})"))?;
-        inner.delegations.insert(caller.clone(), digest);
-        inner.delegated.insert(caller.clone());
-        Ok(())
+        accept_delegation(&mut inner, &self.catalog, caller, token).map(|_| ())
     }
 
     /// Contains and releases an exposed, infected or quarantined node into a fresh epoch, on an
@@ -681,6 +721,336 @@ impl Gate {
             "log": { "entries": kernel.log().len(), "head": kernel.log_head().map(|entry| &entry.entry_hash) },
         }))
     }
+}
+
+/// A credential issue the gateway's gate has allowed and nothing has recorded yet. The gate is not
+/// held while the backend mints it: recording asks the gate again, and refuses if the answer has
+/// changed (the caller became exposed in between), so the broker revokes what it minted.
+struct GateIssuing<'a> {
+    gate: &'a Gate,
+    issue: Issue,
+    holder: String,
+    requests: Vec<GateRequest>,
+    delegation: Option<DelegationFacts>,
+}
+
+impl Issuing for GateIssuing<'_> {
+    fn holder(&self) -> &str {
+        &self.holder
+    }
+
+    fn delegation(&self) -> Option<&DelegationFacts> {
+        self.delegation.as_ref()
+    }
+
+    fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
+        let mut inner = self.gate.lock()?;
+        // Asked again, without recording a decision: a refusal now must not count as the
+        // caller's attempt (T2), since it asked while it was clean.
+        evaluate(&inner, &self.requests, self.gate.require_delegation)?;
+        let from = self
+            .issue
+            .parent
+            .clone()
+            .unwrap_or_else(|| self.issue.root.clone());
+        let label = Label {
+            integrity: Integrity::Trusted,
+            confidentiality: Confidentiality::Secret,
+            origins: BTreeSet::from([NodeId(from.clone())]),
+            endorsements: Vec::new(),
+        };
+        let grant = NodeId(self.issue.grant.clone());
+        inner.ledger.apply(|kernel| {
+            kernel
+                .record_edge(&NodeId(from), &grant, EdgeKind::Derives, label)
+                .map(|_| ())
+        })?;
+        for request in &self.requests {
+            let ruling = inner.ledger.apply(|kernel| kernel.decide(request))?;
+            if ruling.verdict != Verdict::Allow {
+                return Err(format!(
+                    "the gate changed its answer for {}: {}",
+                    grant.0,
+                    ruling.reasons.join(", ")
+                ));
+            }
+        }
+        eprintln!(
+            "sanitaire gateway: issued {} ({}) to {}",
+            journal["grant"].as_str().unwrap_or_default(),
+            journal["credential"].as_str().unwrap_or_default(),
+            self.holder
+        );
+        Ok(self.holder)
+    }
+}
+
+impl broker_ledger::Ledger for Gate {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
+        let holder = NodeId(issue.holder.clone().ok_or_else(|| {
+            "the gateway issues credentials only to a caller it names".to_owned()
+        })?);
+        let mut inner = self.lock()?;
+        ensure(&mut inner, &self.catalog, &holder, NodeKind::Agent)?;
+        // A token the caller presents now is accepted as its delegation, as the header's would
+        // be: its current actor must be the caller, and it bounds what the caller may do.
+        let presented = match &issue.delegation {
+            Some(token) => Some(accept_delegation(
+                &mut inner,
+                &self.catalog,
+                &holder,
+                token,
+            )?),
+            None => None,
+        };
+        ensure_credential(&mut inner, &issue.root, issue.sensitivity)?;
+        ensure_credential(&mut inner, &issue.grant, issue.sensitivity)?;
+        let grant = NodeId(issue.grant.clone());
+        let mut requests = Vec::new();
+        if let Some(parent) = &issue.parent {
+            let parent = NodeId(parent.clone());
+            let kernel = inner.ledger.kernel()?;
+            if kernel.revoked().contains(&parent) {
+                return Err(format!("{} has been revoked", parent.0));
+            }
+            let minter = kernel
+                .holdings()
+                .iter()
+                .find(|(_, held)| held.contains(&parent))
+                .map(|(minter, _)| minter.clone())
+                .ok_or_else(|| format!("no caller of the gateway holds {}", parent.0))?;
+            requests.push(GateRequest {
+                subject: minter,
+                action: GateAction::MintCredential,
+                resource: grant.clone(),
+                arguments: BTreeMap::new(),
+                recipient: Some(holder.clone()),
+            });
+        }
+        requests.push(GateRequest {
+            subject: holder.clone(),
+            action: GateAction::RequestCredential,
+            resource: grant,
+            arguments: BTreeMap::new(),
+            recipient: None,
+        });
+        evaluate(&inner, &requests, self.require_delegation)?;
+        // On whose behalf: the token presented, which must cover the credential itself, or the
+        // caller's delegation as last accepted, verified now (§5.5).
+        let delegation = match presented {
+            Some(facts) => {
+                if !sanitaire_kernel::delegation::covers(
+                    &facts.grants,
+                    "request_credential",
+                    &issue.grant,
+                ) {
+                    return Err(format!(
+                        "the delegation token does not let {} obtain {}",
+                        holder.0, issue.root
+                    ));
+                }
+                Some(facts)
+            }
+            None => match inner.tokens.get(&holder).cloned() {
+                Some(token) => Some(
+                    inner
+                        .ledger
+                        .apply(|kernel| kernel.verify_delegation(&token))
+                        .map_err(|error| {
+                            format!(
+                                "{}'s delegation does not verify ({error}), so it may not obtain credentials",
+                                holder.0
+                            )
+                        })?,
+                ),
+                None => None,
+            },
+        };
+        Ok(Box::new(GateIssuing {
+            gate: self,
+            issue: issue.clone(),
+            holder: holder.0,
+            requests,
+            delegation,
+        }))
+    }
+
+    fn revoke_credentials(
+        &self,
+        credentials: &[String],
+        backend: &str,
+    ) -> Result<Vec<String>, String> {
+        let nodes: Vec<NodeId> = credentials
+            .iter()
+            .map(|credential| NodeId(credential.clone()))
+            .collect();
+        let events = self
+            .lock()?
+            .ledger
+            .apply(|kernel| kernel.revoke_all(&nodes, backend.to_owned()))?;
+        Ok(events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::RevocationRequested { credential, .. } => Some(credential.0.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn queued_revocations(&self) -> Result<Vec<String>, String> {
+        Ok(self.lock()?.ledger.queued_revocations())
+    }
+
+    fn record_probes(&self, probes: &[Probe]) -> Result<(), String> {
+        if probes.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.lock()?;
+        // Checked first, so a probe the kernel would refuse leaves nothing half recorded.
+        let revoked = inner.ledger.kernel()?.revoked().clone();
+        if let Some(probe) = probes
+            .iter()
+            .find(|probe| !revoked.contains(&NodeId(probe.credential.clone())))
+        {
+            return Err(format!(
+                "{}'s revocation was never requested",
+                probe.credential
+            ));
+        }
+        for probe in probes {
+            inner.ledger.apply(|kernel| {
+                kernel.record_probe(
+                    &NodeId(probe.credential.clone()),
+                    probe.probe.clone(),
+                    probe.observed.clone(),
+                    probe.verified,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
+        self.lock()?.ledger.dequeue_revocations(done)
+    }
+
+    fn seal_log(&self) -> Result<SealedLog, String> {
+        let mut inner = self.lock()?;
+        let checkpoint = inner.ledger.apply(sanitaire_kernel::Kernel::checkpoint)?;
+        let info = inner
+            .ledger
+            .kernel()?
+            .info()
+            .map_err(|error| error.to_string())?;
+        let entries = inner.ledger.read_log()?;
+        if entries.last().map(|entry| &entry.entry_hash) != Some(&checkpoint.entry_hash) {
+            return Err("the log on disk does not end where the kernel does".to_owned());
+        }
+        Ok(SealedLog {
+            entries,
+            checkpoint,
+            checkpoint_key: info.checkpoint_key,
+            policy_hash: info.policy_hash,
+        })
+    }
+
+    fn patient_zero(&self) -> String {
+        self.kernel.clone()
+    }
+}
+
+/// Accepts a delegation token for `caller`, once per token: its current actor must be the caller,
+/// and from then on the caller's authority is what it carries (§5.5). Returns what it says.
+fn accept_delegation(
+    inner: &mut Inner,
+    catalog: &Catalog,
+    caller: &NodeId,
+    token: &str,
+) -> Result<DelegationFacts, String> {
+    let digest = sanitaire_kernel::evidence::sha256_hex(token.as_bytes());
+    ensure(inner, catalog, caller, NodeKind::Agent)?;
+    // Verifying records nothing; it only moves the clock past the token's hops.
+    let facts: DelegationFacts = inner
+        .ledger
+        .apply(|kernel| kernel.verify_delegation(token))
+        .map_err(|error| format!("the delegation token does not verify ({error})"))?;
+    if facts.actor != *caller {
+        return Err(format!(
+            "the delegation token's current actor is {}, not {}",
+            facts.actor.0, caller.0
+        ));
+    }
+    if inner.delegations.get(caller) != Some(&digest) {
+        inner
+            .ledger
+            .apply(|kernel| kernel.accept_delegation(token))
+            .map_err(|error| format!("the delegation token was refused ({error})"))?;
+        inner.delegations.insert(caller.clone(), digest);
+        inner.tokens.insert(caller.clone(), token.to_owned());
+        inner.delegated.insert(caller.clone());
+    }
+    Ok(facts)
+}
+
+/// Asks the gate about each of `requests` without recording anything: an error says why it
+/// refuses, in the words the broker reports.
+fn evaluate(
+    inner: &Inner,
+    requests: &[GateRequest],
+    require_delegation: bool,
+) -> Result<(), String> {
+    let kernel = inner.ledger.kernel()?;
+    for request in requests {
+        let verb = if request.action == GateAction::MintCredential {
+            "mint"
+        } else {
+            "obtain"
+        };
+        let who = &request.subject.0;
+        if require_delegation && !inner.delegated.contains(&request.subject) {
+            return Err(format!(
+                "the gate refuses to let {who} {verb} it (no-delegation): this gateway requires a delegation"
+            ));
+        }
+        let evaluation = kernel
+            .evaluate(request)
+            .map_err(|error| error.to_string())?;
+        if evaluation.verdict != Verdict::Allow {
+            let why = if evaluation
+                .reasons
+                .iter()
+                .any(|reason| reason == "outside-delegation")
+            {
+                "its delegation does not cover this credential"
+            } else {
+                "credentials are never issued to an exposed, infected or quarantined agent"
+            };
+            return Err(format!(
+                "the gate refuses to let {who} {verb} it ({}): {why}",
+                evaluation.reasons.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Registers a credential node with its configured sensitivity, if the kernel does not know it.
+fn ensure_credential(
+    inner: &mut Inner,
+    node: &str,
+    sensitivity: Sensitivity,
+) -> Result<(), String> {
+    let node = NodeId(node.to_owned());
+    if inner.ledger.kernel()?.graph().index_of(&node).is_none() {
+        inner.ledger.apply(|kernel| {
+            kernel.register_node(node.clone(), NodeKind::Credential, Some(sensitivity), None)
+        })?;
+    }
+    Ok(())
 }
 
 fn ensure(

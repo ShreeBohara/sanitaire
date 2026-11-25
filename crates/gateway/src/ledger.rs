@@ -2,9 +2,11 @@
 //!
 //! ```text
 //! $SANITAIRE_HOME/gateway/<name>/
-//!   log.jsonl       the evidence log, hash-chained: the security state
-//!   snapshot.json   a verified snapshot of the kernel, so a restart replays only what follows it
-//!   lock            held for as long as the gateway runs
+//!   log.jsonl          the evidence log, hash-chained: the security state
+//!   snapshot.json      a verified snapshot of the kernel, so a restart replays only what follows it
+//!   revocations.jsonl  credentials the broker issued whose revocation the log requests, until
+//!                      the broker has revoked them and a probe has shown each one dead
+//!   lock               held for as long as the gateway runs
 //! ```
 //!
 //! One kernel holds every caller, tool and server the gateway has seen, so exposure crosses from
@@ -13,13 +15,19 @@
 //!
 //! Every change is appended to the log before the gateway acts on it or answers. If the log cannot
 //! be written, the in-memory kernel no longer matches the log, so the ledger refuses everything
-//! from then on: the gateway fails closed until it is restarted.
+//! from then on: the gateway fails closed until it is restarted. The same goes for the revocation
+//! queue: when a change requests the revocation of a credential the broker issued (the fence, as a
+//! caller becomes exposed), the request is queued in the same step, and the broker is woken.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use sanitaire_guard::store::{Locked, StoredSnapshot, lock_dir};
+use sanitaire_guard::{
+    engine::{BROKER_CREDENTIALS, now_ms},
+    store::{Locked, StoredSnapshot, lock_dir},
+};
 use sanitaire_kernel::{Kernel, KernelBuilder, KernelError};
-use sanitaire_schema::KernelConfig;
+use sanitaire_schema::{EventBody, KernelConfig, LogEntry};
+use tokio::sync::Notify;
 
 /// How long opening waits for another process to let go of the directory.
 const LOCK_WAIT: Duration = Duration::from_millis(500);
@@ -35,6 +43,7 @@ pub struct Ledger {
     persisted: usize,
     since_snapshot: usize,
     poisoned: Option<String>,
+    wake: Option<Arc<Notify>>,
 }
 
 impl Ledger {
@@ -73,7 +82,54 @@ impl Ledger {
             persisted,
             since_snapshot: 0,
             poisoned: None,
+            wake: None,
         })
+    }
+
+    /// Wakes `wake` whenever a change queues revocations for the broker.
+    pub fn set_wake(&mut self, wake: Arc<Notify>) {
+        self.wake = Some(wake);
+    }
+
+    /// Credentials queued for the broker to revoke, in the order they were requested.
+    #[must_use]
+    pub fn queued_revocations(&self) -> Vec<String> {
+        self.locked.queued_revocations()
+    }
+
+    /// Queues credentials for the broker to revoke, and wakes it.
+    ///
+    /// # Errors
+    /// Fails if the queue cannot be written.
+    pub fn queue_revocations(&self, credentials: &[String]) -> Result<(), String> {
+        if credentials.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&String> = credentials.iter().collect();
+        self.locked.queue_revocations(&refs, now_ms())?;
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Removes credentials the broker has finished with from the queue.
+    ///
+    /// # Errors
+    /// Fails if the queue cannot be rewritten.
+    pub fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
+        if done.is_empty() {
+            return Ok(());
+        }
+        self.locked.dequeue_revocations(done)
+    }
+
+    /// The whole log as written on disk, from the first entry.
+    ///
+    /// # Errors
+    /// Fails if it cannot be read.
+    pub fn read_log(&self) -> Result<Vec<LogEntry>, String> {
+        self.locked.read_log()
     }
 
     /// Reads a JSON file of the gateway's next to its log, if there is one that parses.
@@ -125,10 +181,30 @@ impl Ledger {
         if new.is_empty() {
             return Ok(());
         }
+        let queued: Vec<String> = new
+            .iter()
+            .filter_map(|entry| match &entry.event.body {
+                EventBody::RevocationRequested { credential, .. }
+                    if credential.0.starts_with(BROKER_CREDENTIALS) =>
+                {
+                    Some(credential.0.clone())
+                }
+                _ => None,
+            })
+            .collect();
         match self.locked.append_log(new) {
             Ok(span) => {
                 self.persisted = self.kernel.log().len();
                 self.since_snapshot += new.len();
+                // The broker revokes outside this lock: queue its requests durably first. A queue
+                // that cannot be written leaves a requested revocation nobody will carry out.
+                if let Err(error) = self.queue_revocations(&queued) {
+                    let why = format!(
+                        "the gateway could not queue revocations for the broker ({error}) and refuses everything until it is restarted"
+                    );
+                    self.poisoned = Some(why.clone());
+                    return Err(why);
+                }
                 if self.since_snapshot >= SNAPSHOT_EVERY
                     && let Some((line_start, line_end)) = span
                 {
@@ -183,6 +259,45 @@ mod tests {
             trusted_kernels: Vec::new(),
             trust_domains: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn revocations_of_broker_credentials_are_queued_with_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path().join("gateway"), config()).unwrap();
+        let wake = Arc::new(Notify::new());
+        ledger.set_wake(wake.clone());
+        let brokered = NodeId("credential://broker/reports/g-0123456789abcdef".to_owned());
+        let other = NodeId("credential://env/AWS_SECRET_ACCESS_KEY".to_owned());
+        for node in [&brokered, &other] {
+            ledger
+                .apply(|kernel| {
+                    kernel.register_node(
+                        node.clone(),
+                        NodeKind::Credential,
+                        Some(sanitaire_schema::Sensitivity::High),
+                        None,
+                    )
+                })
+                .unwrap();
+        }
+        ledger
+            .apply(|kernel| kernel.revoke_all(&[brokered.clone(), other], "test".to_owned()))
+            .unwrap();
+        // Only what the broker issued is its to revoke, and it is woken for it.
+        assert_eq!(ledger.queued_revocations(), vec![brokered.0.clone()]);
+        let woken = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                    .await
+                    .is_ok()
+            });
+        assert!(woken);
+        ledger.dequeue_revocations(&[brokered.0]).unwrap();
+        assert!(ledger.queued_revocations().is_empty());
     }
 
     #[test]

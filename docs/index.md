@@ -25,7 +25,7 @@ Node bindings now implement them.
 | [sanitaire scan](/docs/scan) | Attack paths for AI agents in CI and agent configurations, with the rule reference |
 | [sanitaire guard](/docs/guard) | A provenance guard for Claude Code: after an untrusted read, high-impact actions need approval |
 | [The authority plane](/docs/authority) | The broker, the MCP launcher and delegation: credentials issued only to clean agents and handed to servers below the model, revoked with everything derived from them, proven dead by probes; authority handed on as delegation chains that only narrow, carried as RFC 8693 `act` claims |
-| [sanitaire gateway](/docs/gateway) | MCP over HTTP for agents that prove a SPIFFE identity: every call a gate decision in one contact graph shared by all agents, server handles bound to their caller, and the same decisions through the AuthZEN API |
+| [sanitaire gateway](/docs/gateway) | MCP over HTTP for agents that prove a SPIFFE identity: every call a gate decision in one contact graph shared by all agents, each agent's own credentials revoked with proof when it is fenced, server handles bound to their caller, and the same decisions through the AuthZEN API |
 | [Incident replays](/docs/replays) | Clinejection, PocketOS and two MCP leaks in containers, with and without the guard |
 | [Evaluation](/docs/eval) | The coding false-block suite, and Sanitaire as an AgentDojo defense |
 | [Threat model](/docs/threat-model) | Assets, adversaries, trust boundaries, STRIDE, attack trees |

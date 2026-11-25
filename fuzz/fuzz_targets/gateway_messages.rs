@@ -1,6 +1,7 @@
-//! The gateway's untrusted inputs: JSON-RPC messages and routing headers from clients, event
-//! streams from servers, and the request states clients hand back. Nothing may panic, and a
-//! request state the gateway wrapped may only come back with exactly the state it wrapped.
+//! The gateway's untrusted inputs: JSON-RPC messages, routing headers and token exchange forms
+//! from clients, event streams from servers, and the request states clients hand back. Nothing may
+//! panic, and a request state the gateway wrapped may only come back with exactly the state it
+//! wrapped.
 
 #![no_main]
 
@@ -9,6 +10,12 @@ use ring::hmac;
 use sanitaire_gateway::{mcp, sse};
 
 fuzz_target!(|data: &[u8]| {
+    // The token exchange's form, which the gateway parses at /oauth2/token.
+    if let Ok(text) = std::str::from_utf8(data)
+        && let Ok(request) = sanitaire_broker::exchange::ExchangeRequest::from_form(text)
+    {
+        let _ = request.target();
+    }
     if let Ok((message, value)) = mcp::Message::parse(data) {
         let issued = mcp::Issued {
             progress_token: value["params"].get("progressToken").cloned(),

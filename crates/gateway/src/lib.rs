@@ -8,12 +8,16 @@
 //! stateful server one agent writes and another reads. Every `tools/call` is a gate decision;
 //! `tools/list` shows a caller only what it could be allowed to call; what an untrusted server
 //! returns exposes the caller it reaches; blocked calls come back as tool errors (`isError`). The
-//! same decisions are served to other gateways through the AuthZEN Authorization API. See
+//! same decisions are served to other gateways through the AuthZEN Authorization API. A server's
+//! credential can be each caller's own, issued by the broker and revoked when the caller is fenced
+//! (ADR-0019), and callers can trade delegation tokens for credentials (RFC 8693). See
 //! `docs/gateway.md`.
 
 pub mod authzen;
 pub mod config;
+pub mod credentials;
 pub mod dev;
+pub mod exchange;
 pub mod gate;
 pub mod identity;
 pub mod ledger;

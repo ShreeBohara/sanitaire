@@ -53,9 +53,22 @@ pub struct Config {
     /// Operators.
     #[serde(default)]
     pub admin: AdminConfig,
+    /// What the broker (configured in `SANITAIRE_HOME/broker.toml`) issues through the gateway.
+    #[serde(default)]
+    pub broker: BrokerConfig,
     /// Upstream MCP servers, by name: each is served at `/mcp/<name>`.
     #[serde(default)]
     pub servers: BTreeMap<String, ServerConfig>,
+}
+
+/// What the broker issues through the gateway, besides the per-caller credentials servers name.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConfig {
+    /// Credentials, by their name in `broker.toml`, that a caller may obtain at `/oauth2/token`
+    /// by exchanging a delegation token whose current actor it is (RFC 8693).
+    #[serde(default)]
+    pub exchange: Vec<String>,
 }
 
 /// The gateway itself.
@@ -235,6 +248,10 @@ pub struct CredentialSource {
     /// A file that holds the secret.
     #[serde(default)]
     pub file: Option<PathBuf>,
+    /// A credential in `broker.toml` that the broker issues to each caller of its own, the first
+    /// time it calls the server; revoked, with probes, when the caller is fenced.
+    #[serde(default)]
+    pub broker: Option<String>,
 }
 
 fn authorization() -> String {
@@ -329,6 +346,9 @@ impl Config {
                 _ => return Err(format!("{id} is not a workload's SPIFFE ID")),
             }
         }
+        for credential in &self.broker.exchange {
+            check_name("a broker credential", credential)?;
+        }
         for (name, server) in &self.servers {
             check_name("a server", name)?;
             if let Some(url) = &server.url
@@ -344,10 +364,19 @@ impl Config {
                 }
             }
             if let Some(credential) = &server.credential {
-                if credential.env.is_some() == credential.file.is_some() {
+                let sources = [
+                    credential.env.is_some(),
+                    credential.file.is_some(),
+                    credential.broker.is_some(),
+                ];
+                if sources.iter().filter(|&&set| set).count() != 1 {
                     return Err(format!(
-                        "server {name}: its credential needs exactly one of env and file"
+                        "server {name}: its credential needs exactly one of env, file and broker"
                     ));
+                }
+                if let Some(broker) = &credential.broker {
+                    check_name("a broker credential", broker)
+                        .map_err(|error| format!("server {name}: {error}"))?;
                 }
                 http_header_name(&credential.header)
                     .map_err(|error| format!("server {name}: {error}"))?;

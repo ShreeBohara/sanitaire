@@ -8,13 +8,17 @@
 //! `act` claim in its grant, and in the backend's own metadata where the backend has any.
 //!
 //! The request is the form RFC 8693 §2.1 defines; the response is §2.2.1's, or §2.2.2's error.
-//! `sanitaire broker exchange` reads one from standard input; the HTTP gateway will serve it.
+//! `sanitaire broker exchange` reads one from standard input for a Claude Code session; the
+//! gateway serves it over HTTP to callers that prove a SPIFFE identity ([`Broker::exchange_in`]).
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::{Broker, IssueRequest};
+use crate::{
+    Broker, CredentialRequest,
+    ledger::{GuardSession, Ledger},
+};
 
 /// RFC 8693's grant type.
 pub const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -170,6 +174,14 @@ impl ExchangeRequest {
         self.params.get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// The configured credential the request is for, once the request checks out.
+    ///
+    /// # Errors
+    /// Fails with the RFC 8693 error for a malformed request.
+    pub fn target(&self) -> Result<String, ExchangeError> {
+        self.check().map(|(credential, _)| credential)
+    }
+
     /// The configured credential the request is for, and the delegation token to exchange.
     fn check(&self) -> Result<(String, &str), ExchangeError> {
         if self.one("grant_type") != Some(GRANT_TYPE) {
@@ -254,6 +266,20 @@ impl Broker {
         session: &str,
         request: &ExchangeRequest,
     ) -> Result<ExchangeResponse, ExchangeError> {
+        self.exchange_in(&GuardSession::new(&self.env, session), request, None)
+    }
+
+    /// Exchanges a delegation token for a credential in any ledger, such as a gateway's. When
+    /// `holder` is given (the authenticated caller), the token's current actor must be it.
+    ///
+    /// # Errors
+    /// As [`Broker::exchange`].
+    pub fn exchange_in(
+        &self,
+        ledger: &dyn Ledger,
+        request: &ExchangeRequest,
+        holder: Option<String>,
+    ) -> Result<ExchangeResponse, ExchangeError> {
         let (credential, subject) = request.check()?;
         if self.credential(&credential).is_err() {
             return Err(ExchangeError::new(
@@ -262,13 +288,15 @@ impl Broker {
             ));
         }
         let issued = self
-            .issue(&IssueRequest {
-                credential,
-                session: session.to_owned(),
-                holder: None,
-                parent: None,
-                delegation: Some(subject.to_owned()),
-            })
+            .issue_in(
+                ledger,
+                &CredentialRequest {
+                    credential,
+                    holder,
+                    parent: None,
+                    delegation: Some(subject.to_owned()),
+                },
+            )
             .map_err(|error| {
                 // Refusals come from the token or the gate; anything else is the backend's.
                 let refused = [
