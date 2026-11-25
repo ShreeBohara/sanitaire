@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 1d1f8166d63d2956fade80d82d31f3c125c2fa1a2135a9400b28503cc6aef6b0 # shrinks to before = [], cut = 0, after = [Edge { from: 0, to: 0, kind: Delegates, untrusted: false }]
+cc 217da737b55a0b65d3b5ec901f238706e6d678f02a79721519bbd260bdecba31 # shrinks to before = [], after = [Decide { subject: 0, sink: 1, recipient: 0, untrusted: true, endorsed: false, data: 1 }]
+cc 215210ebe194ddc8a1212c9ff998b9986185cf320602ae5cdb520f30d916f26a # shrinks to before = [], cut = 0, after = [Decide { subject: 0, sink: 1, recipient: 0, untrusted: true, endorsed: false, data: 1 }]

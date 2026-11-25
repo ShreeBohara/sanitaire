@@ -1,6 +1,6 @@
 [package]
 name = "sanitaire-fuzz"
-description = "cargo-fuzz targets for untrusted inputs: the kernel's API requests, tokens, policies and events, the gateway's messages, and agentgateway's ExtMcp checks."
+description = "cargo-fuzz targets for untrusted inputs: the kernel's API requests, tokens, policies, events and typed values, the gateway's messages, and agentgateway's ExtMcp checks."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -70,6 +70,13 @@ bench = false
 [[bin]]
 name = "agentgateway_messages"
 path = "fuzz_targets/agentgateway_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "value_types"
+path = "fuzz_targets/value_types.rs"
 test = false
 doc = false
 bench = false

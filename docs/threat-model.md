@@ -215,6 +215,20 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | (h) Change the call after Sanitaire allowed it: a processor or plugin that rewrites the arguments later | Sanitaire's processor or plugin must be the last that rewrites a call (agentgateway runs processors in order; ContextForge by priority). Residual: a misordered configuration |
 | (i) Use a tool whose definition changed (a rug pull) through the other gateway | A tool whose pinned definition changed is refused whichever gateway asks. Residual: definitions are pinned only from listings Sanitaire's relay sees |
 
+**AT10: Get an untrusted value past a sink by declassification: a type, or a binding (A1).**
+
+| Path | Mitigation |
+|---|---|
+| (a) Have the agent claim a value is safe, or an adapter claim a validator passed | Typed acceptance is the kernel's own check of the value against the type the sink's profile declares; types come from the operator's configuration, never from the model, the request or a server's description |
+| (b) Pick the most harmful value the type allows | Types are low-capacity, and the operator chooses each so that every value is acceptable at the sink (an email recipient is never typed). Residual: steering among accepted values |
+| (c) Pass a value whose checked form differs from what the sink receives: a hash of another value, two integers beyond ±2^53 that share a canonical form, a duplicate key | The kernel derives the reference itself and refuses one that disagrees; a value holding an inexact integer has no reference, so it is neither typed nor bound; the gateway forwards the request it parsed, so the server receives the value checked. Residual: a third-party enforcement point that forwards bytes it parsed differently |
+| (d) Look like an allowed value: case, Unicode confusables, a near-miss version | `one_of` compares canonical JSON exactly; dates and versions follow strict grammars; a pattern must match the whole string within a byte limit |
+| (e) Reuse an acceptance: replay a typed endorsement's reference later, or carry it to another sink or argument | Each acceptance names its decision, expired before it was made (at causal time zero), and is never kept; it names one sink and one argument |
+| (f) Add a binding: append it at a hop, or have an exposed delegator hand one on | Only the authority block may bind; a hop carrying a binding is refused; a binding must lie within a grant, narrowed grants narrow it, and revocation ends it |
+| (g) Use a value the principal bound for another purpose | A binding names its action, sink pattern and argument; the same value elsewhere is not bound |
+| (h) Leak confidential data through typed values, a bit per call | A type never lowers confidentiality: the value keeps its sources' confidentiality, and the sink's `accepts` still applies |
+| (i) Repeat accepted calls to chain small effects | Residual: there is no budget on repeated acceptances yet |
+
 ## 8. Residual risks
 
 | Risk | Status |
@@ -245,3 +259,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.15 (2026-11-25): AT8 (t)–(x), credentials per caller and token exchange in the gateway (ADR-0019).
 - v0.1.16 (2026-11-25): AT9, enforcement points in agentgateway and ContextForge; AT8 (m), subject scopes for enforcement points (ADR-0020).
 - v0.1.17 (2026-11-25): from automated review: AT9 (f), the ContextForge plugin attributes answers only by gateway id: a gateway named like a trusted server, a slug prefix and a resource URI could each have passed for one.
+- v0.1.18 (2026-11-25): AT10, typed declassification and value-level authority binding (ADR-0021).

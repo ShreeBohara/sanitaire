@@ -191,6 +191,30 @@ one sink's integrity requirement until `expires`.
 - Endorsements are events. They never change a node's compartment and never raise integrity for any
   other sink.
 
+**Typed endorsement.** A sink's profile MAY declare, per authority-bearing argument, a
+**low-capacity type**: `boolean`, `one_of` (at most 256 listed scalars), `integer` (between bounds
+within ±2^53), `date` (`YYYY-MM-DD`), `semver` (at most 64 bytes), or `pattern` (a regular
+expression the whole string must match, at most 128 bytes). The operator declares it, and chooses
+it so that every value of the type is harmless at the sink: an attacker who controls the argument
+chooses among the type's values and nothing else.
+- When an authority-bearing argument is untrusted and no recorded endorsement covers it, and the
+  adapter supplied the argument's value, the kernel MUST check the value against the declared type
+  itself. If the value conforms, the argument stands as endorsed for this decision.
+- An adapter's claim that a value passed a validator is not a typed endorsement; the kernel checks.
+- An enforced decision that is not a denial records one `endorsement_granted` event per argument
+  accepted this way. It names the value's reference, the type as its validator (`type:` and the
+  type's canonical JSON), the sink and the argument. Its identifier names the decision, and it
+  expired before it was made (at causal time zero), so it covers that decision alone and does not
+  depend on the clock. An evaluation records nothing.
+- A type never lowers confidentiality: a low-capacity value still carries its sources'
+  confidentiality, because what leaks through a few bits per call accumulates over calls.
+
+**Value references.** A value's reference is `sha256:` followed by the lowercase hex SHA-256 of its
+RFC 8785 canonical JSON. RFC 8785 writes numbers as IEEE 754 doubles, so two distinct integers
+beyond ±2^53 can share a canonical form while a sink receives their exact digits. A value that holds
+such a number therefore has no reference, and MUST be neither endorsed by type nor bound (§5.5).
+When an argument carries both a value and a reference, the reference MUST be the value's.
+
 ### 5.4 Provenance across process boundaries
 
 When data crosses a process or protocol boundary (MCP, A2A, HTTP), the sending kernel attaches a
@@ -223,11 +247,26 @@ Authority travels with a **delegation token**: a Biscuit carried along `delegate
 A grant is an action (`call_tool`, `request_credential`, `mint_credential`, or `*` for all three)
 and a resource pattern: a node identifier, or a prefix followed by `*`.
 
+**Value-level authority binding.** The authority block MAY also carry **bindings**: within one of
+its grants, an action, a resource pattern, an authority-bearing argument, and the references of the
+values the principal binds that argument to. A binding is the principal's own authority for a value
+(P4): an argument whose value is bound for the action and sink stands as trusted for that argument,
+whatever its label says, for as long as the delegation is in force (unexpired, unrevoked).
+- Only the authority block binds. A hop that carries a binding is outside the vocabulary, so the
+  token is refused: no actor can add a binding, exposed or not.
+- A binding lasts only where the remaining grants reach. Narrowed grants narrow it to them; grants
+  that no longer reach its sinks end it.
+- A binding is per argument: the same value under another argument, or for a sink outside the
+  binding, is not bound.
+- An enforced decision that is not a denial records an `endorsement_granted` event for each bound
+  argument, naming the principal as its approver, recorded the same way as a typed one.
+
 Blocks carry facts only, and the verifier combines them:
 
 | Fact | Combination |
 |---|---|
 | Grants | Intersected: an action is allowed only if every block that carries grants allows it |
+| Bindings | From the authority block only, narrowed to the intersected grants |
 | Expiry | The earliest |
 | Depth limit | Every limit applies: a block allowing `n` further hops allows at most `n` after it |
 | Exposure | The chain is exposed if any delegator was exposed, infected or quarantined at its hop |
@@ -261,7 +300,9 @@ matter for exposure.
 ### 6.1 Inputs
 
 A request is `(subject, action, resource, arguments, context)`, the shape of an AuthZEN
-evaluation. Each argument carries a label. Facts are:
+evaluation. Each argument carries a label, and MAY carry its value (as JSON) or its reference
+(§5.3). The kernel uses a value only to derive its reference and check its type, and never
+records it. Facts are:
 - the subject's compartment;
 - the argument labels;
 - the resource's sensitivity;
@@ -505,7 +546,7 @@ These are checked by the TLA+ model (`specs/tla`) and, from Phase 2, by property
 | # | Invariant |
 |---|---|
 | INV-1 (fence) | No node in E, I or Q holds a live high-sensitivity credential. |
-| INV-2 (gate soundness) | Every allowed high-sensitivity action had all authority-bearing arguments trusted or endorsed, and its subject was not in I or Q. No revoked credential is live. |
+| INV-2 (gate soundness) | Every allowed high-sensitivity action had all authority-bearing arguments trusted or endorsed (by a recorded endorsement, its declared type, or its principal's binding), and its subject was not in I or Q. No revoked credential is live. |
 | INV-3 (bounded collateral) | During containment, every quarantined node is in X, and no node that was never exposed is quarantined. |
 | INV-4 (revocation closure) | The revoked set is closed under `derives`. |
 | INV-5 (verified completion) | Once containment is complete, every revocation is verified. |

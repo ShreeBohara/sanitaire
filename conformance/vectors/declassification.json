@@ -1,0 +1,815 @@
+{
+  "config": {
+    "clock": {
+      "start_ms": 1794000000000,
+      "step_ms": 1,
+      "type": "manual"
+    },
+    "episode": "conformance",
+    "kernel": "spiffe://example.org/sanitaire/kernel",
+    "key_seed": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+    "policies": "",
+    "trusted_kernels": []
+  },
+  "description": "Typed declassification (semantics §5.3) and value-level authority binding (§5.5): an exposed agent's untrusted arguments stand for a refined sink when the kernel finds the value of the type the sink declares, or bound by the principal's delegation, each acceptance recorded as an endorsement of that decision alone; a value outside its type, or one the kernel cannot see, is refused, and the attempt infects the agent (T2).",
+  "name": "declassification",
+  "steps": [
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "principal",
+              "node": "spiffe://example.org/principal/alice",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000000
+            },
+            "id": "1@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "principal",
+        "node": "spiffe://example.org/principal/alice",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/releaser",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000001
+            },
+            "id": "2@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/releaser",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "feed",
+              "node": "feed://web/issue",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000002
+            },
+            "id": "3@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "feed",
+        "node": "feed://web/issue",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://npm/publish",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000003
+            },
+            "id": "4@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://npm/publish",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://mail/send",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000004
+            },
+            "id": "5@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://mail/send",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "policy_hash": "sha256:b7b82569aed7b8d629790f109d362eb88e454f9245af1dc77af51f4fa3afb0a1",
+        "result": "policy_hash"
+      },
+      "request": {
+        "op": "register_sink",
+        "profile": {
+          "accepts": "internal",
+          "authority_args": [
+            "tag",
+            "version"
+          ],
+          "escalate": false,
+          "refined": true,
+          "sensitivity": "high",
+          "sink": "tool://npm/publish",
+          "types": {
+            "tag": {
+              "type": "one_of",
+              "values": [
+                "latest",
+                "next"
+              ]
+            },
+            "version": {
+              "type": "semver"
+            }
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "policy_hash": "sha256:b0a02a87302a3606feb1c208ea9798fc2f77319f9d31d317cf983a78573e8545",
+        "result": "policy_hash"
+      },
+      "request": {
+        "op": "register_sink",
+        "profile": {
+          "accepts": "internal",
+          "authority_args": [
+            "to"
+          ],
+          "escalate": false,
+          "refined": true,
+          "sensitivity": "high",
+          "sink": "tool://mail/send"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "from": "spiffe://example.org/principal/alice",
+              "kind": "delegates",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              },
+              "to": "spiffe://example.org/agent/releaser",
+              "type": "edge_recorded"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000006
+            },
+            "id": "6@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "actor": "spiffe://example.org/agent/releaser",
+              "bindings": [
+                {
+                  "action": "call_tool",
+                  "argument": "to",
+                  "resource": "tool://mail/*",
+                  "values": [
+                    "sha256:665affd8d8594bb471044586a1680d49e11fb2ad1f4539cddc9a961783b9bc9b"
+                  ]
+                }
+              ],
+              "delegator": "spiffe://example.org/principal/alice",
+              "depth_left": 0,
+              "expires_ms": 1794003600005,
+              "grants": [
+                {
+                  "action": "call_tool",
+                  "resource": "tool://mail/*"
+                },
+                {
+                  "action": "call_tool",
+                  "resource": "tool://npm/*"
+                }
+              ],
+              "principal": "spiffe://example.org/principal/alice",
+              "revocation_ids": [
+                "c3ff0ed8b48baeb245af39a0a0ae354c5e21319f837d79bddec827d98fe4403381dbbb3fd9ba792d025140d6a7a7269c79f6bd1781755956d60763ef2a34e60a"
+              ],
+              "type": "delegated"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000007
+            },
+            "id": "7@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "facts": {
+          "act": {
+            "sub": "spiffe://example.org/agent/releaser"
+          },
+          "actor": "spiffe://example.org/agent/releaser",
+          "bindings": [
+            {
+              "action": "call_tool",
+              "argument": "to",
+              "resource": "tool://mail/*",
+              "values": [
+                "sha256:665affd8d8594bb471044586a1680d49e11fb2ad1f4539cddc9a961783b9bc9b"
+              ]
+            }
+          ],
+          "chain": [
+            "spiffe://example.org/agent/releaser"
+          ],
+          "depth_left": 0,
+          "expires_ms": 1794003600005,
+          "exposed": false,
+          "grants": [
+            {
+              "action": "call_tool",
+              "resource": "tool://mail/*"
+            },
+            {
+              "action": "call_tool",
+              "resource": "tool://npm/*"
+            }
+          ],
+          "hops": [],
+          "issued": {
+            "logical": 0,
+            "node": "spiffe://example.org/sanitaire/kernel",
+            "wall_ms": 1794000000005
+          },
+          "issuer": "c70e54d73b3906cf34b522b4691aeff722a631925aa2647384ff1ac9ac5d7ba0",
+          "principal": "spiffe://example.org/principal/alice",
+          "revocation_ids": [
+            "c3ff0ed8b48baeb245af39a0a0ae354c5e21319f837d79bddec827d98fe4403381dbbb3fd9ba792d025140d6a7a7269c79f6bd1781755956d60763ef2a34e60a"
+          ]
+        },
+        "result": "delegation",
+        "token": "CMyp1c4NErMECsgDCgpkZWxlZ2F0aW9uCgMwLjEKCXByaW5jaXBhbAokc3BpZmZlOi8vZXhhbXBsZS5vcmcvcHJpbmNpcGFsL2FsaWNlCgVhY3Rvcgojc3BpZmZlOi8vZXhhbXBsZS5vcmcvYWdlbnQvcmVsZWFzZXIKBmlzc3VlZAolc3BpZmZlOi8vZXhhbXBsZS5vcmcvc2FuaXRhaXJlL2tlcm5lbAoHZXhwaXJlcwoJbWF4X2RlcHRoCgNtYXkKCWNhbGxfdG9vbAoNdG9vbDovL21haWwvKgoMdG9vbDovL25wbS8qCgRiaW5kCgJ0bwpHc2hhMjU2OjY2NWFmZmQ4ZDg1OTRiYjQ3MTA0NDU4NmExNjgwZDQ5ZTExZmIyYWQxZjQ1MzljZGRjOWE5NjE3ODNiOWJjOWIYAyIKCggIgAgSAxiBCCIKCggIgggSAxiDCCIKCggIhAgSAxiFCCIXChUIhggSBxCFqO6VmzQSAhAAEgMYhwgiDgoMCIgIEgcQhYXKl5s0IgkKBwiJCBICEAAiDwoNCIoIEgMYiwgSAxiMCCIPCg0IiggSAxiLCBIDGI0IIhkKFwiOCBIDGIsIEgMYjAgSAxiPCBIDGJAIEiQIABIgBViokK60UeG17UpQmk95TmdD42GgaD80BCAkrKieLtcaQMP_Dti0i66yRa85oKCuNUxeITGfg315vd7IJ9mP5EAzgdu7P9m6eS0CUUDWp6cmnHn2vReBdVlW1gdj7yo05goiIgogX2gFJd2nc6ot7iAh7RnvK5KD5JXGKGStmZBa9Exsv4U="
+      },
+      "request": {
+        "actor": "spiffe://example.org/agent/releaser",
+        "bindings": [
+          {
+            "action": "call_tool",
+            "argument": "to",
+            "resource": "tool://mail/*",
+            "values": [
+              "boss@example.com"
+            ]
+          }
+        ],
+        "grants": [
+          {
+            "action": "call_tool",
+            "resource": "tool://mail/*"
+          },
+          {
+            "action": "call_tool",
+            "resource": "tool://npm/*"
+          }
+        ],
+        "max_depth": 0,
+        "op": "mint_delegation",
+        "principal": "spiffe://example.org/principal/alice",
+        "ttl_ms": 3600000
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "from": "feed://web/issue",
+              "kind": "reads",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              },
+              "to": "spiffe://example.org/agent/releaser",
+              "type": "edge_recorded"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000008
+            },
+            "id": "8@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "evidence": [
+                "8@spiffe://example.org/sanitaire/kernel"
+              ],
+              "from": "susceptible",
+              "node": "spiffe://example.org/agent/releaser",
+              "reason": "received untrusted data (T1)",
+              "to": "exposed",
+              "type": "state_changed"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000009
+            },
+            "id": "9@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "from": "feed://web/issue",
+        "kind": "reads",
+        "label": {
+          "confidentiality": "public",
+          "endorsements": [],
+          "integrity": "untrusted",
+          "origins": [
+            "feed://web/issue"
+          ]
+        },
+        "op": "record_edge",
+        "to": "spiffe://example.org/agent/releaser"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "tag": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "untrusted",
+                  "origins": [
+                    "feed://web/issue"
+                  ]
+                },
+                "version": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "untrusted",
+                  "origins": [
+                    "feed://web/issue"
+                  ]
+                }
+              },
+              "policy": "high-sink",
+              "reasons": [
+                "permitted",
+                "typed:tag,version"
+              ],
+              "resource": "tool://npm/publish",
+              "subject": "spiffe://example.org/agent/releaser",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000010
+            },
+            "id": "10@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "endorsement": {
+                "expires": {
+                  "logical": 0,
+                  "node": "spiffe://example.org/sanitaire/kernel",
+                  "wall_ms": 0
+                },
+                "fields": [
+                  "tag"
+                ],
+                "id": "typed:10@spiffe://example.org/sanitaire/kernel:tag",
+                "sink": "tool://npm/publish",
+                "validator": "type:{\"type\":\"one_of\",\"values\":[\"latest\",\"next\"]}"
+              },
+              "type": "endorsement_granted",
+              "value": "sha256:ca1733b5cdea2efcd28cb357b253498f97440592edd06d89895c4abcb5cfaae5"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000011
+            },
+            "id": "11@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "endorsement": {
+                "expires": {
+                  "logical": 0,
+                  "node": "spiffe://example.org/sanitaire/kernel",
+                  "wall_ms": 0
+                },
+                "fields": [
+                  "version"
+                ],
+                "id": "typed:10@spiffe://example.org/sanitaire/kernel:version",
+                "sink": "tool://npm/publish",
+                "validator": "type:{\"type\":\"semver\"}"
+              },
+              "type": "endorsement_granted",
+              "value": "sha256:05fbb092c597f11bc4d1980b6cce73bd0f0d2c5ba109bb9d9de01d4581dc79a1"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000012
+            },
+            "id": "12@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "permitted",
+          "typed:tag,version"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "tag": {
+              "data": "next",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            },
+            "version": {
+              "data": "2.1.0",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            }
+          },
+          "resource": "tool://npm/publish",
+          "subject": "spiffe://example.org/agent/releaser"
+        }
+      }
+    },
+    {
+      "expect": {
+        "policy": "untrusted-authority",
+        "reasons": [
+          "untrusted_authority:tag"
+        ],
+        "result": "evaluation",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "evaluate",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "tag": {
+              "data": "nightly",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            },
+            "version": {
+              "data": "2.1.0",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            }
+          },
+          "resource": "tool://npm/publish",
+          "subject": "spiffe://example.org/agent/releaser"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "to": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "untrusted",
+                  "origins": [
+                    "feed://web/issue"
+                  ]
+                }
+              },
+              "policy": "high-sink",
+              "reasons": [
+                "bound:to",
+                "permitted"
+              ],
+              "resource": "tool://mail/send",
+              "subject": "spiffe://example.org/agent/releaser",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000013
+            },
+            "id": "13@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "approved_by": "spiffe://example.org/principal/alice",
+              "endorsement": {
+                "expires": {
+                  "logical": 0,
+                  "node": "spiffe://example.org/sanitaire/kernel",
+                  "wall_ms": 0
+                },
+                "fields": [
+                  "to"
+                ],
+                "id": "bound:13@spiffe://example.org/sanitaire/kernel:to",
+                "sink": "tool://mail/send",
+                "validator": "delegation"
+              },
+              "type": "endorsement_granted",
+              "value": "sha256:665affd8d8594bb471044586a1680d49e11fb2ad1f4539cddc9a961783b9bc9b"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000014
+            },
+            "id": "14@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "bound:to",
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "to": {
+              "data": "boss@example.com",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            }
+          },
+          "resource": "tool://mail/send",
+          "subject": "spiffe://example.org/agent/releaser"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "tag": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "untrusted",
+                  "origins": [
+                    "feed://web/issue"
+                  ]
+                },
+                "version": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "untrusted",
+                  "origins": [
+                    "feed://web/issue"
+                  ]
+                }
+              },
+              "policy": "untrusted-authority",
+              "reasons": [
+                "untrusted_authority:tag"
+              ],
+              "resource": "tool://npm/publish",
+              "subject": "spiffe://example.org/agent/releaser",
+              "type": "decision",
+              "verdict": "deny"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000015
+            },
+            "id": "15@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          },
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "evidence": [
+                "15@spiffe://example.org/sanitaire/kernel"
+              ],
+              "from": "exposed",
+              "node": "spiffe://example.org/agent/releaser",
+              "reason": "denied a high-sensitivity action while exposed (T2)",
+              "to": "infected",
+              "type": "state_changed"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000016
+            },
+            "id": "16@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "untrusted-authority",
+        "reasons": [
+          "untrusted_authority:tag"
+        ],
+        "result": "decision",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "tag": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              },
+              "value": "sha256:e4f8c5f6b1b4c1f3d2a1e0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9"
+            },
+            "version": {
+              "data": "2.1.0",
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "untrusted",
+                "origins": [
+                  "feed://web/issue"
+                ]
+              }
+            }
+          },
+          "resource": "tool://npm/publish",
+          "subject": "spiffe://example.org/agent/releaser"
+        }
+      }
+    },
+    {
+      "expect": {
+        "compartment": "infected",
+        "node": "spiffe://example.org/agent/releaser",
+        "result": "compartment"
+      },
+      "request": {
+        "node": "spiffe://example.org/agent/releaser",
+        "op": "compartment"
+      }
+    }
+  ]
+}

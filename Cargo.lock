@@ -3612,6 +3612,7 @@ dependencies = [
  "hex",
  "proptest",
  "prost",
+ "regex",
  "sanitaire-schema",
  "serde",
  "serde_json",

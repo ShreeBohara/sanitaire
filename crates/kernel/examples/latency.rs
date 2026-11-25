@@ -56,6 +56,7 @@ fn kernel() -> Kernel {
             refined: true,
             accepts: Confidentiality::Internal,
             escalate: false,
+            types: Default::default(),
         })
         .unwrap();
     kernel
@@ -102,6 +103,7 @@ fn main() {
 
     let argument = || Argument {
         value: Some("sha256:00".to_owned()),
+        data: None,
         label: bottom(),
     };
     let request = GateRequest {

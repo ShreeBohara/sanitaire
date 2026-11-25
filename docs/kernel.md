@@ -15,6 +15,7 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 | `clock` | Hybrid logical clock; rejects remote timestamps more than 60 s ahead | §2.3 |
 | `graph` | Contact graph, incremental time-respecting exposure, epochs, derivation closure | §2, §5.2, §8.1 |
 | `label` | The label lattice and the endorsement check | §5 |
+| `value` | Value references, and the low-capacity types an untrusted value may be declassified by | §5.3 |
 | `gate` | Facts, the Cedar baseline, the reference sink rule, the narrowing check | §6 |
 | `evidence` | RFC 8785 hash chain and Ed25519 checkpoints | §10 |
 | `token` | Biscuit provenance tokens carrying facts only (a block with rules or checks is refused before evaluation), at most 900 facts per block and 64 blocks, with a 250 ms wall-clock backstop | §5.4 |
@@ -29,16 +30,28 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 2. **Standing.** Each authority-bearing argument is *trusted*, *endorsed* or *untrusted*. An
    endorsement counts only if the kernel recorded it (labels are written by adapters, so an
    endorsement merely claimed in a label proves nothing), it is bound to this exact value, it names
-   this sink and argument, and it has not expired.
+   this sink and argument, and it has not expired. An untrusted argument also stands in two more
+   ways, both checked on the value itself:
+   - **bound:** its principal's delegation binds this argument of this sink to this value (§5.5);
+   - **typed:** the sink's profile declares a low-capacity type for it, and the value is of that
+     type (§5.3).
+
+   Both need the argument's value or an exact reference to it. The kernel derives the reference
+   (`sha256:` over the value's RFC 8785 canonical JSON) itself, refuses a reference that disagrees
+   with the value, and gives none to a value holding an integer beyond ±2^53, whose canonical form
+   would round it.
 3. **Facts.** Compartment, sensitivity, refined mode, the weakest standing, whether every
    argument's confidentiality is accepted, and escalation. Refined mode never applies to
    credentials, because holding authority while exposed is exactly what the fence forbids.
 4. **Cedar.** The facts become the request context for the baseline policies plus any extra
    policies. The verdict is allow, deny, or escalate when every policy behind a denial is annotated
    `@escalate("true")`.
-5. **Record.** The decision is appended to the evidence log. If an exposed subject was denied a
-   high-sensitivity sink (the lethal trifecta), it moves to *infected* (T2) and the fence requests
-   revocation of every high-sensitivity credential it holds, with their derivation closure.
+5. **Record.** The decision is appended to the evidence log. Every argument accepted by type or
+   binding is recorded after it as an `endorsement_granted` event for that decision alone (named
+   validator `type:{…}` or `delegation`, with the principal as approver). If an exposed subject was
+   denied a high-sensitivity sink (the lethal trifecta), it moves to *infected* (T2) and the fence
+   requests revocation of every high-sensitivity credential it holds, with their derivation
+   closure.
 
 A decision is a pure function of the facts and the policy, so replaying the same requests from the
 same configuration reproduces the log byte for byte. The property tests check exactly that.
@@ -165,6 +178,13 @@ expiry or the depth.
 | `accept_delegation` | A token from another kernel: registers the delegator if needed, records the `delegates` edge (untrusted when the chain is exposed, so T1 exposes the actor), and bounds the actor's authority |
 | `revoke_delegation` | Refuses every token containing a block, and ends the authority of every agent whose chain contains it. Quarantine (T3) does this for the block that delegated to the quarantined node |
 
+A principal can also bind authority-bearing arguments to exact values when it mints:
+`bindings` on `mint_delegation`, each an action and resource pattern within a grant, an argument,
+and the values. The token carries their references. An argument bound to the value it carries
+stands for that sink even after the agent is exposed: the address the principal asked for is still
+reachable, the one an injected page supplied is not. Only the authority block binds; a hop that
+carries a binding is refused, and narrowed grants narrow the bindings with them.
+
 The gate checks delegated authority as a Cedar fact, `in_scope`. The baseline's
 `outside-delegation` forbid denies an action outside the subject's latest delegation. It also
 denies every action once that delegation expires or loses a block. An agent never delegated to is
@@ -265,6 +285,8 @@ Measured on an Apple M3 Pro with `just latency`. CI does not gate on these numbe
 - The kernel loads its Cedar schema from `policy/sanitaire.cedarschema.json`, which parses several
   times faster than the schema language; a test keeps it equal to `policy/sanitaire.cedarschema`.
 - The Kani proof harness for the gate is not done.
+- Typed declassification has no budget: a sink that accepts typed values accepts them on every
+  call. The guard's built-in sinks declare no types yet, and its delegations bind no values.
 - **No WebAssembly build yet.** napi-rs 3 can build the same crate for `wasm32-wasip1-threads`, but
   `biscuit-auth` 6.0 (the latest stable release) does not compile for WASI: on any `wasm32` target it
   switches to a browser-only clock that needs `wasm-bindgen`. 7.0 narrows that switch to

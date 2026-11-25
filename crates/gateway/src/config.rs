@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sanitaire_schema::{Confidentiality, Integrity, Sensitivity};
+use sanitaire_schema::{Confidentiality, Integrity, Sensitivity, ValueType};
 use serde::Deserialize;
 
 /// The configuration file's name in `SANITAIRE_HOME`.
@@ -316,6 +316,11 @@ pub struct ToolConfig {
     /// What it does with a stateful server's state; reading and writing when absent.
     #[serde(default)]
     pub effect: Option<Effect>,
+    /// Types under which a value an exposed caller sends for an authority-bearing argument is
+    /// accepted, by argument name (§5.3): low-capacity types, any value of which is harmless here.
+    /// They matter in refined mode, and for callers whose arguments are otherwise untrusted.
+    #[serde(default)]
+    pub types: BTreeMap<String, ValueType>,
 }
 
 impl Config {
@@ -417,8 +422,13 @@ impl Config {
                 http_header_name(&credential.header)
                     .map_err(|error| format!("server {name}: {error}"))?;
             }
-            for tool in server.tools.keys() {
+            for (tool, config) in &server.tools {
                 check_tool_name(tool).map_err(|error| format!("server {name}: {error}"))?;
+                for (argument, value_type) in &config.types {
+                    sanitaire_kernel::value::check(value_type).map_err(|error| {
+                        format!("server {name}: tool {tool}: the type of {argument}: {error}")
+                    })?;
+                }
             }
         }
         Ok(())

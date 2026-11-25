@@ -10,7 +10,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
-| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, the gateway with credentials per caller, and the agentgateway and ContextForge plugins |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, the gateway with credentials per caller, the agentgateway and ContextForge plugins, and typed declassification with value binding |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
 | 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
@@ -119,7 +119,11 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   probes and a receipt once it is fenced; `/oauth2/token` for listed credentials
   ([guide](/docs/gateway#credentials-per-caller),
   [ADR-0019](/docs/adr/0019-issue-gateway-credentials-per-caller-through-the-brokers-ledger))
-- [ ] Typed declassification and value-level authority binding
+- [x] Typed declassification and value-level authority binding: low-capacity types (boolean,
+  `one_of`, bounded integers, dates, versions, whole-string patterns) that operators declare per
+  sink argument and the kernel checks on the value itself; values a principal binds in its signed
+  delegation, which no hop can add to and narrowing narrows; every acceptance an endorsement of one
+  decision; references exact or absent ([ADR-0021](/docs/adr/0021-declassify-by-type-and-bind-authority-to-values-the-principal-names))
 - [ ] Measured on MCPHunt, and the AgentDojo utility delta against agent-level taint
 
 ## How we measure progress

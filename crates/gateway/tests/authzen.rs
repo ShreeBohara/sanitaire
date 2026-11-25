@@ -371,6 +371,7 @@ fn mint(kernel: &mut Kernel, actor: &str, grants: Vec<Grant>) -> String {
             &NodeId("spiffe://example.org/user/alice".to_owned()),
             &NodeId(actor.to_owned()),
             grants,
+            &[],
             3_600_000,
             1,
         )

@@ -21,7 +21,7 @@ Node bindings now implement them.
 |---|---|
 | [Semantics v0.1](/docs/specs/semantics/semantics-v0.1) | The precise model: SEIQR compartments, labels, gates, cascade, revocation, recovery |
 | [TLA+ model](/docs/specs/tla) | The cascade-and-revocation protocol, model-checked with TLC |
-| [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is |
+| [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is; typed declassification and values a principal binds |
 | [sanitaire scan](/docs/scan) | Attack paths for AI agents in CI and agent configurations, with the rule reference |
 | [sanitaire guard](/docs/guard) | A provenance guard for Claude Code: after an untrusted read, high-impact actions need approval |
 | [The authority plane](/docs/authority) | The broker, the MCP launcher and delegation: credentials issued only to clean agents and handed to servers below the model, revoked with everything derived from them, proven dead by probes; authority handed on as delegation chains that only narrow, carried as RFC 8693 `act` claims |

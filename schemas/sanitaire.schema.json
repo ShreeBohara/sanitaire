@@ -572,6 +572,13 @@
               "description": "The agent receiving it.",
               "type": "string"
             },
+            "bindings": {
+              "description": "Authority-bearing arguments the principal binds to exact values, within the grants\n(§5.5). Only the principal binds: a later hop cannot add a binding.",
+              "items": {
+                "$ref": "#/$defs/BindingRequest"
+              },
+              "type": "array"
+            },
             "grants": {
               "description": "What the agent may do; at least one grant.",
               "items": {
@@ -1203,12 +1210,15 @@
       "additionalProperties": false,
       "description": "One argument of a gated action, with its label (§6.1).",
       "properties": {
+        "data": {
+          "description": "The value itself, as JSON, when the adapter has it. The kernel derives the reference from\nit (and refuses a `value` that disagrees), checks it against the sink's type, and never\nrecords it."
+        },
         "label": {
           "$ref": "#/$defs/Label",
           "description": "Label of the value."
         },
         "value": {
-          "description": "Reference to the argument's value, such as `sha256:…` over its canonical form.\nEndorsements bind to this reference (§5.3).",
+          "description": "Reference to the argument's value: `sha256:` and the lowercase hex SHA-256 of its RFC 8785\ncanonical JSON. Endorsements and bindings bind to this reference (§5.3, §5.5).",
           "type": [
             "string",
             "null"
@@ -1217,6 +1227,68 @@
       },
       "required": [
         "label"
+      ],
+      "type": "object"
+    },
+    "Binding": {
+      "additionalProperties": false,
+      "description": "A principal's binding of an authority-bearing argument to exact values (§5.5): within the\ngrant it narrows, the argument carries the principal's authority whatever its label says, when\nits value is one of these. Values are references: `sha256:` and the lowercase hex SHA-256 of the\nvalue's RFC 8785 canonical JSON.",
+      "properties": {
+        "action": {
+          "description": "`call_tool`, `request_credential`, `mint_credential`, or `*` for all three.",
+          "type": "string"
+        },
+        "argument": {
+          "description": "The argument it binds, e.g. `to`.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "A node identifier, or a prefix followed by `*`, as in a grant.",
+          "type": "string"
+        },
+        "values": {
+          "description": "References to the values it binds the argument to.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action",
+        "resource",
+        "argument",
+        "values"
+      ],
+      "type": "object"
+    },
+    "BindingRequest": {
+      "additionalProperties": false,
+      "description": "A binding as a principal asks for it (§5.5): the values themselves, which the kernel turns into\nreferences.",
+      "properties": {
+        "action": {
+          "description": "`call_tool`, `request_credential`, `mint_credential`, or `*` for all three.",
+          "type": "string"
+        },
+        "argument": {
+          "description": "The argument it binds.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "A node identifier, or a prefix followed by `*`, as in a grant.",
+          "type": "string"
+        },
+        "values": {
+          "description": "The values, as JSON; at least one.",
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "action",
+        "resource",
+        "argument",
+        "values"
       ],
       "type": "object"
     },
@@ -1325,6 +1397,13 @@
         "actor": {
           "description": "The current actor, the only one whose authority a decision uses.",
           "type": "string"
+        },
+        "bindings": {
+          "description": "The principal's bindings that the remaining grants still cover.",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          },
+          "type": "array"
         },
         "chain": {
           "description": "Every actor, from the one the principal delegated to through the current one.",
@@ -1873,6 +1952,13 @@
             "actor": {
               "description": "The agent that received it.",
               "type": "string"
+            },
+            "bindings": {
+              "description": "The values its principal bound authority-bearing arguments to, within those grants.",
+              "items": {
+                "$ref": "#/$defs/Binding"
+              },
+              "type": "array"
             },
             "delegator": {
               "description": "Who handed the authority on: the principal, or the previous actor.",
@@ -2447,6 +2533,13 @@
         "sink": {
           "description": "The sink's node.",
           "type": "string"
+        },
+        "types": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ValueType"
+          },
+          "description": "Types under which an untrusted authority-bearing argument is endorsed for this sink, by\nargument name (§5.3). The kernel checks the argument's value against its type itself.",
+          "type": "object"
         }
       },
       "required": [
@@ -2499,6 +2592,131 @@
         "revocation_ids"
       ],
       "type": "object"
+    },
+    "ValueType": {
+      "description": "A low-capacity type that an untrusted argument may satisfy a sink's integrity requirement by\n(§5.3). The operator declares it, choosing it so that any value of the type is harmless at the\nsink: an attacker can choose among its values, and nothing else.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "`true` or `false`.",
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "BooleanType",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;\nat most 256 of them. Equal means equal canonical JSON.",
+          "properties": {
+            "type": {
+              "const": "one_of",
+              "type": "string"
+            },
+            "values": {
+              "description": "The values.",
+              "items": true,
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "values"
+          ],
+          "title": "OneOfType",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A whole number from `minimum` to `maximum`, written without a fraction or exponent, and\nwithin ±2^53 so that it is exact.",
+          "properties": {
+            "maximum": {
+              "description": "The greatest value accepted.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "minimum": {
+              "description": "The least value accepted.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": {
+              "const": "integer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "minimum",
+            "maximum"
+          ],
+          "title": "IntegerType",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A calendar date, `YYYY-MM-DD`.",
+          "properties": {
+            "type": {
+              "const": "date",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "DateType",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Semantic Versioning 2.0.0 version, at most 64 bytes.",
+          "properties": {
+            "type": {
+              "const": "semver",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "SemverType",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A string the whole of which matches `pattern` (anchored with `^` and `$`), at most\n`max_length` (at most 128) bytes.",
+          "properties": {
+            "max_length": {
+              "description": "The longest string accepted, in bytes.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pattern": {
+              "description": "A regular expression, as the Rust `regex` crate reads it.",
+              "type": "string"
+            },
+            "type": {
+              "const": "pattern",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pattern",
+            "max_length"
+          ],
+          "title": "PatternType",
+          "type": "object"
+        }
+      ]
     },
     "Verdict": {
       "description": "Verdict of a gate decision (§6), in the AGENT-HOOKS vocabulary: `allow`, `deny`, `escalate`\n(ask a human) and `transform` (allow a rewritten call).",

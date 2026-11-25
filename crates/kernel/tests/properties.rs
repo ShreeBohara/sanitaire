@@ -22,7 +22,7 @@ use sanitaire_kernel::{
 use sanitaire_schema::{
     Argument, ClockConfig, Confidentiality, EdgeKind, Endorsement, EventBody, EventId, GateAction,
     GateRequest, Hlc, Integrity, KernelConfig, Label, NodeId, NodeKind, Outcome, Rung, Seiqr,
-    Sensitivity, SinkProfile, Verdict,
+    Sensitivity, SinkProfile, ValueType, Verdict,
 };
 
 #[allow(clippy::all, missing_docs, unreachable_pub)]
@@ -362,6 +362,9 @@ enum Op {
         recipient: usize,
         untrusted: bool,
         endorsed: bool,
+        /// How the argument travels: 0, its reference only; 1, a value of the refined sink's
+        /// declared type; 2, a value outside it.
+        data: u8,
     },
     Endorse,
     Contain {
@@ -387,8 +390,8 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (0usize..7, 0usize..5, kind, prop::bool::weighted(0.2))
             .prop_map(|(from, to, kind, untrusted)| Op::Edge { from, to, kind, untrusted }),
-        5 => (0usize..4, 0usize..6, 0usize..4, any::<bool>(), any::<bool>()).prop_map(
-            |(subject, sink, recipient, untrusted, endorsed)| Op::Decide { subject, sink, recipient, untrusted, endorsed }
+        5 => (0usize..4, 0usize..6, 0usize..4, any::<bool>(), any::<bool>(), 0u8..3).prop_map(
+            |(subject, sink, recipient, untrusted, endorsed, data)| Op::Decide { subject, sink, recipient, untrusted, endorsed, data }
         ),
         1 => Just(Op::Endorse),
         1 => (0usize..4, rung, outcome).prop_map(|(target, rung, outcome)| Op::Contain { target, rung, outcome }),
@@ -428,6 +431,17 @@ fn register_sinks(kernel: &mut Kernel) {
                 refined,
                 accepts: Confidentiality::Internal,
                 escalate: false,
+                // The refined sink declares a type for its target (§5.3).
+                types: if refined {
+                    BTreeMap::from([(
+                        "target".to_owned(),
+                        ValueType::OneOf {
+                            values: vec![serde_json::json!("eu"), serde_json::json!("us")],
+                        },
+                    )])
+                } else {
+                    BTreeMap::new()
+                },
             })
             .unwrap();
     }
@@ -539,6 +553,7 @@ fn apply(kernel: &mut Kernel, op: &Op) -> Result<(), TestCaseError> {
             recipient,
             untrusted,
             endorsed,
+            data,
         } => {
             let (action, resource) = sink(*index);
             let subject_node = node(AGENTS[*subject]);
@@ -562,9 +577,24 @@ fn apply(kernel: &mut Kernel, op: &Op) -> Result<(), TestCaseError> {
                 resource: node(resource),
                 arguments: BTreeMap::from([(
                     "target".to_owned(),
-                    Argument {
-                        value: Some(ENDORSED_VALUE.to_owned()),
-                        label,
+                    // With its value, the kernel derives the reference itself, so the recorded
+                    // endorsement (bound to ENDORSED_VALUE) does not cover it; its type may.
+                    match data {
+                        0 => Argument {
+                            value: Some(ENDORSED_VALUE.to_owned()),
+                            data: None,
+                            label,
+                        },
+                        1 => Argument {
+                            value: None,
+                            data: Some(serde_json::json!("eu")),
+                            label,
+                        },
+                        _ => Argument {
+                            value: None,
+                            data: Some(serde_json::json!("attacker")),
+                            label,
+                        },
                     },
                 )]),
                 recipient: Some(node(AGENTS[*recipient])),
@@ -586,9 +616,14 @@ fn apply(kernel: &mut Kernel, op: &Op) -> Result<(), TestCaseError> {
                 let high_sink = matches!(*index, 1 | 2 | 3 | 5);
                 if ruling.verdict == Verdict::Allow && high_sink {
                     // INV-2: the subject was not infected or quarantined, and the authority-bearing
-                    // argument was trusted or carried a recorded endorsement for this sink.
+                    // argument was trusted, carried a recorded endorsement for this sink, or was a
+                    // value of the type this sink declares.
                     prop_assert!(!matches!(compartment, Seiqr::Infected | Seiqr::Quarantined));
-                    prop_assert!(!*untrusted || (*endorsed && resource == REFINED_TOOL));
+                    prop_assert!(
+                        !*untrusted
+                            || (resource == REFINED_TOOL
+                                && ((*endorsed && *data == 0) || *data == 1))
+                    );
                 }
             }
             ruling.map(|ruling| ruling.events)

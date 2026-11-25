@@ -12,7 +12,7 @@ use std::{
 use biscuit_auth::{Biscuit, BlockBuilder, KeyPair};
 use libfuzzer_sys::fuzz_target;
 use sanitaire_kernel::{delegation, token};
-use sanitaire_schema::{Grant, Hlc, NodeId};
+use sanitaire_schema::{Binding, Grant, Hlc, NodeId};
 
 static KERNEL: LazyLock<KeyPair> = LazyLock::new(|| token::keypair_from_seed(&[3; 32]).unwrap());
 
@@ -26,6 +26,16 @@ static ROOT: LazyLock<String> = LazyLock::new(|| {
             grants: &[Grant {
                 action: "*".to_owned(),
                 resource: "*".to_owned(),
+            }],
+            // A binding, so mutations of the root reach the verifier's reading of them.
+            bindings: &[Binding {
+                action: "call_tool".to_owned(),
+                resource: "tool://mail/*".to_owned(),
+                argument: "to".to_owned(),
+                values: vec![
+                    sanitaire_kernel::value::reference(&serde_json::json!("boss@example.com"))
+                        .unwrap(),
+                ],
             }],
             issued: &Hlc {
                 wall_ms: 1,

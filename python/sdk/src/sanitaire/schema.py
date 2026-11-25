@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -374,6 +374,62 @@ class TokenResult(BaseModel):
     """
 
 
+class Binding(BaseModel):
+    """
+    A principal's binding of an authority-bearing argument to exact values (§5.5): within the
+    grant it narrows, the argument carries the principal's authority whatever its label says, when
+    its value is one of these. Values are references: `sha256:` and the lowercase hex SHA-256 of the
+    value's RFC 8785 canonical JSON.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    action: str
+    """
+    `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+    """
+    argument: str
+    """
+    The argument it binds, e.g. `to`.
+    """
+    resource: str
+    """
+    A node identifier, or a prefix followed by `*`, as in a grant.
+    """
+    values: list[str]
+    """
+    References to the values it binds the argument to.
+    """
+
+
+class BindingRequest(BaseModel):
+    """
+    A binding as a principal asks for it (§5.5): the values themselves, which the kernel turns into
+    references.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    action: str
+    """
+    `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+    """
+    argument: str
+    """
+    The argument it binds.
+    """
+    resource: str
+    """
+    A node identifier, or a prefix followed by `*`, as in a grant.
+    """
+    values: list[Any]
+    """
+    The values, as JSON; at least one.
+    """
+
+
 class SystemClock(BaseModel):
     """
     The operating system's wall clock.
@@ -720,49 +776,109 @@ class Sensitivity(StrEnum):
     high = "high"
 
 
-class SinkProfile(BaseModel):
-    """
-    What the gate needs to know about a sink: a tool, MCP server or credential (§6.1).
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    accepts: Confidentiality
-    """
-    Highest confidentiality of data the sink may receive (§6.2).
-    """
-    authority_args: list[str] | None = None
-    """
-    Names of the authority-bearing arguments: who, where and how much (§6.1). When absent,
-    every argument is treated as authority-bearing.
-    """
-    escalate: bool | None = False
-    """
-    For susceptible or recovered subjects, escalate to a human instead of denying when an
-    authority-bearing argument is untrusted and not endorsed (§6.2).
-    """
-    refined: bool | None = False
-    """
-    Refined mode (§6.2): an exposed subject may use the sink when every authority-bearing
-    argument is trusted or endorsed.
-    """
-    sensitivity: Sensitivity
-    """
-    Sensitivity (§6.2).
-    """
-    sink: str
-    """
-    The sink's node.
-    """
-
-
 class SpecVersion(StrEnum):
     """
     Version of the semantics a document conforms to (§1).
     """
 
     field_0_1 = "0.1"
+
+
+class BooleanType(BaseModel):
+    """
+    `true` or `false`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["boolean"]
+
+
+class OneOfType(BaseModel):
+    """
+    One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;
+    at most 256 of them. Equal means equal canonical JSON.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["one_of"]
+    values: list[Any]
+    """
+    The values.
+    """
+
+
+class IntegerType(BaseModel):
+    """
+    A whole number from `minimum` to `maximum`, written without a fraction or exponent, and
+    within ±2^53 so that it is exact.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    maximum: int
+    """
+    The greatest value accepted.
+    """
+    minimum: int
+    """
+    The least value accepted.
+    """
+    type: Literal["integer"]
+
+
+class DateType(BaseModel):
+    """
+    A calendar date, `YYYY-MM-DD`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["date"]
+
+
+class SemverType(BaseModel):
+    """
+    A Semantic Versioning 2.0.0 version, at most 64 bytes.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["semver"]
+
+
+class PatternType(BaseModel):
+    """
+    A string the whole of which matches `pattern` (anchored with `^` and `$`), at most
+    `max_length` (at most 128) bytes.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_length: Annotated[int, Field(ge=0)]
+    """
+    The longest string accepted, in bytes.
+    """
+    pattern: str
+    """
+    A regular expression, as the Rust `regex` crate reads it.
+    """
+    type: Literal["pattern"]
+
+
+type ValueType = BooleanType | OneOfType | IntegerType | DateType | SemverType | PatternType
+"""
+A low-capacity type that an untrusted argument may satisfy a sink's integrity requirement by
+(§5.3). The operator declares it, choosing it so that any value of the type is harmless at the
+sink: an attacker can choose among its values, and nothing else.
+"""
 
 
 class Verdict(StrEnum):
@@ -801,21 +917,6 @@ class RegisterNodeOp(BaseModel):
     sensitivity: Sensitivity | None = None
     """
     Sensitivity, for credentials and sinks.
-    """
-
-
-class RegisterSinkOp(BaseModel):
-    """
-    Declare or replace a sink's profile (§6.1).
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    op: Literal["register_sink"]
-    profile: SinkProfile
-    """
-    The profile.
     """
 
 
@@ -862,6 +963,11 @@ class MintDelegationOp(BaseModel):
     actor: str
     """
     The agent receiving it.
+    """
+    bindings: list[BindingRequest] | None = None
+    """
+    Authority-bearing arguments the principal binds to exact values, within the grants
+    (§5.5). Only the principal binds: a later hop cannot add a binding.
     """
     grants: list[Grant]
     """
@@ -1192,6 +1298,10 @@ class Delegated(BaseModel):
     """
     The agent that received it.
     """
+    bindings: list[Binding] | None = None
+    """
+    The values its principal bound authority-bearing arguments to, within those grants.
+    """
     delegator: str
     """
     Who handed the authority on: the principal, or the previous actor.
@@ -1352,6 +1462,48 @@ class Receipt(BaseModel):
     """
 
 
+class SinkProfile(BaseModel):
+    """
+    What the gate needs to know about a sink: a tool, MCP server or credential (§6.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    accepts: Confidentiality
+    """
+    Highest confidentiality of data the sink may receive (§6.2).
+    """
+    authority_args: list[str] | None = None
+    """
+    Names of the authority-bearing arguments: who, where and how much (§6.1). When absent,
+    every argument is treated as authority-bearing.
+    """
+    escalate: bool | None = False
+    """
+    For susceptible or recovered subjects, escalate to a human instead of denying when an
+    authority-bearing argument is untrusted and not endorsed (§6.2).
+    """
+    refined: bool | None = False
+    """
+    Refined mode (§6.2): an exposed subject may use the sink when every authority-bearing
+    argument is trusted or endorsed.
+    """
+    sensitivity: Sensitivity
+    """
+    Sensitivity (§6.2).
+    """
+    sink: str
+    """
+    The sink's node.
+    """
+    types: dict[str, ValueType] | None = None
+    """
+    Types under which an untrusted authority-bearing argument is endorsed for this sink, by
+    argument name (§5.3). The kernel checks the argument's value against its type itself.
+    """
+
+
 class TokenFacts(BaseModel):
     """
     Facts a provenance token carries, after verification (§5.4).
@@ -1379,6 +1531,21 @@ class TokenFacts(BaseModel):
     subject: str
     """
     Node the labeled data came from.
+    """
+
+
+class RegisterSinkOp(BaseModel):
+    """
+    Declare or replace a sink's profile (§6.1).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["register_sink"]
+    profile: SinkProfile
+    """
+    The profile.
     """
 
 
@@ -1519,14 +1686,20 @@ class Argument(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    data: Any | None = None
+    """
+    The value itself, as JSON, when the adapter has it. The kernel derives the reference from
+    it (and refuses a `value` that disagrees), checks it against the sink's type, and never
+    records it.
+    """
     label: Label
     """
     Label of the value.
     """
     value: str | None = None
     """
-    Reference to the argument's value, such as `sha256:…` over its canonical form.
-    Endorsements bind to this reference (§5.3).
+    Reference to the argument's value: `sha256:` and the lowercase hex SHA-256 of its RFC 8785
+    canonical JSON. Endorsements and bindings bind to this reference (§5.3, §5.5).
     """
 
 
@@ -1545,6 +1718,10 @@ class DelegationFacts(BaseModel):
     actor: str
     """
     The current actor, the only one whose authority a decision uses.
+    """
+    bindings: list[Binding] | None = None
+    """
+    The principal's bindings that the remaining grants still cover.
     """
     chain: list[str]
     """

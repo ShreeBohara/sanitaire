@@ -68,8 +68,13 @@ pub struct Endorsements {
 }
 
 impl Endorsements {
-    /// Records `endorsement` for `value`. A later record with the same id replaces the earlier one.
-    pub fn record(&mut self, value: &str, endorsement: &Endorsement) {
+    /// Records `endorsement` for `value`, made at causal time `now`. A later record with the same
+    /// id replaces the earlier one. One that has expired by `now` covers nothing, so it is not
+    /// kept: the gate's own declassifications, by type or binding, cover only their decision.
+    pub fn record(&mut self, value: &str, endorsement: &Endorsement, now: &Hlc) {
+        if endorsement.expires <= *now {
+            return;
+        }
         self.recorded.insert(
             endorsement.id.clone(),
             (value.to_owned(), endorsement.clone()),
@@ -180,7 +185,7 @@ mod tests {
             standing(&book, "version", Some("v1"), 50),
             Standing::Untrusted
         );
-        book.record("v1", &endorsement());
+        book.record("v1", &endorsement(), &hlc(0));
         assert_eq!(
             standing(&book, "version", Some("v1"), 50),
             Standing::Endorsed
