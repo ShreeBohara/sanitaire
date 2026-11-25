@@ -59,8 +59,10 @@ description: An exposed agent's untrusted argument stands for a refined sink whe
   - Narrowed grants narrow the bindings, and revocation ends them.
   - Bindings travel with the delegation chain, so a sub-agent that receives narrowed authority keeps
     the principal's bound values, and no agent in between can add one.
-- **Exact or nothing.** A value holding an integer beyond ±2^53 has no reference: it is neither
-  typed nor bound. The gateway forwards the request it parsed, so the server receives the value the
+- **Exact or nothing.** The only numbers a referenced value may hold are integers within ±2^53,
+  written without a fraction or exponent. Any other number (an integer beyond 2^53, a literal like
+  `1.00000000000000000001` that reads as `1`) can stand for something its double does not, so a
+  value holding one has no reference: it is neither typed nor bound. The gateway forwards the request it parsed, so the server receives the value the
   kernel checked.
 - **Each acceptance is a declassification on the record.** An enforced decision that is not a
   denial is followed by one `endorsement_granted` event per argument accepted by type or binding.

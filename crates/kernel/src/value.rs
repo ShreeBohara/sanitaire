@@ -2,9 +2,11 @@
 //! the low-capacity types an untrusted value may satisfy a sink's integrity requirement by.
 //!
 //! A value's reference is `sha256:` and the lowercase hex SHA-256 of its RFC 8785 canonical JSON.
-//! RFC 8785 writes numbers as IEEE 754 doubles, so two integers beyond ±2^53 can share a reference
-//! while a server receives their exact digits: such a value has no reference, and so can be neither
-//! endorsed, typed nor bound.
+//! RFC 8785 writes numbers as IEEE 754 doubles, so distinct literals can share a canonical form
+//! while a server that reads the literal precisely receives something else: two integers beyond
+//! ±2^53, or `1.00000000000000000001` and `1`. So the only numbers a referenced value may hold are
+//! integers within ±2^53, written without a fraction or exponent. Any other value has no reference,
+//! and so can be neither endorsed, typed nor bound.
 
 use regex::RegexBuilder;
 use sanitaire_schema::ValueType;
@@ -30,18 +32,15 @@ pub const MAX_SEMVER: usize = 64;
 /// The most memory a compiled `pattern` may take, in bytes.
 const PATTERN_SIZE_LIMIT: usize = 1 << 20;
 
+/// Whether every number in `value` is an integer within ±2^53, written as one: a double holds it
+/// exactly, and every reader of the literal reads the same number. Beyond i64 is beyond 2^53, and a
+/// fraction or exponent may stand for a decimal its double does not equal.
 fn exact(value: &Value) -> bool {
     match value {
-        Value::Number(number) => {
-            if let Some(integer) = number.as_i64() {
-                (-EXACT_INTEGER..=EXACT_INTEGER).contains(&integer)
-            } else if number.as_u64().is_some() {
-                // Beyond i64, so beyond 2^53.
-                false
-            } else {
-                number.as_f64().is_some_and(f64::is_finite)
-            }
-        }
+        Value::Number(number) => number
+            .as_i64()
+            .filter(|_| !number.is_f64())
+            .is_some_and(|integer| (-EXACT_INTEGER..=EXACT_INTEGER).contains(&integer)),
         Value::Array(items) => items.iter().all(exact),
         Value::Object(fields) => fields.values().all(exact),
         Value::Null | Value::Bool(_) | Value::String(_) => true,
@@ -103,7 +102,7 @@ pub fn check(value_type: &ValueType) -> Result<(), String> {
             }
             if let Some(value) = values.iter().find(|value| !scalar(value)) {
                 return Err(format!(
-                    "{value} is not a value a one_of type may list: a string of at most {MAX_ONE_OF_STRING} bytes, an exact number, a boolean or null"
+                    "{value} is not a value a one_of type may list: a string of at most {MAX_ONE_OF_STRING} bytes, an integer within ±2^53, a boolean or null"
                 ));
             }
             Ok(())
@@ -265,7 +264,15 @@ mod tests {
         assert!(reference(&json!(9_007_199_254_740_992_i64)).is_some());
         assert!(reference(&json!(9_007_199_254_740_993_i64)).is_none());
         assert!(reference(&json!({"amount": u64::MAX})).is_none());
-        assert!(reference(&json!(0.1)).is_some());
+        // A fraction or exponent may stand for a decimal its double does not equal:
+        // 9007199254740993.0 reads as 2^53, and 1.00000000000000000001 as 1.
+        assert!(reference(&json!(0.1)).is_none());
+        assert!(reference(&json!(1.0)).is_none());
+        let rounded: Value = serde_json::from_str("9007199254740993.0").unwrap();
+        assert!(reference(&rounded).is_none());
+        let long: Value = serde_json::from_str("[1.00000000000000000001]").unwrap();
+        assert!(reference(&long).is_none());
+        assert!(reference(&json!(-42)).is_some());
     }
 
     #[test]
@@ -274,6 +281,12 @@ mod tests {
         assert!(
             check(&ValueType::OneOf {
                 values: vec![json!({"nested": true})]
+            })
+            .is_err()
+        );
+        assert!(
+            check(&ValueType::OneOf {
+                values: vec![json!(2.5)]
             })
             .is_err()
         );
@@ -313,7 +326,11 @@ mod tests {
             values: vec![json!("latest"), json!("next"), json!(3)],
         };
         assert!(conforms(&tag, &json!("latest")));
-        assert!(conforms(&tag, &json!(3.0)), "3.0 and 3 are the same number");
+        assert!(conforms(&tag, &json!(3)));
+        // Written with a fraction, it is not taken for 3.
+        assert!(!conforms(&tag, &json!(3.0)));
+        let three: Value = serde_json::from_str("3.00000000000000000001").unwrap();
+        assert!(!conforms(&tag, &three));
         assert!(!conforms(&tag, &json!("Latest")));
         // A Cyrillic а is not a Latin a.
         assert!(!conforms(&tag, &json!("l\u{0430}test")));

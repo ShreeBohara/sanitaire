@@ -812,8 +812,8 @@ export interface BooleanType {
   type: "boolean";
 }
 /**
- * One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;
- * at most 256 of them. Equal means equal canonical JSON.
+ * One of the listed values: strings (at most 256 bytes each), integers within ±2^53, booleans
+ * or `null`; at most 256 of them. Equal means equal canonical JSON.
  */
 export interface OneOfType {
   type: "one_of";

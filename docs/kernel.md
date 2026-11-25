@@ -38,8 +38,8 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 
    Both need the argument's value or an exact reference to it. The kernel derives the reference
    (`sha256:` over the value's RFC 8785 canonical JSON) itself, refuses a reference that disagrees
-   with the value, and gives none to a value holding an integer beyond ±2^53, whose canonical form
-   would round it.
+   with the value, and gives none to a value holding any number but an integer within ±2^53
+   written as one: its canonical form could round it, or stand for a decimal it does not equal.
 3. **Facts.** Compartment, sensitivity, refined mode, the weakest standing, whether every
    argument's confidentiality is accepted, and escalation. Refined mode never applies to
    credentials, because holding authority while exposed is exactly what the fence forbids.

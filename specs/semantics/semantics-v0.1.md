@@ -210,9 +210,11 @@ chooses among the type's values and nothing else.
   confidentiality, because what leaks through a few bits per call accumulates over calls.
 
 **Value references.** A value's reference is `sha256:` followed by the lowercase hex SHA-256 of its
-RFC 8785 canonical JSON. RFC 8785 writes numbers as IEEE 754 doubles, so two distinct integers
-beyond ±2^53 can share a canonical form while a sink receives their exact digits. A value that holds
-such a number therefore has no reference, and MUST be neither endorsed by type nor bound (§5.5).
+RFC 8785 canonical JSON. RFC 8785 writes numbers as IEEE 754 doubles, so distinct literals can share
+a canonical form while a sink that reads the literal precisely receives something else: two
+integers beyond ±2^53, or `1.00000000000000000001` and `1`. A referenced value MUST therefore hold
+no number but integers within ±2^53 written without a fraction or exponent; any other value has no
+reference, and MUST be neither endorsed by type nor bound (§5.5).
 When an argument carries both a value and a reference, the reference MUST be the value's.
 
 ### 5.4 Provenance across process boundaries
