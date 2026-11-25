@@ -67,10 +67,15 @@ lint:
     pnpm -r run typecheck
 
 # Run all tests (`uv run` rebuilds the kernel extension first if the Rust code changed)
-test:
+test: && test-contextforge
     cargo test --workspace --locked
     uv run pytest
     pnpm -r run test
+
+# The ContextForge plugin's tests, against the `sanitaire` binary (cpex is stood in unless installed)
+test-contextforge:
+    cargo build --locked -p sanitaire-cli
+    cd python/contextforge && SANITAIRE_BIN=../../target/debug/sanitaire uv run --no-project --with httpx2 --with cryptography --with pydantic --with pytest pytest -q
 
 # Run the property tests with a million cases each (slow)
 proptest-deep:

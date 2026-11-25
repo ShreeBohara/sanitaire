@@ -17,7 +17,8 @@ Sanitaire is an open-source containment layer for AI agent swarms.
 > Claude Code sessions by what they have read, `sanitaire broker` issues credentials only to
 > clean sessions and proves their revocation when a session is exposed, and `sanitaire gateway`
 > gates MCP calls over HTTP for any agent that proves a SPIFFE identity, in one contact graph shared
-> by all of them. Nothing is published to a package registry yet.
+> by all of them, which agentgateway and ContextForge ask too. Nothing is published to a package
+> registry yet.
 
 ## Try the guard
 
@@ -72,6 +73,7 @@ That is Sanitaire's job.
 | [`crates/guard`](crates/guard) | `sanitaire guard`: Claude Code hooks backed by a per-session kernel, with incident replays of Clinejection, PocketOS and the GitHub and Supabase MCP leaks ([guide](docs/guard.md)) |
 | [`crates/broker`](crates/broker) | `sanitaire broker`: short-lived OpenBao and GitHub App credentials issued through the session's gate, revoked with everything derived from them when the session is exposed, each revocation proven by a probe, and receipts that verify offline; each records its holder's RFC 8693 `act` chain, and delegation tokens trade for credentials through token exchange ([guide](docs/authority.md)) |
 | [`crates/gateway`](crates/gateway) | `sanitaire gateway`: MCP servers relayed over Streamable HTTP (2026-07-28 and 2025-11-25) to callers that prove a SPIFFE identity with an X.509- or JWT-SVID; every call a gate decision in one contact graph, so exposure crosses agents through the servers they share; tool lists filtered, refusals as tool errors, server handles bound to their caller, and the same decisions through the AuthZEN API; each caller's own credentials from the broker, revoked with proof when it is fenced, and RFC 8693 token exchange over HTTP ([guide](docs/gateway.md)) |
+| [`crates/agentgateway`](crates/agentgateway), [`python/contextforge`](python/contextforge) | agentgateway and ContextForge as enforcement points of the gateway: an ExtMcp processor and a ContextForge plugin that make every MCP call those gateways relay a decision in the same contact graph, record every answer before the caller sees it, and refuse on any failure; each enforcement point held to the agents it fronts ([guide](docs/plugins.md)) |
 | [`crates/mcp`](crates/mcp) | `sanitaire mcp run`: MCP servers started with a withheld environment and broker credentials for the session; their calls refused and credentials revoked once the session reads untrusted content, and fresh credentials through invisible restarts once it is clean ([guide](docs/authority.md#mcp-servers)) |
 | [`eval/`](eval) | A 50-task benign coding suite recorded with Claude Code, in which the guard stopped 2 tasks, both by design, and denied nothing outright; and AgentDojo with Sanitaire as the defense: against an agent that obeys every injection, attack success falls from 99.5% to 7.7% ([results](docs/eval.md)) |
 | [`eval/incidents`](eval/incidents) | Clinejection, PocketOS and the GitHub and Supabase MCP leaks replayed in containers: all four land without the guard and are blocked with it ([results](docs/replays.md)) |

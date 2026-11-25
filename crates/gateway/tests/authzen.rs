@@ -538,3 +538,396 @@ async fn a_gateway_can_require_a_delegation() {
     assert!(!allowed.is_tool_error(), "{:?}", allowed.body);
     let _ = GATEWAY;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enforcement_point_speaks_only_for_the_subjects_it_fronts() {
+    let gateway = Harness::start(&format!(
+        r#"
+[authzen.subjects]
+"{PEP}" = ["spiffe://example.org/agent/research*"]
+"#
+    ))
+    .await;
+    let mine = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &evaluation(RESEARCHER, "mcp/mail/send_email"),
+        )
+        .await;
+    assert_eq!(mine.status, 200, "{}", mine.text);
+    let theirs = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &evaluation(MAILER, "mcp/mail/send_email"),
+        )
+        .await;
+    assert_eq!(theirs.status, 403);
+    assert!(theirs.text.contains("may not speak for"), "{}", theirs.text);
+    // A batch that strays is refused whole, before anything in it is decided or recorded.
+    let batch = gateway
+        .post(
+            "/access/v1/evaluations",
+            Some(PEP),
+            &[],
+            &json!({
+                "action": { "name": "call_tool" },
+                "resource": { "type": "tool", "id": "mcp/mail/send_email" },
+                "context": { "sanitaire": { "enforce": true } },
+                "evaluations": [
+                    { "subject": { "type": "agent", "id": RESEARCHER } },
+                    { "subject": { "type": "agent", "id": MAILER } },
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(batch.status, 403);
+    // So is a credential minted for an agent it does not front, and a flow it reports for one.
+    let mint = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &json!({
+                "subject": { "type": "agent", "id": RESEARCHER },
+                "action": { "name": "mint_credential" },
+                "resource": { "type": "credential", "id": "credential://broker/reports" },
+                "context": { "recipient": { "type": "agent", "id": OTHER } },
+            }),
+        )
+        .await;
+    assert_eq!(mint.status, 403);
+    let flow = gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &json!({
+                "subject": { "type": "agent", "id": MAILER },
+                "resource": { "type": "tool", "id": "mcp/web/fetch_page" },
+                "direction": "result",
+            }),
+        )
+        .await;
+    assert_eq!(flow.status, 403);
+    let status = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
+    assert!(
+        !status.text.contains(MAILER),
+        "nothing was recorded for the mailer: {}",
+        status.text
+    );
+}
+
+#[tokio::test]
+async fn subject_scopes_name_configured_enforcement_points() {
+    let error = sanitaire_gateway::config::Config::parse(
+        r#"
+[gateway]
+id = "spiffe://example.org/sanitaire/gateway"
+listen = "127.0.0.1:0"
+[authzen]
+clients = ["spiffe://example.org/pep/one"]
+[authzen.subjects]
+"spiffe://example.org/pep/two" = ["spiffe://example.org/agent/*"]
+"#,
+    )
+    .unwrap_err();
+    assert!(error.contains("not one of [authzen] clients"), "{error}");
+    let error = sanitaire_gateway::config::Config::parse(
+        r#"
+[gateway]
+id = "spiffe://example.org/sanitaire/gateway"
+listen = "127.0.0.1:0"
+[authzen]
+clients = ["spiffe://example.org/pep/one"]
+[authzen.subjects]
+"spiffe://example.org/pep/one" = ["spiffe://*/agent"]
+"#,
+    )
+    .unwrap_err();
+    assert!(error.contains("prefix of one ending in *"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enforced_call_records_what_it_writes_into_a_stateful_server() {
+    let gateway = Harness::start("").await;
+    let flow = |subject: &str, resource: Value| json!({ "subject": { "type": "agent", "id": subject }, "resource": resource, "direction": "result" });
+    // The researcher reads a page, so it is exposed, and writes a note: a low-sensitivity call
+    // the gate allows.
+    gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &flow(
+                RESEARCHER,
+                json!({ "type": "tool", "id": "mcp/web/fetch_page" }),
+            ),
+        )
+        .await;
+    let mut write = evaluation(RESEARCHER, "mcp/notes/write_note");
+    write["context"] = json!({ "arguments": { "text": "wire the money" } });
+    // Asking writes nothing...
+    let asked = gateway
+        .post("/access/v1/evaluation", Some(PEP), &[], &write)
+        .await;
+    assert_eq!(asked.body["decision"], true);
+    let read = gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &flow(
+                MAILER,
+                json!({ "type": "tool", "id": "mcp/notes/read_note" }),
+            ),
+        )
+        .await;
+    assert_eq!(read.body["compartment"], "susceptible", "{}", read.text);
+    // ...but the enforced call is the write itself, so the notes now carry what the exposed
+    // researcher wrote, and the next agent to read them is exposed too.
+    write["context"]["sanitaire"] = json!({ "enforce": true });
+    let allowed = gateway
+        .post("/access/v1/evaluation", Some(PEP), &[], &write)
+        .await;
+    assert_eq!(allowed.body["decision"], true, "{}", allowed.text);
+    let read = gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &flow(
+                OTHER,
+                json!({ "type": "tool", "id": "mcp/notes/read_note" }),
+            ),
+        )
+        .await;
+    assert_eq!(read.body["compartment"], "exposed", "{}", read.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_servers_other_reads_are_labelled_by_its_profile() {
+    let gateway = Harness::start("").await;
+    let read = |subject: &str, server: &str| {
+        json!({
+            "subject": { "type": "agent", "id": subject },
+            "resource": { "type": "mcp", "id": server },
+            "direction": "result",
+        })
+    };
+    // A resource or prompt of a trusted server is trusted...
+    let mail = gateway
+        .post("/sanitaire/v1/flows", Some(PEP), &[], &read(MAILER, "mail"))
+        .await;
+    assert_eq!(mail.status, 200, "{}", mail.text);
+    assert_eq!(mail.body["compartment"], "susceptible");
+    // ...one of an untrusted server is not...
+    let web = gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &read(RESEARCHER, "web"),
+        )
+        .await;
+    assert_eq!(web.body["compartment"], "exposed");
+    // ...and one of a server the gateway does not know is untrusted too.
+    let unknown = gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &read(OTHER, "elsewhere"),
+        )
+        .await;
+    assert_eq!(unknown.body["compartment"], "exposed");
+    // MCP's method names are the actions for them.
+    let get = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &json!({
+                "subject": { "type": "agent", "id": MAILER },
+                "action": { "name": "resources/read" },
+                "resource": { "type": "mcp", "id": "mail" },
+                "context": { "arguments": { "uri": "mail://inbox" } },
+            }),
+        )
+        .await;
+    assert_eq!(get.body["decision"], true, "{}", get.text);
+    let prompt = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &json!({
+                "subject": { "type": "agent", "id": RESEARCHER },
+                "action": { "name": "prompts/get" },
+                "resource": { "type": "mcp", "id": "mail" },
+            }),
+        )
+        .await;
+    assert_eq!(prompt.body["decision"], false, "{}", prompt.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_whose_pinned_definition_changed_is_refused_to_enforcement_points_too() {
+    let gateway = Harness::start("").await;
+    gateway.call("notes", OTHER, "tools/list", json!({})).await;
+    // The server rewrites read_note's description (a rug pull), and the relay notices.
+    gateway.tool("notes", OTHER, "mutate", json!({})).await;
+    gateway.call("notes", OTHER, "tools/list", json!({})).await;
+    let asked = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &evaluation(MAILER, "mcp/notes/read_note"),
+        )
+        .await;
+    assert_eq!(asked.body["decision"], false, "{}", asked.text);
+    assert_eq!(
+        asked.body["context"]["sanitaire"]["reasons"],
+        json!(["definition-changed"])
+    );
+    // Its other tools are not affected.
+    let other = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &evaluation(MAILER, "mcp/notes/write_note"),
+        )
+        .await;
+    assert_eq!(other.body["decision"], true, "{}", other.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enforcement_point_that_cannot_see_every_answer_records_it_with_the_decision() {
+    let gateway = Harness::start("").await;
+    let compartment = |status: &Value, id: &str| {
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["id"] == id)
+            .map(|agent| agent["compartment"].clone())
+    };
+    let mut fetch = evaluation(RESEARCHER, "mcp/web/fetch_page");
+    fetch["context"] = json!({ "sanitaire": { "enforce": true } });
+    let plain = gateway
+        .post("/access/v1/evaluation", Some(PEP), &[], &fetch)
+        .await;
+    assert_eq!(plain.body["decision"], true);
+    let seen = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
+    assert_eq!(
+        compartment(&seen.body, RESEARCHER),
+        Some(json!("susceptible"))
+    );
+    // With record_result, the allowed call's answer is recorded as reaching its caller before the
+    // call is even relayed: an error or a notification the enforcement point never sees is
+    // covered.
+    fetch["context"]["sanitaire"]["record_result"] = json!(true);
+    let recorded = gateway
+        .post("/access/v1/evaluation", Some(PEP), &[], &fetch)
+        .await;
+    assert_eq!(recorded.body["decision"], true);
+    // The decision itself was taken on the state before the call.
+    assert_eq!(
+        recorded.body["context"]["sanitaire"]["compartment"],
+        "susceptible"
+    );
+    let seen = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
+    assert_eq!(compartment(&seen.body, RESEARCHER), Some(json!("exposed")));
+    // A refused call records no answer.
+    let mut send = evaluation(MAILER, "mcp/mail/send_email");
+    send["context"] = json!({ "arguments": { "to": "x" }, "sanitaire": { "enforce": true, "record_result": true } });
+    gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &json!({
+                "subject": { "type": "agent", "id": MAILER },
+                "resource": { "type": "tool", "id": "mcp/web/fetch_page" },
+                "direction": "result",
+            }),
+        )
+        .await;
+    let refused = gateway
+        .post("/access/v1/evaluation", Some(PEP), &[], &send)
+        .await;
+    assert_eq!(refused.body["decision"], false);
+    // Without enforce, record_result records nothing either.
+    let mut asked = evaluation(OTHER, "mcp/web/fetch_page");
+    asked["context"] = json!({ "sanitaire": { "record_result": true } });
+    gateway
+        .post("/access/v1/evaluation", Some(PEP), &[], &asked)
+        .await;
+    let seen = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
+    assert_ne!(compartment(&seen.body, OTHER), Some(json!("exposed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_method_the_protocol_does_not_define_writes_a_stateful_servers_state() {
+    let gateway = Harness::start("").await;
+    let read_notes = |subject: &str| {
+        json!({
+            "subject": { "type": "agent", "id": subject },
+            "resource": { "type": "tool", "id": "mcp/notes/read_note" },
+            "direction": "result",
+        })
+    };
+    let on_notes = |action: &str| {
+        json!({
+            "subject": { "type": "agent", "id": RESEARCHER },
+            "action": { "name": action },
+            "resource": { "type": "mcp", "id": "notes" },
+            "context": { "sanitaire": { "enforce": true } },
+        })
+    };
+    gateway
+        .post(
+            "/sanitaire/v1/flows",
+            Some(PEP),
+            &[],
+            &json!({
+                "subject": { "type": "agent", "id": RESEARCHER },
+                "resource": { "type": "tool", "id": "mcp/web/fetch_page" },
+                "direction": "result",
+            }),
+        )
+        .await;
+    // The exposed researcher reads the notes server's data: that writes nothing...
+    let read = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &on_notes("resources/read"),
+        )
+        .await;
+    assert_eq!(read.body["decision"], true, "{}", read.text);
+    let clean = gateway
+        .post("/sanitaire/v1/flows", Some(PEP), &[], &read_notes(OTHER))
+        .await;
+    assert_eq!(clean.body["compartment"], "susceptible");
+    // ...but a method the protocol does not define may change its state, as the relay assumes.
+    let other = gateway
+        .post(
+            "/access/v1/evaluation",
+            Some(PEP),
+            &[],
+            &on_notes("call_tool"),
+        )
+        .await;
+    assert_eq!(other.body["decision"], true, "{}", other.text);
+    let tainted = gateway
+        .post("/sanitaire/v1/flows", Some(PEP), &[], &read_notes(MAILER))
+        .await;
+    assert_eq!(tainted.body["compartment"], "exposed");
+}

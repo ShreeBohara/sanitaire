@@ -366,7 +366,8 @@ caller is exposed.
 ## The AuthZEN API
 
 For enforcement points listed under `[authzen] clients`, the gateway is an AuthZEN 1.0 decision
-point over the same contact graph:
+point over the same contact graph. agentgateway and ContextForge use it through
+[their plugins](/docs/plugins):
 
 ```bash
 curl https://gateway.example.org/access/v1/evaluation \
@@ -386,19 +387,49 @@ curl https://gateway.example.org/access/v1/evaluation \
 ```
 
 - An entity whose `id` is a URI names that node; otherwise it names `<type>://<id>`. So the
-  resource above is the gateway's node for the mail server's tool. Subjects are agents.
-- Actions are `call_tool` (or MCP's `tools/call`, as the COAZ-MCP draft maps it),
-  `request_credential` and `mint_credential`.
+  resource above is the gateway's node for the mail server's tool, and
+  `{"type": "mcp", "id": "mail"}` is the mail server's own node, for its methods other than tools.
+  Subjects are agents.
+- Actions are `call_tool`, `request_credential` and `mint_credential`. MCP's own method names work
+  too, as the COAZ-MCP draft maps them: `tools/call` on a tool, and `resources/read`,
+  `prompts/get` and `completion/complete` on a server.
 - `context.arguments` are labelled by the subject's state. `context.recipient` names the recipient
   of a minted credential.
-- `context.sanitaire.enforce: true` means the evaluation is the action itself: the decision is
-  recorded, and an exposed subject denied a high-sensitivity action becomes infected (T2). Without
-  it, nothing is recorded, so asking what a subject could do is harmless.
+- `context.sanitaire.enforce: true` means the evaluation is the action itself, about to happen:
+  - the decision is recorded;
+  - an exposed subject denied a high-sensitivity action becomes infected (T2);
+  - an allowed call to a tool that writes a stateful server's state records the write, as the
+    relay does before it relays a call, and so does `call_tool` on a stateful server's own node (a
+    method the protocol does not define);
+  - with `context.sanitaire.record_result: true` as well, an allowed call also records what it
+    will return as reaching the subject, labelled as a [reported flow](#reported-flows) is. An
+    enforcement point that cannot see every answer (an error, a notification) sets it, and still
+    reports the result once it has it.
+
+  Without it, nothing is recorded, so asking what a subject could do is harmless.
 - `context.sanitaire.delegation` presents the subject's delegation token, as the header does.
 - `/access/v1/evaluations` takes defaults and `options.evaluations_semantic` (`execute_all`,
   `deny_on_first_deny`, `permit_on_first_permit`).
 - `X-Request-ID` is echoed. Metadata is at `/.well-known/authzen-configuration`. Errors are
   400, 401 or 403 with a plain-text message.
+
+An enforcement point can be held to the agents it fronts. One with an entry under
+`[authzen.subjects]` may ask about, and report flows for, only those subjects (and recipients); a
+batch that strays is refused whole, before anything in it is decided:
+
+```toml
+[authzen]
+clients = ["spiffe://example.org/contextforge"]
+
+[authzen.subjects]
+"spiffe://example.org/contextforge" = ["agent://contextforge/*"]
+```
+
+Patterns are node ids, exact or a prefix ending in `*`. An enforcement point without an entry may
+speak for any subject, so give every one an entry once agents reach the gateway by more than one
+route.
+
+### Reported flows
 
 AuthZEN has no way to say that data reached a subject, so enforcement points report it:
 
@@ -411,8 +442,11 @@ curl https://gateway.example.org/sanitaire/v1/flows -H "Authorization: Bearer $P
 ```
 
 `result` records that the tool's output reached the subject, labelled by this gateway's profile of
-its server (untrusted if unknown). `arguments` records what the subject wrote into a stateful
-server. The answer is `{"recorded": true, "compartment": "exposed"}`.
+its server (untrusted if unknown). A server's node as the resource (`{"type": "mcp", "id":
+"notes"}`) records a resource or prompt it returned, labelled the same way, and from its stored
+state when it keeps any. `arguments` records what the subject wrote into a stateful server, for an
+enforcement point that asked without `enforce`. The answer is
+`{"recorded": true, "compartment": "exposed"}`.
 
 ## Operators
 
@@ -442,7 +476,6 @@ restarted.
 
 - **Credentials across restarts.** The credentials issued to callers are held in memory, so after a
   restart callers get new ones, and the old ones expire at their time to live.
-- **Plugins for agentgateway and ContextForge.** They will call the AuthZEN API and the flows route.
 - **Definitions on first sight.** Pinned definitions are vouched for as the gateway first sees
   them: a server that is malicious from the start needs `definitions = "untrusted"`. Prompt and
   resource listings are not pinned.

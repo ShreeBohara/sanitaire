@@ -22,7 +22,7 @@ extend-exclude = ["python/sdk/src/sanitaire/schema.py", "eval/coding/fixtures"]
 select = ["E", "F", "W", "I", "UP", "B", "S", "PT", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["sanitaire"]
+known-first-party = ["sanitaire", "sanitaire_contextforge"]
 
 [tool.ruff.lint.per-file-ignores]
 "python/*/tests/**" = ["S101"]

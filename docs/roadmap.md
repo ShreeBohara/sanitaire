@@ -10,7 +10,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 | 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
-| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, and the gateway with credentials per caller |
+| 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, the gateway with credentials per caller, and the agentgateway and ContextForge plugins |
 | 5 | **Containment and recovery** | SEIQR controller, tracing strategies, minimum-cost cuts, actuators (sandboxes, egress, identity providers), write-time labels for memory, release criteria | Planned |
 | 6 | **Everywhere** | Ten framework adapters, an A2A provenance extension, the portable provenance-label spec, OpenTelemetry shadow mode | Planned |
 | 7 | **Control plane and evidence** | `sanitaire serve`: event-sourced server, Merkle proofs, exports (OCSF, Agent BOM), self-hosting and IaC | Planned |
@@ -107,7 +107,12 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   with legacy sessions, MRTR request state and tasks bound to their caller; the gateway's own
   upstream credential, never the caller's; AuthZEN 1.0 over the same kernel
   ([guide](/docs/gateway), [ADR-0018](/docs/adr/0018-gate-mcp-over-http-for-spiffe-callers-in-one-contact-graph))
-- [ ] agentgateway and ContextForge plugins
+- [x] agentgateway and ContextForge plugins: one contract for every enforcement point (an enforced
+  AuthZEN evaluation before each call, recording what it writes and, for points that cannot see
+  every answer, what it returns; a report of the answer after it), each enforcement point held to
+  the agents it fronts; `sanitaire agentgateway`, an ExtMcp processor, and `sanitaire-contextforge`,
+  a native plugin, both refusing on any failure ([guide](/docs/plugins),
+  [ADR-0020](/docs/adr/0020-make-agentgateway-and-contextforge-enforcement-points-of-one-decision-contract))
 - [x] Credentials issued per caller through the gateway, and the RFC 8693 exchange over HTTP: the
   broker issues and revokes through a ledger interface that guard sessions and the gateway both
   implement; each caller's credential is presented upstream on its requests only, and revoked with
