@@ -28,6 +28,7 @@ mod kernel;
 pub mod label;
 pub mod spiffe;
 pub mod token;
+pub mod value;
 
 pub use error::KernelError;
 pub use kernel::{Evaluation, Kernel, KernelBuilder, Ruling, Snapshot};

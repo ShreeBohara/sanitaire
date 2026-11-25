@@ -2333,6 +2333,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "prost",
+ "regex",
  "sanitaire-schema",
  "serde",
  "serde_json",

@@ -53,6 +53,7 @@ fn push_profile() -> SinkProfile {
         refined: true,
         accepts: Confidentiality::Internal,
         escalate: false,
+        types: Default::default(),
     }
 }
 
@@ -84,6 +85,7 @@ fn push_request() -> GateRequest {
             "remote".to_owned(),
             Argument {
                 value: Some("sha256:origin".to_owned()),
+                data: None,
                 label: untrusted(),
             },
         )]),

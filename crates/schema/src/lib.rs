@@ -75,6 +75,25 @@ pub struct Grant {
     pub resource: String,
 }
 
+/// A principal's binding of an authority-bearing argument to exact values (§5.5): within the
+/// grant it narrows, the argument carries the principal's authority whatever its label says, when
+/// its value is one of these. Values are references: `sha256:` and the lowercase hex SHA-256 of the
+/// value's RFC 8785 canonical JSON.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    /// `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+    pub action: String,
+    /// A node identifier, or a prefix followed by `*`, as in a grant.
+    pub resource: String,
+    /// The argument it binds, e.g. `to`.
+    pub argument: String,
+    /// References to the values it binds the argument to.
+    pub values: Vec<String>,
+}
+
 /// Kind of node in the contact graph (§2.1): `principal` (a human or accountable owner — the root
 /// of trust), `agent`, `tool`, `mcp_server`, `memory` (vector stores, notes, persistence files),
 /// `repo`, `file`, `ci_cache`, `artifact`, `package`, `credential`, `grant` (OAuth grants and other
@@ -358,6 +377,9 @@ pub enum EventBody {
         actor: NodeId,
         /// The authority it received, after every hop narrowed it.
         grants: Vec<Grant>,
+        /// The values its principal bound authority-bearing arguments to, within those grants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bindings: Vec<Binding>,
         /// When it expires, in milliseconds since the Unix epoch.
         expires_ms: u64,
         /// How many more times the agent may hand it on.

@@ -217,6 +217,7 @@ pub fn events() -> Vec<(&'static str, Event)> {
                         action: "request_credential".to_owned(),
                         resource: "credential://npm/*".to_owned(),
                     }],
+                    bindings: Vec::new(),
                     expires_ms: T0_MS + 3_600_000,
                     depth_left: 0,
                     revocation_ids: vec![HASH_A.repeat(2), HASH_B.repeat(2)],
@@ -304,6 +305,7 @@ fn decide_request() -> ApiRequest {
                 "scope".to_owned(),
                 Argument {
                     value: Some(format!("sha256:{HASH_A}")),
+                    data: None,
                     label: untrusted(&[POISONED_ISSUE]),
                 },
             )]),

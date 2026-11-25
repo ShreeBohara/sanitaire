@@ -15,6 +15,7 @@ getrandom = "0.2.16"
 hex = "0.4.3"
 # Biscuit's own protobuf version: blocks are read from their encoding, never from printed Datalog.
 prost = { version = "0.10.4", default-features = false, features = ["std"] }
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode", "perf"] }
 sanitaire-schema = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

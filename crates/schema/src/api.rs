@@ -11,8 +11,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, Grant, Hlc, Label, LogEntry, NodeId,
-    NodeKind, Outcome, Rung, Seiqr, Sensitivity, SpecVersion, Verdict,
+    Binding, Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, Grant, Hlc, Label,
+    LogEntry, NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity, SpecVersion, Verdict,
 };
 
 /// Where a kernel reads physical time for its hybrid logical clock (§2.3).
@@ -84,6 +84,52 @@ pub struct SinkProfile {
     /// authority-bearing argument is untrusted and not endorsed (§6.2).
     #[serde(default)]
     pub escalate: bool,
+    /// Types under which an untrusted authority-bearing argument is endorsed for this sink, by
+    /// argument name (§5.3). The kernel checks the argument's value against its type itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, ValueType>,
+}
+
+/// A low-capacity type that an untrusted argument may satisfy a sink's integrity requirement by
+/// (§5.3). The operator declares it, choosing it so that any value of the type is harmless at the
+/// sink: an attacker can choose among its values, and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValueType {
+    /// `true` or `false`.
+    #[schemars(title = "BooleanType")]
+    Boolean,
+    /// One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;
+    /// at most 256 of them. Equal means equal canonical JSON.
+    #[schemars(title = "OneOfType")]
+    OneOf {
+        /// The values.
+        values: Vec<serde_json::Value>,
+    },
+    /// A whole number from `minimum` to `maximum`, written without a fraction or exponent, and
+    /// within ±2^53 so that it is exact.
+    #[schemars(title = "IntegerType")]
+    Integer {
+        /// The least value accepted.
+        minimum: i64,
+        /// The greatest value accepted.
+        maximum: i64,
+    },
+    /// A calendar date, `YYYY-MM-DD`.
+    #[schemars(title = "DateType")]
+    Date,
+    /// A Semantic Versioning 2.0.0 version, at most 64 bytes.
+    #[schemars(title = "SemverType")]
+    Semver,
+    /// A string the whole of which matches `pattern` (anchored with `^` and `$`), at most
+    /// `max_length` (at most 128) bytes.
+    #[schemars(title = "PatternType")]
+    Pattern {
+        /// A regular expression, as the Rust `regex` crate reads it.
+        pattern: String,
+        /// The longest string accepted, in bytes.
+        max_length: u32,
+    },
 }
 
 /// Action a gate request asks about (§6): `call_tool`, `request_credential`, or
@@ -101,10 +147,15 @@ pub enum GateAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Argument {
-    /// Reference to the argument's value, such as `sha256:…` over its canonical form.
-    /// Endorsements bind to this reference (§5.3).
+    /// Reference to the argument's value: `sha256:` and the lowercase hex SHA-256 of its RFC 8785
+    /// canonical JSON. Endorsements and bindings bind to this reference (§5.3, §5.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The value itself, as JSON, when the adapter has it. The kernel derives the reference from
+    /// it (and refuses a `value` that disagrees), checks it against the sink's type, and never
+    /// records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
     /// Label of the value.
     pub label: Label,
 }
@@ -167,6 +218,21 @@ pub struct ActorClaim {
     pub act: Option<Box<ActorClaim>>,
 }
 
+/// A binding as a principal asks for it (§5.5): the values themselves, which the kernel turns into
+/// references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindingRequest {
+    /// `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+    pub action: String,
+    /// A node identifier, or a prefix followed by `*`, as in a grant.
+    pub resource: String,
+    /// The argument it binds.
+    pub argument: String,
+    /// The values, as JSON; at least one.
+    pub values: Vec<serde_json::Value>,
+}
+
 /// One hop of a delegation chain, co-signed by the kernel that saw it happen (§5.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -199,6 +265,9 @@ pub struct DelegationFacts {
     pub hops: Vec<DelegationHop>,
     /// The authority left after every hop narrowed it.
     pub grants: Vec<Grant>,
+    /// The principal's bindings that the remaining grants still cover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<Binding>,
     /// The minting kernel's causal time.
     pub issued: Hlc,
     /// When the delegation expires, in milliseconds since the Unix epoch: the earliest expiry any
@@ -432,6 +501,10 @@ pub enum ApiRequest {
         actor: NodeId,
         /// What the agent may do; at least one grant.
         grants: Vec<Grant>,
+        /// Authority-bearing arguments the principal binds to exact values, within the grants
+        /// (§5.5). Only the principal binds: a later hop cannot add a binding.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bindings: Vec<BindingRequest>,
         /// How long the delegation lasts, in milliseconds.
         ttl_ms: u64,
         /// How many times the authority may be handed on after this.

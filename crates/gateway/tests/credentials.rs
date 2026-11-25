@@ -291,6 +291,7 @@ fn delegate(kernel: &mut Kernel, actor: &str) -> String {
                     resource: "tool://mcp/web/*".to_owned(),
                 },
             ],
+            &[],
             3_600_000,
             1,
         )

@@ -158,7 +158,9 @@ plugins:
 - **Resources and prompts through ContextForge are untrusted.** ContextForge does not tell their
   hooks which gateway they come from, so the plugin cannot give them their server's label.
 - **Per-caller credentials** are issued only for servers the Sanitaire gateway relays.
-- **Delegation tokens** are not passed through.
+- **Delegation tokens** are not passed through, so callers behind these gateways get
+  [typed arguments](/docs/gateway#typed-arguments) (the Sanitaire gateway types the arguments they
+  send), but not the values a principal binds in a delegation.
 - **Not yet checked live.** Both integrations are tested against a real Sanitaire gateway: the
   adapter with a client that sends ExtMcp exactly as agentgateway v1.7.0's proto defines it, and the
   plugin against cpex's classes (a stand-in that mirrors them where cpex is not installed). Neither

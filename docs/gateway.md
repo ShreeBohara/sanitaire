@@ -150,7 +150,42 @@ Each server's entry says how to label what it returns and what its tools are:
 | `definitions` | `pinned` | Its tool definitions and instructions: `pinned` as first seen, or `untrusted`, in which case every listing reaches the caller as a flow from the server |
 | `credential` | none | What the gateway presents upstream, in a header (`header`, default `authorization`; `prefix`, default `Bearer `): one secret for every caller (`env` or `file`), or each caller's own from the broker (`broker`, a credential in `broker.toml`; see [Credentials per caller](#credentials-per-caller)) |
 | `ca` | system roots | Authorities for its TLS certificate |
-| `tools.<name>` | | `sensitivity`, `authority_args`, `refined`, `accepts`, `escalate`, and `effect` on a stateful server: `read`, `write`, `read_write` (the default) or `none` |
+| `tools.<name>` | | `sensitivity`, `authority_args`, `refined`, `accepts`, `escalate`, `types` (see [Typed arguments](#typed-arguments)), and `effect` on a stateful server: `read`, `write`, `read_write` (the default) or `none` |
+
+### Typed arguments
+
+An exposed caller's arguments are untrusted, so a refined tool refuses it. Where any value of an
+argument is harmless, declare the argument's type, and the kernel accepts an untrusted value that is
+of it:
+
+```toml
+[servers.ops.tools.deploy_region]
+sensitivity = "high"
+refined = true
+authority_args = ["region"]
+[servers.ops.tools.deploy_region.types]
+region = { type = "one_of", values = ["eu-west-1", "us-east-1"] }
+```
+
+| Type | Accepts |
+|---|---|
+| `{ type = "boolean" }` | `true` or `false` |
+| `{ type = "one_of", values = [...] }` | One of the listed strings, numbers, booleans or `null` (at most 256), compared exactly: `Latest` is not `latest`, and a Cyrillic `а` is not an `a` |
+| `{ type = "integer", minimum = 1, maximum = 10 }` | A whole number within the bounds, written without a fraction or exponent |
+| `{ type = "date" }` | A calendar date, `YYYY-MM-DD` |
+| `{ type = "semver" }` | A Semantic Versioning 2.0.0 version, at most 64 bytes |
+| `{ type = "pattern", pattern = "[A-Z]{2,5}-[0-9]{1,6}", max_length = 12 }` | A string the whole of which matches, at most `max_length` (at most 128) bytes |
+
+- **Assume the attacker picks the value.** An injected page can make the agent send any value of
+  the type, so choose a type whose every value is acceptable at the tool: a region from your list,
+  yes; an email recipient, never (bind it instead, below).
+- **The kernel checks the value itself.** The gateway passes each argument's JSON to the kernel,
+  which checks it against the type; nothing a client or server claims makes a value typed.
+- **Each acceptance is on the record** as an `endorsement_granted` event naming the value's hash, the
+  type, the tool and the argument, for that call alone. The decision's reasons say `typed:<argument>`.
+- **A type raises integrity only.** A value from confidential data stays confidential.
+- A type the kernel cannot use (inverted bounds, a pattern that does not compile, a length over the
+  limit) fails the configuration check.
 
 ### Exposure that crosses agents
 
@@ -325,6 +360,25 @@ From then on the caller's authority is what the token carries, whether or not la
 present it; a call outside it is refused as `outside-delegation`. With
 `require_delegation = true`, callers are refused until they present one. `sanitaire gateway check`
 prints the gateway's own token key, for other kernels to trust.
+
+**Bound values.** A principal's delegation can bind authority-bearing arguments to exact values
+(semantics §5.5): "email the boss" binds `to` on the outbox's `send_email` to the boss's address.
+Mint it with `bindings` on the kernel's `mint_delegation`:
+
+```json
+{ "op": "mint_delegation", "principal": "spiffe://example.org/user/alice",
+  "actor": "spiffe://example.org/agent/researcher",
+  "grants": [{ "action": "call_tool", "resource": "tool://mcp/*" }],
+  "bindings": [{ "action": "call_tool", "resource": "tool://mcp/outbox/send_email",
+                 "argument": "to", "values": ["boss@example.com"] }],
+  "ttl_ms": 3600000, "max_depth": 0 }
+```
+
+After the researcher reads an untrusted page, a refined `send_email` to the boss still goes
+through: the decision's reasons say `bound:to`, and an `endorsement_granted` event names Alice as
+the approver. A send to the address the page supplied is refused, and the attempt infects the
+researcher. Only the principal binds: a hop that tries to add a binding makes the token invalid, and
+a hop that narrows the grants narrows the bindings with them.
 
 ## Token exchange
 

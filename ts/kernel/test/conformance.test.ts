@@ -25,9 +25,13 @@ const vectors = readdirSync(vectorDir)
   .map((name) => JSON.parse(readFileSync(join(vectorDir, name), "utf8")) as Vector);
 
 const ajv = new Ajv2020({ strict: true, allErrors: true, allowUnionTypes: true });
-// schemars annotates integers with Rust widths; accept them as non-negative integer formats.
+// schemars annotates integers with Rust widths; accept them as integer formats, unsigned ones
+// non-negative.
 for (const format of ["uint8", "uint16", "uint32", "uint64", "uint"]) {
   ajv.addFormat(format, { type: "number", validate: (n: number) => Number.isInteger(n) && n >= 0 });
+}
+for (const format of ["int8", "int16", "int32", "int64", "int"]) {
+  ajv.addFormat(format, { type: "number", validate: (n: number) => Number.isInteger(n) });
 }
 ajv.addSchema(schema, "sanitaire");
 const validateResponse = ajv.getSchema("sanitaire#/$defs/ApiResponse");

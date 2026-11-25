@@ -83,6 +83,7 @@ fn planner_kernel() -> (Kernel, String) {
             &node(ALICE),
             &node(PLANNER),
             vec![grant("call_tool", "tool://repo/*")],
+            &[],
             3_600_000,
             3,
         )
@@ -277,7 +278,14 @@ fn an_expired_delegation_allows_nothing() {
     );
     // Each clock reading advances 1 ms; the delegation lasts 3.
     let (token, _, _) = kernel
-        .mint_delegation(&node(ALICE), &node(PLANNER), vec![grant("*", "*")], 3, 0)
+        .mint_delegation(
+            &node(ALICE),
+            &node(PLANNER),
+            vec![grant("*", "*")],
+            &[],
+            3,
+            0,
+        )
         .unwrap();
     assert_eq!(call(&mut kernel, PLANNER, READ), Verdict::Allow);
     for _ in 0..3 {

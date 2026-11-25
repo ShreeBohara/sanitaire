@@ -813,6 +813,7 @@ impl Session {
                     action: "*".to_owned(),
                     resource: "*".to_owned(),
                 }],
+                &[],
                 DELEGATION_TTL_MS,
                 DELEGATION_DEPTH,
             )
@@ -1046,6 +1047,7 @@ impl Session {
                     refined: sink.kind.refined(),
                     accepts: Confidentiality::Internal,
                     escalate: false,
+                    types: Default::default(),
                 })
                 .map_err(|error| error.to_string())?;
         }
@@ -1509,6 +1511,7 @@ impl Session {
                 (*name).to_owned(),
                 Argument {
                     value: Some(action.to_owned()),
+                    data: None,
                     label: Label {
                         integrity: if untrusted {
                             Integrity::Untrusted
@@ -1530,6 +1533,7 @@ impl Session {
             "payload".to_owned(),
             Argument {
                 value: None,
+                data: None,
                 label: Label {
                     integrity: Integrity::Trusted,
                     confidentiality: if sink.secret.is_some() {

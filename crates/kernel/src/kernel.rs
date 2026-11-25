@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::SigningKey;
 use sanitaire_schema::{
-    ApiRequest, ApiResponse, Argument, Checkpoint, Confidentiality, DelegationFacts, EdgeKind,
-    Endorsement, ErrorCode, Event, EventBody, EventId, ExposedNode, GateAction, GateRequest, Grant,
-    Hlc, Integrity, KernelConfig, KernelInfo, Label, LogEntry, NodeId, NodeKind, Outcome, Rung,
-    Seiqr, Sensitivity, SinkProfile, SpecVersion, TokenFacts, Verdict,
+    ApiRequest, ApiResponse, Argument, Binding, BindingRequest, Checkpoint, Confidentiality,
+    DelegationFacts, EdgeKind, Endorsement, ErrorCode, Event, EventBody, EventId, ExposedNode,
+    GateAction, GateRequest, Grant, Hlc, Integrity, KernelConfig, KernelInfo, Label, LogEntry,
+    NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity, SinkProfile, SpecVersion, TokenFacts,
+    ValueType, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +21,7 @@ use crate::{
     gate::{self, Facts, PolicyEngine, SinkType},
     graph::{Graph, Ix},
     label::{self, Endorsements, Standing},
-    spiffe, token,
+    spiffe, token, value,
 };
 
 /// Backend recorded on revocations the kernel requests before a broker is attached (Phase 4).
@@ -50,13 +51,27 @@ pub struct Evaluation {
     pub reasons: Vec<String>,
 }
 
-/// The authority delegated to an agent (§5.5): the grants of its latest delegation, until it
-/// expires or any block of its token is revoked.
+/// The authority delegated to an agent (§5.5): the grants of its latest delegation, and the values
+/// its principal bound arguments to, until it expires or any block of its token is revoked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Authority {
+    /// The principal it comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal: Option<NodeId>,
     grants: Vec<Grant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bindings: Vec<Binding>,
     expires_ms: u64,
     revocation_ids: Vec<String>,
+}
+
+/// How an untrusted authority-bearing argument came to stand for its sink anyway.
+#[derive(Debug, Clone)]
+enum Acceptance {
+    /// Its value is of the type the sink declares for it (§5.3).
+    Typed(ValueType),
+    /// The subject's principal bound it to this value (§5.5).
+    Bound,
 }
 
 /// Everything [`Kernel::decide`] needs, computed by the pure part of the gate.
@@ -67,6 +82,8 @@ struct Assessment {
     verdict: Verdict,
     policies: Vec<String>,
     reasons: Vec<String>,
+    /// Arguments accepted by type or binding: name, value reference, how.
+    accepted: Vec<(String, String, Acceptance)>,
 }
 
 /// A provenance kernel. See the [crate documentation](crate).
@@ -395,7 +412,7 @@ impl Kernel {
             }
             EventBody::EndorsementGranted {
                 value, endorsement, ..
-            } => self.endorsements.record(value, endorsement),
+            } => self.endorsements.record(value, endorsement, &event.hlc),
             EventBody::RevocationRequested { credential, .. } => {
                 self.revoked.insert(credential.clone());
             }
@@ -414,8 +431,10 @@ impl Kernel {
             }
             EventBody::ContainmentAction { .. } => {}
             EventBody::Delegated {
+                principal,
                 actor,
                 grants,
+                bindings,
                 expires_ms,
                 revocation_ids,
                 ..
@@ -424,7 +443,9 @@ impl Kernel {
                 self.authority.insert(
                     actor.clone(),
                     Authority {
+                        principal: Some(principal.clone()),
                         grants: grants.clone(),
+                        bindings: bindings.clone(),
                         expires_ms: *expires_ms,
                         revocation_ids: revocation_ids.clone(),
                     },
@@ -582,11 +603,12 @@ impl Kernel {
                 principal,
                 actor,
                 grants,
+                bindings,
                 ttl_ms,
                 max_depth,
             } => {
                 let (token, facts, events) =
-                    self.mint_delegation(&principal, &actor, grants, ttl_ms, max_depth)?;
+                    self.mint_delegation(&principal, &actor, grants, &bindings, ttl_ms, max_depth)?;
                 ApiResponse::Delegation {
                     token,
                     facts,
@@ -668,6 +690,11 @@ impl Kernel {
                 profile.sink.0
             )));
         }
+        for (argument, value_type) in &profile.types {
+            value::check(value_type).map_err(|why| {
+                KernelError::InvalidRequest(format!("the type of {argument}: {why}"))
+            })?;
+        }
         self.sinks.insert(profile.sink.clone(), profile);
         self.policy_hash()
     }
@@ -732,11 +759,12 @@ impl Kernel {
             verdict,
             policies,
             reasons,
+            accepted,
         } = self.assess(request, &now)?;
         self.clock = clock;
 
         let decision = self.emit_at(
-            now,
+            now.clone(),
             EventBody::Decision {
                 subject: request.subject.clone(),
                 action: action_name(request.action).to_owned(),
@@ -751,7 +779,40 @@ impl Kernel {
                     .collect(),
             },
         )?;
+        // Every acceptance by type or binding is a declassification, recorded for this decision
+        // alone. It names the decision, and expired before it was made (at causal time zero), so
+        // it covers nothing else; neither depends on the clock, so a replay records it the same.
+        let decision_id = decision.id.0.clone();
         let mut events = vec![decision];
+        if verdict != Verdict::Deny {
+            for (name, reference, how) in accepted {
+                let (kind, validator, approved_by) = match how {
+                    Acceptance::Typed(value_type) => ("typed", value::validator(&value_type), None),
+                    Acceptance::Bound => (
+                        "bound",
+                        "delegation".to_owned(),
+                        self.authority
+                            .get(&request.subject)
+                            .and_then(|authority| authority.principal.clone()),
+                    ),
+                };
+                events.push(self.emit(EventBody::EndorsementGranted {
+                    value: reference,
+                    endorsement: Endorsement {
+                        id: format!("{kind}:{decision_id}:{name}"),
+                        sink: request.resource.0.clone(),
+                        validator,
+                        fields: vec![name],
+                        expires: Hlc {
+                            wall_ms: 0,
+                            logical: 0,
+                            node: now.node.clone(),
+                        },
+                    },
+                    approved_by,
+                })?);
+            }
+        }
         if verdict == Verdict::Deny && subject_compartment == Seiqr::Exposed && facts.is_trifecta()
         {
             let evidence = vec![events[0].id.clone()];
@@ -835,13 +896,47 @@ impl Kernel {
         let mut authority = Standing::Trusted;
         let mut untrusted_names = Vec::new();
         let mut endorsed_names = Vec::new();
+        let mut accepted = Vec::new();
         for name in names {
-            let Some(Argument { value, label }) = request.arguments.get(name) else {
+            let Some(argument) = request.arguments.get(name) else {
                 continue;
             };
-            let standing =
-                self.endorsements
-                    .standing(&request.resource, name, value.as_deref(), label, now);
+            let reference = reference(name, argument)?;
+            let mut standing = self.endorsements.standing(
+                &request.resource,
+                name,
+                reference.as_deref(),
+                &argument.label,
+                now,
+            );
+            // An untrusted argument still stands when its principal bound it to this value, or
+            // when the value is of the type the sink declares for it. Both need an exact
+            // reference, so that what the kernel checked is what the sink receives.
+            if standing == Standing::Untrusted
+                && let Some(reference) = reference
+            {
+                let how = if self.bound(
+                    &request.subject,
+                    request.action,
+                    &request.resource,
+                    name,
+                    &reference,
+                    now,
+                ) {
+                    Some(Acceptance::Bound)
+                } else {
+                    profile
+                        .types
+                        .get(name)
+                        .zip(argument.data.as_ref())
+                        .filter(|(value_type, data)| value::conforms(value_type, data))
+                        .map(|(value_type, _)| Acceptance::Typed(value_type.clone()))
+                };
+                if let Some(how) = how {
+                    standing = Standing::Endorsed;
+                    accepted.push((name.clone(), reference, how));
+                }
+            }
             match standing {
                 Standing::Untrusted => untrusted_names.push(name.clone()),
                 Standing::Endorsed => endorsed_names.push(name.clone()),
@@ -877,8 +972,26 @@ impl Kernel {
                 other => other.to_owned(),
             })
             .collect::<Vec<_>>();
-        if ruling.verdict != Verdict::Deny && !endorsed_names.is_empty() {
-            reasons.push(format!("endorsed:{}", endorsed_names.join(",")));
+        if ruling.verdict != Verdict::Deny {
+            let by = |kind: fn(&Acceptance) -> bool| {
+                accepted
+                    .iter()
+                    .filter(|(_, _, how)| kind(how))
+                    .map(|(name, _, _)| name.as_str())
+                    .collect::<Vec<_>>()
+            };
+            let typed = by(|how| matches!(how, Acceptance::Typed(_)));
+            let bound = by(|how| matches!(how, Acceptance::Bound));
+            let recorded = endorsed_names
+                .iter()
+                .filter(|name| !typed.contains(&name.as_str()) && !bound.contains(&name.as_str()))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            for (prefix, names) in [("endorsed", recorded), ("typed", typed), ("bound", bound)] {
+                if !names.is_empty() {
+                    reasons.push(format!("{prefix}:{}", names.join(",")));
+                }
+            }
         }
         reasons.sort();
         reasons.dedup();
@@ -889,6 +1002,7 @@ impl Kernel {
             verdict: ruling.verdict,
             policies: ruling.policies,
             reasons,
+            accepted,
         })
     }
 
@@ -917,12 +1031,13 @@ impl Kernel {
                 )));
             }
         }
-        self.endorsements.record(&value, &endorsement);
-        Ok(vec![self.emit(EventBody::EndorsementGranted {
-            value,
-            endorsement,
+        let event = self.emit(EventBody::EndorsementGranted {
+            value: value.clone(),
+            endorsement: endorsement.clone(),
             approved_by,
-        })?])
+        })?;
+        self.endorsements.record(&value, &endorsement, &event.hlc);
+        Ok(vec![event])
     }
 
     /// Records a containment action. A successful `credential_revoke` or higher quarantines the
@@ -1108,12 +1223,35 @@ impl Kernel {
         principal: &NodeId,
         actor: &NodeId,
         grants: Vec<Grant>,
+        bindings: &[BindingRequest],
         ttl_ms: u64,
         max_depth: u32,
     ) -> Result<(String, DelegationFacts, Vec<Event>), KernelError> {
         self.require_kind(principal, NodeKind::Principal)?;
         self.require_kind(actor, NodeKind::Agent)?;
         check_ttl(ttl_ms)?;
+        let bindings = bindings
+            .iter()
+            .map(|request| {
+                let values = request
+                    .values
+                    .iter()
+                    .map(|data| {
+                        value::reference(data).ok_or_else(|| {
+                            KernelError::InvalidRequest(format!(
+                                "{data} cannot be bound: it holds a number its canonical form would not keep exactly"
+                            ))
+                        })
+                    })
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                Ok(Binding {
+                    action: request.action.clone(),
+                    resource: request.resource.clone(),
+                    argument: request.argument.clone(),
+                    values: values.into_iter().collect(),
+                })
+            })
+            .collect::<Result<Vec<_>, KernelError>>()?;
         let mut clock = self.clock.clone();
         let issued = clock.tick();
         let expires_ms = issued.wall_ms.saturating_add(ttl_ms);
@@ -1125,6 +1263,7 @@ impl Kernel {
                 principal,
                 actor,
                 grants: &grants,
+                bindings: &bindings,
                 issued: &issued,
                 expires_ms,
                 max_depth,
@@ -1691,6 +1830,7 @@ impl Kernel {
             delegator: delegator.clone(),
             actor: facts.actor.clone(),
             grants: facts.grants.clone(),
+            bindings: facts.bindings.clone(),
             expires_ms: facts.expires_ms,
             depth_left: facts.depth_left,
             revocation_ids: facts.revocation_ids.clone(),
@@ -1698,12 +1838,41 @@ impl Kernel {
         self.authority.insert(
             facts.actor.clone(),
             Authority {
+                principal: Some(facts.principal.clone()),
                 grants: facts.grants.clone(),
+                bindings: facts.bindings.clone(),
                 expires_ms: facts.expires_ms,
                 revocation_ids: facts.revocation_ids.clone(),
             },
         );
         Ok(events)
+    }
+
+    /// Whether `subject`'s principal bound `argument` of `action` on `resource` to the value
+    /// `reference`, through a delegation still in force at `now` (§5.5).
+    fn bound(
+        &self,
+        subject: &NodeId,
+        action: GateAction,
+        resource: &NodeId,
+        argument: &str,
+        reference: &str,
+        now: &Hlc,
+    ) -> bool {
+        self.authority.get(subject).is_some_and(|authority| {
+            now.wall_ms <= authority.expires_ms
+                && !authority
+                    .revocation_ids
+                    .iter()
+                    .any(|id| self.revoked_delegations.contains(id))
+                && delegation::binds(
+                    &authority.bindings,
+                    action_name(action),
+                    &resource.0,
+                    argument,
+                    reference,
+                )
+        })
     }
 
     /// Whether `action` on `resource` is within the authority delegated to `subject` at `now`
@@ -1735,8 +1904,27 @@ impl Kernel {
                 refined: false,
                 accepts: Confidentiality::Public,
                 escalate: false,
+                types: BTreeMap::new(),
             })
     }
+}
+
+/// An argument's value reference: derived from its data when it has some, which a `value` it also
+/// carries must equal; else the `value` it carries. `None` when its data holds a number its
+/// canonical form would not keep exactly.
+fn reference(name: &str, argument: &Argument) -> Result<Option<String>, KernelError> {
+    let Some(data) = &argument.data else {
+        return Ok(argument.value.clone());
+    };
+    let derived = value::reference(data);
+    if let (Some(claimed), Some(derived)) = (&argument.value, &derived)
+        && claimed != derived
+    {
+        return Err(KernelError::InvalidRequest(format!(
+            "argument {name}'s value reference is not the reference of its data"
+        )));
+    }
+    Ok(derived)
 }
 
 fn sink_type(kind: NodeKind) -> Option<SinkType> {

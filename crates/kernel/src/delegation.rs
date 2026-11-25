@@ -8,9 +8,14 @@
 //! actors, the delegator's compartment as that kernel knew it, and optionally narrower grants, an
 //! earlier expiry or a lower depth limit.
 //!
+//! The authority block may also bind authority-bearing arguments to exact values (`bind`): within
+//! its grants, such an argument carries the principal's authority whatever its label says. Only
+//! the authority block binds; a hop that carries a binding is refused, so no actor can add one.
+//!
 //! Every block carries facts only, and the verifier, not Datalog, combines them: grants intersect,
-//! expiries take the earliest, depth limits all apply, and exposure accumulates. So a block can
-//! only narrow what the token allows, and nothing in it runs. Blocks a holder appends without a
+//! expiries take the earliest, depth limits all apply, and exposure accumulates; a binding lasts
+//! only while the remaining grants cover it. So a block can only narrow what the token allows,
+//! and nothing in it runs. Blocks a holder appends without a
 //! kernel's signature make the token invalid: in Sanitaire, holders are agents, and agents never
 //! hold the authority that delegation hands on.
 
@@ -21,7 +26,9 @@ use biscuit_auth::{
     builder::{fact, int, string},
     datalog::SymbolTable,
 };
-use sanitaire_schema::{ActorClaim, DelegationFacts, DelegationHop, Grant, Hlc, NodeId, Seiqr};
+use sanitaire_schema::{
+    ActorClaim, Binding, DelegationFacts, DelegationHop, Grant, Hlc, NodeId, Seiqr,
+};
 
 use crate::{
     KernelError,
@@ -29,6 +36,7 @@ use crate::{
     gate::compartment_name,
     spiffe,
     token::{crypto, hlc_terms, open, root_key_id, wide},
+    value,
 };
 
 /// Version of the delegation vocabulary, written into every authority block.
@@ -36,6 +44,12 @@ pub const VERSION: &str = "0.1";
 
 /// Most grants one block may carry.
 pub const MAX_GRANTS: usize = 64;
+
+/// Most bound values an authority block may carry, counted one per value.
+pub const MAX_BOUND_VALUES: usize = 256;
+
+/// Longest argument name a binding may name, in bytes.
+pub const MAX_ARGUMENT: usize = 128;
 
 /// Highest depth limit a block may set: how many times authority may be handed on after it.
 pub const MAX_DEPTH: u32 = 16;
@@ -46,7 +60,7 @@ pub const MAX_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The actions a grant may name. `*` stands for all three.
 pub const ACTIONS: [&str; 4] = ["call_tool", "request_credential", "mint_credential", "*"];
 
-const AUTHORITY: [&str; 7] = [
+const AUTHORITY: [&str; 8] = [
     "delegation",
     "principal",
     "actor",
@@ -54,6 +68,7 @@ const AUTHORITY: [&str; 7] = [
     "expires",
     "max_depth",
     "may",
+    "bind",
 ];
 const HOP: [&str; 7] = [
     "hop",
@@ -85,6 +100,8 @@ pub struct Root<'a> {
     pub actor: &'a NodeId,
     /// What the actor may do; at least one grant.
     pub grants: &'a [Grant],
+    /// Authority-bearing arguments bound to exact values, each within a grant.
+    pub bindings: &'a [Binding],
     /// The minting kernel's causal time.
     pub issued: &'a Hlc,
     /// Expiry, in milliseconds since the Unix epoch.
@@ -151,6 +168,88 @@ pub fn check_grants(grants: &[Grant], required: bool) -> Result<(), KernelError>
     Ok(())
 }
 
+/// Checks bindings: each names an action and resource pattern as a grant does, an argument, and
+/// at least one value reference; together they bind at most [`MAX_BOUND_VALUES`] values. With
+/// `grants`, each must lie within one of them.
+///
+/// # Errors
+/// Fails, saying why, on the first binding that does not check.
+pub fn check_bindings(bindings: &[Binding], grants: Option<&[Grant]>) -> Result<(), KernelError> {
+    let values: usize = bindings.iter().map(|binding| binding.values.len()).sum();
+    if values > MAX_BOUND_VALUES {
+        return Err(invalid(format!(
+            "{values} bound values; at most {MAX_BOUND_VALUES} fit in one block"
+        )));
+    }
+    for binding in bindings {
+        let as_grant = Grant {
+            action: binding.action.clone(),
+            resource: binding.resource.clone(),
+        };
+        check_grants(std::slice::from_ref(&as_grant), false)?;
+        if binding.argument.is_empty()
+            || binding.argument.len() > MAX_ARGUMENT
+            || binding.argument.chars().any(char::is_control)
+        {
+            return Err(invalid(format!(
+                "{:?} is not an argument a binding can name",
+                binding.argument
+            )));
+        }
+        if binding.values.is_empty() {
+            return Err(invalid(format!(
+                "the binding of {} binds no value",
+                binding.argument
+            )));
+        }
+        if let Some(bad) = binding
+            .values
+            .iter()
+            .find(|reference| !value::is_reference(reference))
+        {
+            return Err(invalid(format!("{bad:?} is not a value reference")));
+        }
+        if let Some(grants) = grants
+            && !grants.iter().any(|grant| subsumes(grant, &as_grant))
+        {
+            return Err(invalid(format!(
+                "the binding of {} on {} lies outside every grant",
+                binding.argument, binding.resource
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn bind_fact(binding: &Binding, reference: &str) -> biscuit_auth::builder::Fact {
+    fact(
+        "bind",
+        &[
+            string(&binding.action),
+            string(&binding.resource),
+            string(&binding.argument),
+            string(reference),
+        ],
+    )
+}
+
+/// Whether `bindings` bind `argument` of `action` on `resource` to the value `reference`.
+#[must_use]
+pub fn binds(
+    bindings: &[Binding],
+    action: &str,
+    resource: &str,
+    argument: &str,
+    reference: &str,
+) -> bool {
+    bindings.iter().any(|binding| {
+        (binding.action == "*" || binding.action == action)
+            && pattern_covers(&binding.resource, resource)
+            && binding.argument == argument
+            && binding.values.iter().any(|bound| bound == reference)
+    })
+}
+
 fn check_node(node: &NodeId) -> Result<(), KernelError> {
     if node.0.is_empty() {
         return Err(invalid("a node identifier must not be empty"));
@@ -182,6 +281,7 @@ pub fn mint(key: &KeyPair, next: &KeyPair, root: &Root<'_>) -> Result<String, Ke
     check_node(root.principal)?;
     check_node(root.actor)?;
     check_grants(root.grants, true)?;
+    check_bindings(root.bindings, Some(root.grants))?;
     check_depth(root.max_depth)?;
     let mut builder = Biscuit::builder()
         .root_key_id(root_key_id(&key.public()))
@@ -199,6 +299,13 @@ pub fn mint(key: &KeyPair, next: &KeyPair, root: &Root<'_>) -> Result<String, Ke
         .map_err(crypto)?;
     for grant in root.grants {
         builder = builder.fact(grant_fact(grant)).map_err(crypto)?;
+    }
+    for binding in root.bindings {
+        for reference in &binding.values {
+            builder = builder
+                .fact(bind_fact(binding, reference))
+                .map_err(crypto)?;
+        }
     }
     builder
         .build_with_key_pair(key, SymbolTable::new(), next)
@@ -343,6 +450,7 @@ fn read(
     if grants.is_empty() {
         return Err(refused("the delegation grants nothing"));
     }
+    let bindings = authority.bindings()?;
     let mut chain = vec![NodeId(authority.text("actor")?)];
     let mut hops = Vec::new();
     let mut latest = issued.clone();
@@ -429,6 +537,28 @@ fn read(
             })
         })
         .ok_or_else(|| refused("the delegation names no actor"))?;
+    // A binding lasts only where the remaining grants still reach: narrowed to each of them.
+    let bindings = bindings
+        .into_iter()
+        .flat_map(|binding| {
+            let within = Grant {
+                action: binding.action.clone(),
+                resource: binding.resource.clone(),
+            };
+            grants
+                .iter()
+                .filter_map(|grant| meet_one(grant, &within))
+                .map(|narrowed| Binding {
+                    action: narrowed.action,
+                    resource: narrowed.resource,
+                    argument: binding.argument.clone(),
+                    values: binding.values.clone(),
+                })
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let facts = DelegationFacts {
         issuer: root.to_bytes_hex(),
         principal,
@@ -436,6 +566,7 @@ fn read(
         chain,
         hops,
         grants: simplify(grants.into_iter().collect()),
+        bindings,
         issued,
         expires_ms,
         depth_left,
@@ -609,6 +740,49 @@ impl<'a> Facts<'a> {
         })?;
         Ok(grants.into_iter().collect())
     }
+
+    /// The authority block's bindings, one per action, resource and argument, values sorted.
+    fn bindings(&self) -> Result<Vec<Binding>, KernelError> {
+        let facts = self.all("bind");
+        if facts.len() > MAX_BOUND_VALUES {
+            return Err(refused(format!(
+                "block {} of the delegation binds more than {MAX_BOUND_VALUES} values",
+                self.index
+            )));
+        }
+        let mut grouped: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+        for terms in facts {
+            let [
+                Term::Str(action),
+                Term::Str(resource),
+                Term::Str(argument),
+                Term::Str(reference),
+            ] = terms
+            else {
+                return Err(self.malformed("bind"));
+            };
+            grouped
+                .entry((action.clone(), resource.clone(), argument.clone()))
+                .or_default()
+                .insert(reference.clone());
+        }
+        let bindings: Vec<Binding> = grouped
+            .into_iter()
+            .map(|((action, resource, argument), values)| Binding {
+                action,
+                resource,
+                argument,
+                values: values.into_iter().collect(),
+            })
+            .collect();
+        check_bindings(&bindings, None).map_err(|error| {
+            refused(format!(
+                "block {} of the delegation has an invalid binding: {error}",
+                self.index
+            ))
+        })?;
+        Ok(bindings)
+    }
 }
 
 /// The prefix a pattern covers, if it ends in `*`.
@@ -751,6 +925,7 @@ mod tests {
                     principal: &node("principal://alice"),
                     actor: &node("spiffe://example.org/agent/a"),
                     grants,
+                    bindings: &[],
                     issued: &hlc(1_000),
                     expires_ms: 10_000,
                     max_depth,
@@ -1003,6 +1178,7 @@ mod tests {
                     principal: &node("principal://alice"),
                     actor: &node("spiffe://example.org/agent/a"),
                     grants: &[grant("*", "*")],
+                    bindings: &[],
                     issued: &hlc(1_001),
                     expires_ms: 10_000,
                     max_depth: 4,
@@ -1033,6 +1209,102 @@ mod tests {
             .and_then(|token| token.to_base64());
         if let Ok(grafted) = grafted {
             assert!(world.verify(&grafted, 2_000).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_principal_binds_values_and_a_hop_that_tries_is_refused() {
+        let world = World::new();
+        let reference = crate::value::reference(&serde_json::json!("boss@example.com")).unwrap();
+        let binding = Binding {
+            action: "call_tool".to_owned(),
+            resource: "tool://mail/*".to_owned(),
+            argument: "to".to_owned(),
+            values: vec![reference.clone()],
+        };
+        let root = mint(
+            &world.kernel,
+            &key(108),
+            &Root {
+                principal: &node("principal://alice"),
+                actor: &node("spiffe://example.org/agent/a"),
+                grants: &[grant("call_tool", "tool://mail/*")],
+                bindings: std::slice::from_ref(&binding),
+                issued: &hlc(1_001),
+                expires_ms: 10_000,
+                max_depth: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(world.verify(&root, 1_500).unwrap().bindings, vec![binding]);
+        // A hop the kernel co-signs, but which carries a binding: no actor may add one.
+        let token = Biscuit::from_base64(&root, world.kernel.public()).unwrap();
+        let hop = BlockBuilder::new()
+            .fact(hlc_terms("hop", &hlc(2_000)).unwrap())
+            .unwrap()
+            .fact(fact("delegator", &[string("spiffe://example.org/agent/a")]))
+            .unwrap()
+            .fact(fact("actor", &[string("agent://b")]))
+            .unwrap()
+            .fact(fact("compartment", &[string("exposed")]))
+            .unwrap()
+            .fact(fact(
+                "bind",
+                &[
+                    string("call_tool"),
+                    string("tool://mail/*"),
+                    string("to"),
+                    string(&crate::value::reference(&serde_json::json!("attacker@evil")).unwrap()),
+                ],
+            ))
+            .unwrap();
+        let response = token
+            .third_party_request()
+            .unwrap()
+            .create_block(&world.kernel.private(), hop)
+            .unwrap();
+        let forged = token
+            .append_third_party_with_keypair(world.kernel.public(), response, key(109))
+            .unwrap()
+            .to_base64()
+            .unwrap();
+        let error = world.verify(&forged, 2_500).unwrap_err().to_string();
+        assert!(error.contains("carries bind"), "{error}");
+        // Nor may the principal bind a value reference that is not one, or outside its grants.
+        for (values, resource) in [
+            (vec!["sha256:nothex".to_owned()], "tool://mail/*"),
+            (vec![reference], "tool://repo/*"),
+        ] {
+            let bad = Binding {
+                values,
+                resource: resource.to_owned(),
+                ..binding_template()
+            };
+            assert!(
+                mint(
+                    &world.kernel,
+                    &key(110),
+                    &Root {
+                        principal: &node("principal://alice"),
+                        actor: &node("spiffe://example.org/agent/a"),
+                        grants: &[grant("call_tool", "tool://mail/*")],
+                        bindings: &[bad],
+                        issued: &hlc(1_001),
+                        expires_ms: 10_000,
+                        max_depth: 4,
+                    },
+                )
+                .is_err()
+            );
+        }
+    }
+
+    fn binding_template() -> Binding {
+        Binding {
+            action: "call_tool".to_owned(),
+            resource: "tool://mail/*".to_owned(),
+            argument: "to".to_owned(),
+            values: Vec::new(),
         }
     }
 

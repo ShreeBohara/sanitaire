@@ -152,6 +152,15 @@ export type ApiRequest =
   | RevokeDelegationOp
   | InfoOp;
 /**
+ * A low-capacity type that an untrusted argument may satisfy a sink's integrity requirement by
+ * (§5.3). The operator declares it, choosing it so that any value of the type is harmless at the
+ * sink: an attacker can choose among its values, and nothing else.
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "ValueType".
+ */
+export type ValueType = BooleanType | OneOfType | IntegerType | DateType | SemverType | PatternType;
+/**
  * Action a gate request asks about (§6): `call_tool`, `request_credential`, or
  * `mint_credential` (delegating authority by minting a derived credential, §6.4).
  *
@@ -560,6 +569,10 @@ export interface Delegated {
    */
   actor: string;
   /**
+   * The values its principal bound authority-bearing arguments to, within those grants.
+   */
+  bindings?: Binding[];
+  /**
    * Who handed the authority on: the principal, or the previous actor.
    */
   delegator: string;
@@ -584,6 +597,33 @@ export interface Delegated {
    */
   revocation_ids: string[];
   type: "delegated";
+}
+/**
+ * A principal's binding of an authority-bearing argument to exact values (§5.5): within the
+ * grant it narrows, the argument carries the principal's authority whatever its label says, when
+ * its value is one of these. Values are references: `sha256:` and the lowercase hex SHA-256 of the
+ * value's RFC 8785 canonical JSON.
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "Binding".
+ */
+export interface Binding {
+  /**
+   * `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+   */
+  action: string;
+  /**
+   * The argument it binds, e.g. `to`.
+   */
+  argument: string;
+  /**
+   * A node identifier, or a prefix followed by `*`, as in a grant.
+   */
+  resource: string;
+  /**
+   * References to the values it binds the argument to.
+   */
+  values: string[];
 }
 /**
  * One grant of delegated authority (§5.5): an action and the resources it covers.
@@ -757,6 +797,72 @@ export interface SinkProfile {
    * The sink's node.
    */
   sink: string;
+  /**
+   * Types under which an untrusted authority-bearing argument is endorsed for this sink, by
+   * argument name (§5.3). The kernel checks the argument's value against its type itself.
+   */
+  types?: {
+    [k: string]: ValueType;
+  };
+}
+/**
+ * `true` or `false`.
+ */
+export interface BooleanType {
+  type: "boolean";
+}
+/**
+ * One of the listed values: strings (at most 256 bytes each), numbers, booleans or `null`;
+ * at most 256 of them. Equal means equal canonical JSON.
+ */
+export interface OneOfType {
+  type: "one_of";
+  /**
+   * The values.
+   */
+  values: unknown[];
+}
+/**
+ * A whole number from `minimum` to `maximum`, written without a fraction or exponent, and
+ * within ±2^53 so that it is exact.
+ */
+export interface IntegerType {
+  /**
+   * The greatest value accepted.
+   */
+  maximum: number;
+  /**
+   * The least value accepted.
+   */
+  minimum: number;
+  type: "integer";
+}
+/**
+ * A calendar date, `YYYY-MM-DD`.
+ */
+export interface DateType {
+  type: "date";
+}
+/**
+ * A Semantic Versioning 2.0.0 version, at most 64 bytes.
+ */
+export interface SemverType {
+  type: "semver";
+}
+/**
+ * A string the whole of which matches `pattern` (anchored with `^` and `$`), at most
+ * `max_length` (at most 128) bytes.
+ */
+export interface PatternType {
+  /**
+   * The longest string accepted, in bytes.
+   */
+  max_length: number;
+  /**
+   * A regular expression, as the Rust `regex` crate reads it.
+   */
+  pattern: string;
+  type: "pattern";
 }
 /**
  * Record that labeled data flowed along an edge (§2.2).
@@ -815,10 +921,18 @@ export interface GateRequest {
  * via the `definition` "Argument".
  */
 export interface Argument {
+  /**
+   * The value itself, as JSON, when the adapter has it. The kernel derives the reference from
+   * it (and refuses a `value` that disagrees), checks it against the sink's type, and never
+   * records it.
+   */
+  data?: {
+    [k: string]: unknown;
+  };
   label: Label;
   /**
-   * Reference to the argument's value, such as `sha256:…` over its canonical form.
-   * Endorsements bind to this reference (§5.3).
+   * Reference to the argument's value: `sha256:` and the lowercase hex SHA-256 of its RFC 8785
+   * canonical JSON. Endorsements and bindings bind to this reference (§5.3, §5.5).
    */
   value?: string | null;
 }
@@ -1040,6 +1154,11 @@ export interface MintDelegationOp {
    */
   actor: string;
   /**
+   * Authority-bearing arguments the principal binds to exact values, within the grants
+   * (§5.5). Only the principal binds: a later hop cannot add a binding.
+   */
+  bindings?: BindingRequest[];
+  /**
    * What the agent may do; at least one grant.
    */
   grants: Grant[];
@@ -1056,6 +1175,31 @@ export interface MintDelegationOp {
    * How long the delegation lasts, in milliseconds.
    */
   ttl_ms: number;
+}
+/**
+ * A binding as a principal asks for it (§5.5): the values themselves, which the kernel turns into
+ * references.
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "BindingRequest".
+ */
+export interface BindingRequest {
+  /**
+   * `call_tool`, `request_credential`, `mint_credential`, or `*` for all three.
+   */
+  action: string;
+  /**
+   * The argument it binds.
+   */
+  argument: string;
+  /**
+   * A node identifier, or a prefix followed by `*`, as in a grant.
+   */
+  resource: string;
+  /**
+   * The values, as JSON; at least one.
+   */
+  values: unknown[];
 }
 /**
  * Hand the authority a delegation token carries on to another agent, optionally narrowing it
@@ -1353,6 +1497,10 @@ export interface DelegationFacts {
    * The current actor, the only one whose authority a decision uses.
    */
   actor: string;
+  /**
+   * The principal's bindings that the remaining grants still cover.
+   */
+  bindings?: Binding[];
   /**
    * Every actor, from the one the principal delegated to through the current one.
    *

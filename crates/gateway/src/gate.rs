@@ -153,6 +153,7 @@ impl Catalog {
                 refined: entry.is_some_and(|tool| tool.refined),
                 accepts: entry.map_or(server.accepts, |tool| tool.accepts),
                 escalate: entry.is_some_and(|tool| tool.escalate),
+                types: entry.map(|tool| tool.types.clone()).unwrap_or_default(),
             });
         }
         let server = self.servers.get(node.0.strip_prefix("mcp://")?)?;
@@ -163,6 +164,7 @@ impl Catalog {
             refined: false,
             accepts: server.accepts,
             escalate: false,
+            types: Default::default(),
         })
     }
 
@@ -435,11 +437,10 @@ impl Gate {
                 } else {
                     Confidentiality::Secret
                 };
+                // The kernel derives the value's reference from it, and checks its type.
                 let argument = Argument {
-                    value: Some(format!(
-                        "sha256:{}",
-                        sanitaire_kernel::evidence::sha256_hex(text.as_bytes())
-                    )),
+                    value: None,
+                    data: Some(value.clone()),
                     label: Label {
                         integrity: if untrusted {
                             Integrity::Untrusted
@@ -1127,10 +1128,8 @@ pub fn metadata_argument(meta: &Value) -> Argument {
     let text = meta.to_string();
     let scanned = &text[..floor_char_boundary(&text, SCAN_LIMIT)];
     Argument {
-        value: Some(format!(
-            "sha256:{}",
-            sanitaire_kernel::evidence::sha256_hex(text.as_bytes())
-        )),
+        value: None,
+        data: Some(meta.clone()),
         label: Label {
             confidentiality: if sanitaire_scan::secrets::find(scanned).is_empty() {
                 Confidentiality::Public
@@ -1148,8 +1147,10 @@ pub fn metadata_argument(meta: &Value) -> Argument {
 pub fn combine(a: Argument, b: Argument) -> Argument {
     let mut origins = a.label.origins;
     origins.extend(b.label.origins);
+    // Two values under one name have no one reference: neither can be typed or bound.
     Argument {
-        value: a.value.or(b.value),
+        value: None,
+        data: None,
         label: Label {
             integrity: if a.label.integrity == Integrity::Untrusted
                 || b.label.integrity == Integrity::Untrusted
