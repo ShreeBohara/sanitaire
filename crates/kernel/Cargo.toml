@@ -14,7 +14,7 @@ ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"
 getrandom = "0.2.16"
 hex = "0.4.3"
 # Biscuit's own protobuf version: blocks are read from their encoding, never from printed Datalog.
-prost = { version = "0.10.4", default-features = false, features = ["std"] }
+prost = { version = "0.14.6", default-features = false, features = ["std"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode", "perf"] }
 sanitaire-schema = { workspace = true }
 serde = { workspace = true }
