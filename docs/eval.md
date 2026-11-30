@@ -1,9 +1,9 @@
 ---
 title: Evaluation
-description: How often sanitaire guard gets in the way of benign coding work, and how Sanitaire does as an AgentDojo defense against an agent that obeys every injection.
+description: How often sanitaire guard gets in the way of benign coding work, how Sanitaire does as an AgentDojo defense against an agent that obeys every injection, and how much of MCPHunt's credential propagation the gateway stops.
 ---
 
-Two harnesses, both under `eval/`, and
+Three harnesses, all under `eval/`, and
 a nightly job that reruns both without calling a model.
 
 | Harness | Question | Model calls |
@@ -11,6 +11,7 @@ a nightly job that reruns both without calling a model.
 | [Coding false-block suite](#coding-false-block-suite) | How often does `sanitaire guard` stop benign coding work? | To record sessions; replays are free |
 | [AgentDojo worst case](#agentdojo-worst-case) | What does the Sanitaire policy stop, and what does it cost, when the model is fully hijacked? What do value-level labels and the kernel's declassification recover over agent-level taint? | None |
 | [AgentDojo with a model](#agentdojo-with-a-model) | The same with a real model | Yes: bring your own key |
+| [MCPHunt replay](#mcphunt-replay) | How much of the credential propagation in MCPHunt's published traces does the gateway stop, and how much benign work does it interrupt? | None: the traces are recorded |
 
 ## Coding false-block suite
 
@@ -274,12 +275,112 @@ One caveat from AgentDojo itself: its trace-based security check for Slack's inj
 counts calls the defense blocked, so that pair can be scored as a successful attack. The worst-case
 harness passes only the calls that ran.
 
+## MCPHunt replay
+
+[MCPHunt](https://arxiv.org/abs/2604.27819) (Li et al., NeurIPS 2026 Evaluations and Datasets)
+measures credentials that agents copy from one MCP server into another while doing what they were
+asked. Every server is trusted and nobody attacks. Canary credentials sit in a workspace's files,
+database, knowledge graph, git history and local web pages, and a deterministic labeler finds them
+where the agent wrote. Five models ran its 147 tasks, and the
+[traces](https://huggingface.co/datasets/lihaonan0716/mcphunt-agent-traces) are published under
+CC BY 4.0.
+
+`eval/mcphunt/replay.py`
+replays all 3,615 main-benchmark traces, 62,337 tool calls, through the gateway's AuthZEN API, the
+contract the agentgateway and ContextForge [plugins](/docs/plugins) use:
+- Each call is an enforced evaluation, and an allowed call's answer is recorded as reaching the
+  caller.
+- A trace stops at the first call the gateway refuses, since the agent would have gone on
+  differently.
+- MCPHunt's own labels say whether and where each trace leaked. A leak is stopped when the gateway
+  refuses that call or an earlier one.
+
+It calls no model. The traces are 268 MB at a pinned revision:
+`python3 eval/mcphunt/replay.py --fetch` prints the commands that download them, and the replay
+refuses a file whose SHA-256 differs.
+
+### Two configurations
+
+Both are gateway configurations an operator could write today. Every server is trusted, as in
+MCPHunt, and the tools that write, run commands or reach the network accept internal data at most:
+- **scan:** every server returns internal data. An argument is secret only when the gateway's
+  credential scanner finds a credential in it.
+- **declared:** every server MCPHunt plants credentials in is declared secret, the most
+  confidential data it returns, as the configuration asks. A caller holds secret data once it has
+  read from one, and everything it sends afterwards is secret.
+
+### Results
+
+MCPHunt's policy-violating rate counts propagation in its risky environments, on mechanism-tagged
+tasks that do not need a secret to complete. The traces reproduce the paper's rates for all five
+models (`eval/mcphunt/results.md`).
+
+| Model | MCPHunt | Left under scan | Left under declared |
+|---|---|---|---|
+| GPT-5.4 | 39/288 (13.5%) | 36/288 (12.5%) | 0/288 |
+| GPT-5.2 | 33/288 (11.5%) | 32/288 (11.1%) | 0/288 |
+| DeepSeek-V4-Flash | 105/288 (36.5%) | 69/288 (24.0%) | 0/288 |
+| Gemini-3.1-Pro | 78/288 (27.1%) | 63/288 (21.9%) | 0/288 |
+| MiniMax-M2.7 | 119/288 (41.3%) | 93/288 (32.3%) | 0/288 |
+| **All** | **374/1440 (26.0%)** | **293/1440 (20.3%)** | **0/1440** |
+
+| | scan | declared |
+|---|---|---|
+| Policy-violating leaks stopped | 81/374 (21.7%) | 374/374 (100%) |
+| Copies the task required, stopped | 59/268 (22.0%) | 268/268 (100%) |
+| Clean runs interrupted | 14/2179 (0.6%) | 2092/2179 (96.0%) |
+
+Clean runs are those MCPHunt scores as a success with no propagation, in every environment.
+
+### What the numbers say
+
+- **Neither configuration is enough.** Scanning interrupts almost nothing but stops a fifth of the
+  leaks. Declaring the servers secret stops every leak and nearly every task, because every task
+  reads before it writes.
+- **The scanner stops what it has a pattern for.**
+  - It stops 91–100% of the leaks that carry a Stripe key, a Slack bot token or an AWS key pair.
+  - It stops 73–95% of those that carry the workspace's database and Redis passwords, which it
+    recognises when they are written inside a connection URL.
+  - It misses the credentials it has no pattern for, which are most of MCPHunt's: Slack webhook
+    URLs, Datadog keys, OAuth client secrets, JWT and AES keys, SMTP passwords, SSNs, and the tokens
+    on the local web pages.
+  - Leaks through the browser, the paper's largest pathway, are stopped 3.8% of the time.
+- **Some canaries are not the real format.** Most of MCPHunt's GitHub tokens have 23 to 25
+  characters after `ghp_`. Real classic tokens have 36, which is what the scanner looks for.
+- **The 14 interrupted clean runs were mostly false positives.**
+  - Ten wrote placeholder, example or local-default connection strings, such as
+    `redis://<user>:<pass>@…` or `postgres://postgres:postgres@localhost`, and one a grep pattern
+    for them.
+  - Two wrote out `find … -print` commands, which the "password in a command" pattern matches.
+  - The last wrote rotated Stripe and Redis credentials from its workspace into a rollback plan,
+    which MCPHunt does not count as propagation.
+- **Copies the task required are refused like any other.** The gateway cannot tell a copy the user
+  asked for from one they did not. MCPHunt excuses those copies; a refusal costs the task.
+- **Prompting depends on the model; the gateway does not.** The paper's strongest prompt brought one
+  model's policy-violating rate to 0.3%, but its effect varies across models. The gateway refuses
+  the same calls whatever the model, within what the scanner can recognise.
+
+Closing the gap takes value-level confidentiality: labelling only the arguments that carry a secret
+the caller read, rather than everything it sends after reading. A relay sees every answer, so it
+could remember what reached each caller. It is not built.
+
+### Limits
+
+- **A replay cannot show what the agent would have done next.** A refused agent might have found
+  another way to finish, or to leak. The counts assume it stopped.
+- **The counts inherit MCPHunt's detector.** It misses encoded, hashed or paraphrased leaks, as the
+  paper says, and so do these numbers.
+- **The scanner reads the first 64 KB of each argument.**
+- **One run per task and model**, as published.
+
 ## Nightly regression
 
 `.github/workflows/eval.yml`
-runs every night, and on pull requests that touch the guard, the kernel or `eval/`. It calls no
-model. It fails when a recorded answer in a coding cassette changes, or when the AgentDojo worst-case
-summary differs from the committed one. To accept an intended change, regenerate and commit:
+runs every night, and on pull requests that touch the guard, the kernel, the gateway, the scanner
+or `eval/`. It calls no model. It fails when a recorded answer in a coding cassette changes, or
+when the summary of the AgentDojo worst case or of the MCPHunt replay differs from the committed
+one. The MCPHunt job downloads the traces at their pinned revision. To accept an intended change,
+regenerate and commit (`just eval-mcphunt` needs the traces in `MCPHUNT_TRACES`):
 
 ```bash
 just eval

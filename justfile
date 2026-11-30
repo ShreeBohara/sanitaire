@@ -109,8 +109,15 @@ eval-agentdojo:
     uv run --with agentdojo==0.1.35 --with pytest pytest -q -p no:cacheprovider eval/agentdojo
     uv run --with agentdojo==0.1.35 python eval/agentdojo/worst_case.py
 
+# MCPHunt's published traces replayed through the gateway (no model). Needs the traces in
+# $MCPHUNT_TRACES: `python3 eval/mcphunt/replay.py --fetch` prints the download commands
+eval-mcphunt:
+    cargo build --release --locked -p sanitaire-cli
+    uv run --no-project --with cryptography --with pytest pytest -q -p no:cacheprovider eval/mcphunt
+    uv run --no-project --with cryptography python eval/mcphunt/replay.py
+
 # Every evaluation that needs no model
-eval: eval-coding eval-agentdojo
+eval: eval-coding eval-agentdojo eval-mcphunt
 
 # Replay Clinejection, PocketOS and the GitHub and Supabase MCP leaks in containers, with and
 # without the guard (needs Docker; no network, no model)
