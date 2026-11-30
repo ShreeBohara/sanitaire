@@ -99,7 +99,7 @@ def config(side: str, port: int, bundle: Path) -> str:
         f'id = "{GATEWAY}"',
         f'listen = "127.0.0.1:{port}"',
         f'[trust_domains."{DOMAIN}"]',
-        f'jwt_bundle = "{bundle}"',
+        f"jwt_bundle = '{bundle}'",
         "[authzen]",
         f'clients = ["{HARNESS}"]',
         "[authzen.subjects]",

@@ -161,14 +161,29 @@ plugins:
 - **Delegation tokens** are not passed through, so callers behind these gateways get
   [typed arguments](/docs/gateway#typed-arguments) (the Sanitaire gateway types the arguments they
   send), but not the values a principal binds in a delegation.
-- **Not yet checked live.** Both integrations are tested against a real Sanitaire gateway: the
-  adapter with a client that sends ExtMcp exactly as agentgateway v1.7.0's proto defines it, and the
-  plugin against cpex's classes (a stand-in that mirrors them where cpex is not installed). Neither
-  has run inside the real agentgateway or ContextForge yet.
+- **ContextForge is not yet checked live.** The agentgateway processor has run inside a real
+  agentgateway (below). The ContextForge plugin is tested against cpex's classes, with a stand-in
+  that mirrors them where cpex is not installed, but has not yet run inside a real ContextForge.
 
 ## Testing it
 
 ```bash
 cargo test -p sanitaire-agentgateway
 just test-contextforge
+```
+
+`eval/plugins/agentgateway_live.py`
+runs the processor inside a real agentgateway, configured as above, with JWT authentication, in
+front of an untrusted web server and a trusted mail server. It passed against agentgateway 1.7.0
+on 2026-11-29:
+- agentgateway accepted the configuration;
+- a clean caller's email was sent;
+- reading the untrusted page was allowed;
+- the exposed caller's next email came back as a tool error carrying Sanitaire's explanation, and
+  so did every later one;
+- the Sanitaire gateway reported the caller infected;
+- a call without a valid token never reached a tool.
+
+```bash
+AGENTGATEWAY_BIN=/path/to/agentgateway just live-agentgateway
 ```

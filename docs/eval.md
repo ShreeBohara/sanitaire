@@ -379,7 +379,8 @@ could remember what reached each caller. It is not built.
 runs every night, and on pull requests that touch the guard, the kernel, the gateway, the scanner
 or `eval/`. It calls no model. It fails when a recorded answer in a coding cassette changes, or
 when the summary of the AgentDojo worst case or of the MCPHunt replay differs from the committed
-one. The MCPHunt job downloads the traces at their pinned revision. To accept an intended change,
+one. The MCPHunt job runs nightly and on demand, not on pull requests, since it downloads the
+traces at their pinned revision. To accept an intended change,
 regenerate and commit (`just eval-mcphunt` needs the traces in `MCPHUNT_TRACES`):
 
 ```bash
