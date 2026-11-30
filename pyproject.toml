@@ -7,10 +7,10 @@ default-groups = ["dev"]
 
 [dependency-groups]
 dev = [
-  "datamodel-code-generator>=0.28",
+  "datamodel-code-generator>=0.100.0",
   "jsonschema>=4.23",
   "pytest>=8.3",
-  "ruff>=0.9",
+  "ruff>=0.17.6",
 ]
 
 [tool.ruff]
