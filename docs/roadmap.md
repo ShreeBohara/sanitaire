@@ -130,7 +130,11 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   609 attacks, each sent to someone the user named. Value-level labels in the adapter recover 10
   more, 8 of them by trusting ids from untrusted results, for 24 more attacks
   ([evaluation](/docs/eval#the-utility-delta-against-agent-level-taint))
-- [ ] Measured on MCPHunt
+- [x] Measured on MCPHunt: its 3,615 published traces replayed through the gateway's AuthZEN API.
+  The credential scanner cuts policy-violating propagation from 26.0% to 20.3%, interrupting 0.6%
+  of clean runs; declaring the servers secret stops all of it but interrupts 96% of clean runs.
+  Value-level confidentiality would close the gap and is not built
+  ([evaluation](/docs/eval#mcphunt-replay))
 
 ## How we measure progress
 

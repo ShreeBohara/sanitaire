@@ -1,7 +1,8 @@
 # Nightly evaluation, with no model calls: replays the coding suite's recorded sessions through
-# the guard and fails if any answer changed, reruns the AgentDojo worst case and fails if its
-# summary differs from the committed one, and replays four incidents in containers with and
-# without the guard. Regenerate the results with `just eval` and `just replays` and commit them.
+# the guard and fails if any answer changed, reruns the AgentDojo worst case and the MCPHunt
+# replay and fails if their summaries differ from the committed ones, and replays four incidents
+# in containers with and without the guard. Regenerate the results with `just eval` and
+# `just replays` and commit them.
 #
 # Hardening follows ci.yml: actions pinned to commit SHAs, a read-only token, no persisted
 # credentials, and caches saved only from main.
@@ -16,6 +17,8 @@ on:
       - "eval/**"
       - "crates/guard/**"
       - "crates/kernel/**"
+      - "crates/gateway/**"
+      - "crates/scan/**"
       - ".github/workflows/eval.yml"
 
 permissions: {}
@@ -62,6 +65,39 @@ jobs:
         run: uv run --with agentdojo==0.1.35 --with pytest pytest -q -p no:cacheprovider eval/agentdojo
       - name: AgentDojo worst case
         run: uv run --with agentdojo==0.1.35 python eval/agentdojo/worst_case.py --check
+
+  mcphunt:
+    name: MCPHunt replay through the gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the gateway
+        run: cargo build --release --locked -p sanitaire-cli
+      # 268 MB at a pinned revision; the replay refuses files whose SHA-256 differs.
+      - name: Download MCPHunt's traces
+        run: python3 eval/mcphunt/replay.py --fetch --traces "$RUNNER_TEMP/mcphunt" | bash -e
+      - name: Test the replay harness
+        run: uv run --no-project --with cryptography --with pytest pytest -q -p no:cacheprovider eval/mcphunt
+      - name: MCPHunt replay
+        run: uv run --no-project --with cryptography python eval/mcphunt/replay.py --traces "$RUNNER_TEMP/mcphunt" --check
 
   replays:
     name: Incident replays in containers

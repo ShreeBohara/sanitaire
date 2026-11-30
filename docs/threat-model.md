@@ -240,6 +240,7 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 | Over-tainting reduces utility | Measured against topology and mitigated by refined mode, endorsement and epidemiological targeting (Phase 9) |
 | Hooks that silently fail open in some frameworks | Each adapter documents whether it can enforce; observe-only seams are flagged |
 | Approval fatigue | Approvals are rare and hash-bound, but humans still approve the wrong thing |
+| A trusted agent copying a secret without a recognisable format into a sink that does not accept secrets | Measured on MCPHunt's traces: the gateway's credential scanner stops a fifth of policy-violating leaks; declaring servers secret stops all of them and nearly every task ([evaluation](/docs/eval#mcphunt-replay)). Value-level confidentiality is not built |
 
 ## 9. Change log
 
@@ -264,3 +265,4 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 - v0.1.18 (2026-11-25): AT10, typed declassification and value-level authority binding (ADR-0021).
 - v0.1.19 (2026-11-25): from automated review: AT10 (c), only integers within ±2^53 written as integers count as exact; a fraction or exponent could stand for a decimal its double does not equal.
 - v0.1.20 (2026-11-25): AT10 (j), steering to bound values, measured on AgentDojo; (k), a list is bound only when every element is.
+- v0.1.21 (2026-11-29): residual risk of secrets the scanner cannot recognise, measured on MCPHunt.
