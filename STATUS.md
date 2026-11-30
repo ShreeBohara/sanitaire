@@ -1,0 +1,162 @@
+# Sanitaire: status and plan
+
+The single source of truth for where the project stands and where it is going. Whoever picks up the
+work, any agent or any person, starts here, then reads `AGENTS.md` for how to work in this
+repository. Update this file at the end of every working session.
+
+**Last updated:** 2026-11-29, paused for a handoff at the end of Phase 4's measurement work.
+
+## What Sanitaire is
+
+Containment for AI agent swarms:
+- **Provenance.** A Rust kernel tracks where every piece of data an agent touches came from, as
+  labels over a contact graph.
+- **Decisions.** At every tool call it decides whether the action may happen, with Cedar policies
+  refined per argument.
+- **Containment.** It quarantines compromised agents, revokes the credentials they hold, and
+  proves the revocation worked.
+
+Around the kernel sit a guard for Claude Code, an MCP gateway and launcher, a credential broker,
+delegation tokens, plugins for agentgateway and ContextForge, Python and Node bindings, and
+evaluations.
+
+The bar is a flagship open-source project: built carefully, with every claim measured and reported
+honestly, the unflattering numbers included.
+
+## Where it stands
+
+| # | Phase | Status |
+|---|---|---|
+| 1 | Foundations: semantics, TLA+ model, threat model, ADRs, monorepo | Done |
+| 2 | Provenance kernel and its bindings | Done, except the WebAssembly build and publishing |
+| 3 | Coding agents and CI: `sanitaire scan`, `sanitaire guard`, the TUI, incident replays, evaluations | Built; release work remains |
+| 4 | Authority plane: launcher, gateway, plugins, broker, delegation, revocation, declassification | Nearly done |
+| 5–10 | Containment, adapters everywhere, control plane, Observatory UI, Arena, hardening | Planned |
+
+The detailed checklist is `docs/roadmap.md`. Design decisions are in `docs/adr/` (21 ADRs), the
+formal semantics in `specs/semantics/semantics-v0.1.md`, and the threat model in
+`docs/threat-model.md`.
+
+Measured so far (details in `docs/eval.md`):
+- **Benign coding:** the guard interrupted 2 of 50 recorded Claude Code tasks, both by design.
+- **AgentDojo,** against an agent that obeys every injection: attack success fell from 99.5% to
+  3.3–7.7%. The kernel's bindings recover 8 of the 51 tasks agent-level taint loses, for 3 more
+  successful attacks in 609.
+- **MCPHunt's** 3,615 published traces through the gateway: credential scanning cuts
+  policy-violating propagation from 26.0% to 20.3%, interrupting 0.6% of clean runs.
+- **agentgateway 1.7.0:** the ExtMcp processor passes a live end-to-end check
+  (`just live-agentgateway`).
+
+The repository is public at https://github.com/ShreeBohara/sanitaire (since 2026-11-29).
+
+## Paused work: pick up here
+
+Paused on 2026-11-29. The owner approved all three.
+
+1. **ContextForge live check (half done).** ContextForge 1.1.2 and cpex 0.1.4 are installed in a
+   virtual environment outside the repository. Remaining:
+   - install `python/contextforge` into that environment;
+   - serve the two MCP servers in `eval/plugins/servers/` over HTTP and register them as
+     ContextForge gateways;
+   - put their gateway ids in the plugin's `gateways` setting and enable plugins (`PLUGINS_ENABLED`,
+     `PLUGIN_CONFIG_FILE`);
+   - repeat the checks of `eval/plugins/agentgateway_live.py` through ContextForge's MCP endpoint,
+     and save the result as `eval/plugins/contextforge_live.py`.
+2. **Value-level confidentiality.** MCPHunt shows the gap. Scanning catches only credentials with a
+   known format; declaring servers secret blocks nearly every task.
+   - Design how the gateway labels only the arguments that carry a secret the caller read. ADR
+     first.
+   - Target: fewer than 20.3% policy-violating, with at most 1% of clean runs interrupted.
+   - Don't tune to MCPHunt's canaries; keep a held-out check.
+3. **Git credential helper** behind the MCP launcher (roadmap, Phase 4). It must reach a process
+   outside the agent's sandbox.
+
+## Short-term plan
+
+A suggested order; decide again with fresh information.
+- **CI green on all three operating systems.** The first GitHub run passed everywhere except Rust on
+  Windows. Its cause, paths in TOML double-quoted strings, is fixed in the commit that adds this
+  file. Suites after the failing one never ran on Windows, so check the next run.
+- **Triage Dependabot's first ten pull requests.** Don't merge `prost` 0.10 → 0.14 (#7, #8): 0.10
+  matches `biscuit-auth`'s. Most of the others are routine.
+- **Finish the paused work** above.
+- **Start the UI track** (below): choose the first deliverable and build it.
+- **First public release** (Phase 3): release binaries, the GitHub Action, the pre-commit hook,
+  one-command install.
+
+These need the owner:
+- Allow GitHub Actions to create pull requests (Settings → Actions → General), or release-please
+  keeps failing.
+- Reserve the package names on PyPI, npm and crates.io, and set up trusted publishing.
+- A Cloudflare account for the docs site.
+- An API key and a budget for real-model AgentDojo runs.
+- Accounts for the AWS STS and 1Password backends.
+
+## Long-term plan
+
+The phases after 4 (detail in `docs/roadmap.md`):
+- **5. Containment and recovery:**
+  - a SEIQR controller, tracing and minimum-cost cuts;
+  - actuators: sandboxes, egress, identity providers;
+  - write-time labels for memory, and release criteria.
+- **6. Everywhere:** ten framework adapters, an A2A provenance extension, a portable label spec,
+  OpenTelemetry.
+- **7. Control plane and evidence:** `sanitaire serve`, Merkle proofs, OCSF and Agent BOM exports,
+  self-hosting.
+- **8. Observatory (v1.0):** a real-time web UI, and a zero-cost in-browser playground.
+- **9. Arena and research:** an open containment benchmark, adaptive attackers, a preprint.
+- **10. Radar, hardening, ecosystem (v2.0):** learned triage that can only tighten, SLSA L3, a
+  conformance suite.
+
+The scoreboard is containment, not attack-success rates alone: time to containment, collateral
+quarantine, revocation completeness and recovery fidelity.
+
+## UI: a first-class track
+
+The owner wants the UI clean, fast, efficient and modern, not an afterthought to the backend.
+- **Today:** a docs site (`ts/docs`: Next.js 16, Fumadocs, Tailwind 4) with a bare landing page,
+  and a terminal UI (`crates/tui`, ratatui).
+- **Planned:** the web Observatory, in Phase 8. Consider pulling part of it forward.
+
+Candidates for a first deliverable, to weigh rather than follow:
+- A local web console over the gateway's existing APIs: agents and their compartments, the contact
+  graph, decisions with their reasons, held approvals, the evidence log and receipts.
+- A landing page and docs that show the product working instead of describing it.
+- The in-browser playground. It's blocked on the WebAssembly build, so look for another way.
+
+Set a budget before choosing tools: for example, a first load under a second, a 10,000-node graph
+at 60 fps, keyboard-first, accessible, light and dark themes, zero-cost hosting. Survey the current
+options (frameworks, graph and WebGL renderers, component libraries), and record the choice in an
+ADR.
+
+## How to decide
+
+This plan is a starting point, not orders. Before each milestone:
+1. Read the relevant spec, ADRs and docs.
+2. Look for something better: newer specs (MCP, AuthZEN, SPIFFE, OAuth), papers, tools,
+   repositories, competing projects.
+3. Write down the options and choose what is best for the project. Record design decisions in an
+   ADR.
+4. Measure the result and report it honestly.
+
+Then update this file.
+
+## Data and tools outside the repository
+
+Never committed; ask the owner before any new download or paid API call.
+- **MCPHunt traces:** 268 MB, Hugging Face `lihaonan0716/mcphunt-agent-traces` at revision
+  `8f05fed6`. `python3 eval/mcphunt/replay.py --fetch` prints the download commands.
+- **agentgateway 1.7.0:** `gh release download v1.7.0 -R agentgateway/agentgateway`.
+- **ContextForge 1.1.2 and cpex 0.1.4:** from PyPI, in a virtual environment of their own.
+
+## Session log
+
+- **2026-11-29:**
+  - MCPHunt replay.
+  - Repository published: history rewritten to a no-reply author address, every commit signed.
+  - agentgateway live check, and the handoff files.
+  - Paused before the ContextForge live check, value-level confidentiality and the git credential
+    helper.
+- **2026-11-25:** gateway plugins, typed declassification and value binding, and the AgentDojo
+  utility delta.
+- **Earlier:** Phases 1–3 and the rest of Phase 4 (see `git log` and `docs/roadmap.md`).

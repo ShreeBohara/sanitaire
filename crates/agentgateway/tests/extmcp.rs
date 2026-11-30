@@ -61,7 +61,7 @@ id = "{GATEWAY}"
 listen = "127.0.0.1:0"
 
 [trust_domains."{DOMAIN}"]
-jwt_bundle = "{bundle}"
+jwt_bundle = '{bundle}'
 
 [authzen]
 clients = ["{ADAPTER}"]
@@ -149,7 +149,7 @@ async fn start_adapter(gateway_url: &str, token_file: &Path, servers: &str) -> R
 listen = "127.0.0.1:9001"
 [sanitaire]
 url = "{gateway_url}"
-token_file = "{token}"
+token_file = '{token}'
 {servers}
 "#,
         token = token_file.display(),

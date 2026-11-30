@@ -107,7 +107,7 @@ id = "{gateway}"
 listen = "127.0.0.1:{port}"
 
 [trust_domains."{domain}"]
-jwt_bundle = "{bundle}"
+jwt_bundle = '{bundle}'
 
 [authzen]
 clients = ["{pep}"]

@@ -116,6 +116,11 @@ eval-mcphunt:
     uv run --no-project --with cryptography --with pytest pytest -q -p no:cacheprovider eval/mcphunt
     uv run --no-project --with cryptography python eval/mcphunt/replay.py
 
+# Sanitaire's ExtMcp processor inside a real agentgateway (needs AGENTGATEWAY_BIN; see the script)
+live-agentgateway:
+    cargo build --release --locked -p sanitaire-cli
+    uv run --no-project --with mcp==2.3.0 --with cryptography python eval/plugins/agentgateway_live.py
+
 # Every evaluation that needs no model
 eval: eval-coding eval-agentdojo eval-mcphunt
 

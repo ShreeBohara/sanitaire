@@ -98,7 +98,7 @@ pub(crate) fn run(command: GatewayCommand) -> Result<()> {
                     .map_err(anyhow::Error::msg)?
             );
             eprintln!(
-                "sanitaire gateway: trust it with\n  [trust_domains.\"{}\"]\n  jwt_bundle = \"{}\"",
+                "sanitaire gateway: trust it with\n  [trust_domains.\"{}\"]\n  jwt_bundle = '{}'",
                 parsed.trust_domain,
                 issuer.bundle().display()
             );

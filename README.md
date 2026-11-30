@@ -99,6 +99,9 @@ just fuzz policies 60   # fuzz a target (needs a nightly toolchain and cargo-fuz
 just ci           # everything CI runs
 ```
 
+Picking up the work? [`STATUS.md`](STATUS.md) says where the project stands and what comes next, and
+[`AGENTS.md`](AGENTS.md) says how to work here, for people and coding agents alike.
+
 ## Origin
 
 Sanitaire began as **CORDON**, built in one day at AGI House's Agent Identity Build Day (June 2026):

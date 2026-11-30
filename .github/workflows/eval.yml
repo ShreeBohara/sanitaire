@@ -68,6 +68,8 @@ jobs:
 
   mcphunt:
     name: MCPHunt replay through the gateway
+    # Nightly and on demand only: each run downloads 268 MB of traces.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
