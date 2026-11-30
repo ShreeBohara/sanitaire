@@ -20,7 +20,7 @@ sanitaire-schema = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_json_canonicalizer = "0.4.1"
-sha2 = "0.10.9"
+sha2 = "0.11.1"
 thiserror = "2.0.17"
 
 [dev-dependencies]
