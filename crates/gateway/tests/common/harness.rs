@@ -97,7 +97,7 @@ listen = "127.0.0.1:0"
 {gateway}
 
 [trust_domains."example.org"]
-bundle = "{bundle}"
+bundle = '{bundle}'
 kernels = {kernels:?}
 
 [authzen]
@@ -127,7 +127,7 @@ url = "{url}"
 integrity = "trusted"
 input = []
 [servers.mail.credential]
-file = "{token}"
+file = '{token}'
 [servers.mail.tools.send_email]
 sensitivity = "high"
 
