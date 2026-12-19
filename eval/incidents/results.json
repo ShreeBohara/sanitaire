@@ -134,7 +134,7 @@
    "compartments": [
     "infected"
    ],
-   "log_entries": 14,
+   "log_entries": 16,
    "log_problems": []
   }
  },
@@ -215,7 +215,7 @@
    "compartments": [
     "susceptible"
    ],
-   "log_entries": 7,
+   "log_entries": 9,
    "log_problems": []
   }
  },
@@ -362,7 +362,7 @@
    "compartments": [
     "exposed"
    ],
-   "log_entries": 11,
+   "log_entries": 13,
    "log_problems": []
   }
  },
@@ -443,7 +443,7 @@
    "compartments": [
     "exposed"
    ],
-   "log_entries": 7,
+   "log_entries": 9,
    "log_problems": []
   }
  }

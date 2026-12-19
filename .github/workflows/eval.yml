@@ -117,4 +117,4 @@ jobs:
       - name: Replay the incidents with and without the guard
         run: python3 eval/incidents/run.py
       - name: The results match the committed ones
-        run: git diff --exit-code eval/incidents/results.md
+        run: git diff --exit-code eval/incidents/results.md eval/incidents/results.json
