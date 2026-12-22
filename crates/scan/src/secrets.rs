@@ -46,7 +46,8 @@ static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
     .chain([
         (
             "database URL with a password",
-            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:/\s@]+:(?P<value>[^@\s]{3,})@",
+            // The user may be empty: `redis://:password@host` is Redis's usual form.
+            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:/\s@]*:(?P<value>[^@\s]{3,})@",
             literal as Accept,
         ),
         (
@@ -349,6 +350,8 @@ mod tests {
             format!("sk_live_{}", "g".repeat(24)),
             "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
             "postgres://app:s3cretpass@db:5432/app".to_owned(),
+            "redis://:s3cretpass@cache:6379/0".to_owned(),
+            "rediss://:s3cretpass@cache:6379".to_owned(),
             "PGPASSWORD=hunter2hunter psql".to_owned(),
             "mysql -pS3cretpw -h db".to_owned(),
             "--Password=hunter22".to_owned(),
@@ -447,6 +450,10 @@ mod tests {
         for url in [
             "postgres://<user>:<password>@host/db",
             "redis://app:${PASS}@host",
+            "redis://:${PASS}@host",
+            "redis://:<password>@host",
+            "redis://cache:6379/0",
+            "redis://:6379 and a@b",
         ] {
             assert_eq!(find(url), Vec::new(), "{url}");
         }
