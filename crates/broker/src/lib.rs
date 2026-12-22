@@ -116,8 +116,9 @@ impl std::fmt::Debug for Issued {
 pub struct CascadeReport {
     /// The session.
     pub session: String,
-    /// Credentials a probe newly saw dead, with their zombie windows in milliseconds.
-    pub verified: Vec<(String, u64)>,
+    /// Credentials a probe newly saw dead, with their zombie windows in milliseconds, if the clock
+    /// allowed measuring them.
+    pub verified: Vec<(String, Option<u64>)>,
     /// Those of `verified` first seen dead only after they had expired: nothing shows that the
     /// revocation itself worked.
     pub late: Vec<String>,
@@ -162,11 +163,20 @@ impl CascadeReport {
     pub fn clauses(&self, whose: &str, next: &str) -> Vec<String> {
         let mut parts = Vec::new();
         if !self.verified.is_empty() {
-            let slowest = self.verified.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
+            // One unmeasured window could be the slowest.
+            let windows: Option<Vec<u64>> = self.verified.iter().map(|(_, ms)| *ms).collect();
+            let slowest = windows.map_or_else(
+                || format!("how long after the request {}", receipt::UNMEASURED),
+                |windows| {
+                    format!(
+                        "slowest within {:.1} s of the request",
+                        windows.into_iter().max().unwrap_or(0) as f64 / 1000.0
+                    )
+                },
+            );
             parts.push(format!(
-                "revoked {} {whose}, and a probe showed each one dead (slowest within {:.1} s of the request)",
-                credentials(self.verified.len()),
-                slowest as f64 / 1000.0
+                "revoked {} {whose}, and a probe showed each one dead ({slowest})",
+                credentials(self.verified.len())
             ));
         }
         if !self.late.is_empty() {
@@ -938,7 +948,7 @@ impl Broker {
                     }
                     report
                         .verified
-                        .push((grant.node.clone(), grant.zombie_ms().unwrap_or(0)));
+                        .push((grant.node.clone(), grant.zombie_ms()));
                 }
                 self.persist(grant, &mut report);
             }

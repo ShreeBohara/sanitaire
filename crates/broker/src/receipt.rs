@@ -39,6 +39,9 @@ const FORMAT_V1: &str = "sanitaire.receipt/v1";
 pub const SHARING: &str = "a receipt holds the session's whole evidence log: file paths, hosts, \
 issue addresses and every decision. Check that before you share it";
 
+/// What to say of a time the clock did not measure.
+pub const UNMEASURED: &str = "cannot be measured: the clock was set back";
+
 /// A receipt with the log it rests on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,12 +148,16 @@ pub struct Revoked {
     pub requested_ms: u64,
     /// The probe that saw it dead, and what it saw, if any did.
     pub verified_by: Option<(String, String)>,
-    /// Milliseconds from the request to that probe.
+    /// Milliseconds from the request to that probe. `None` also if the log's clock did not measure
+    /// it, because the machine's was set back.
     pub zombie_ms: Option<u64>,
     /// How long after the request it may have worked, in milliseconds: until the first probe that
-    /// saw it dead or, if it only expired, until its expiry. `None` when nothing bounds it.
+    /// saw it dead or, if it only expired, until its expiry. `None` when nothing bounds or measures
+    /// it.
     pub window_ms: Option<u64>,
-    /// How long after the request a probe last saw it still working, in milliseconds.
+    /// Whether a probe after the request saw it still working.
+    pub seen_live: bool,
+    /// How long after the request the last such probe was, in milliseconds, if measured.
     pub seen_live_ms: Option<u64>,
     /// When its issuer said it expires, if the log says so.
     pub expires_ms: Option<u64>,
@@ -247,6 +254,7 @@ struct Requested {
 
 struct Proof {
     wall_ms: u64,
+    measured: bool,
     probe: String,
     observed: String,
     event: EventId,
@@ -291,9 +299,13 @@ struct Replay {
     requested: BTreeMap<String, Requested>,
     batches: Vec<Batch>,
     proofs: BTreeMap<String, Proof>,
-    seen_live: BTreeMap<String, (u64, u64)>,
+    /// The entry of the last probe that saw each working, its time, and whether that was measured.
+    seen_live: BTreeMap<String, (u64, u64, bool)>,
     expires: BTreeMap<String, u64>,
-    closed: BTreeMap<String, (u64, Unproven, String)>,
+    /// The entry that closed each without proof, how, why, and whether its time was measured.
+    closed: BTreeMap<String, (u64, Unproven, String, bool)>,
+    /// The time of the entry before, and whether the broker's own record was the first with it.
+    clock: (u64, bool),
     /// Probes by event: whether each verified, and of what.
     probes: BTreeMap<String, (bool, String)>,
 }
@@ -310,6 +322,17 @@ impl Replay {
     fn read(&mut self, entry: &LogEntry) {
         let event = &entry.event;
         let wall_ms = event.hlc.wall_ms;
+        // The log's clock never goes back. While the machine's is behind it, it stands still, and
+        // the times it gives say nothing. So the broker's record of a probe has a measured time
+        // only if the clock moved on for it, or for another record written together with it.
+        if wall_ms != self.clock.0 {
+            let ours = matches!(
+                event.body,
+                EventBody::RevocationProbed { .. } | EventBody::RevocationClosed { .. }
+            );
+            self.clock = (wall_ms, ours);
+        }
+        let measured = self.clock.1;
         match &event.body {
             EventBody::NodeRegistered {
                 node,
@@ -387,7 +410,7 @@ impl Replay {
                 }
                 if *live {
                     self.seen_live
-                        .insert(credential.0.clone(), (entry.seq, wall_ms));
+                        .insert(credential.0.clone(), (entry.seq, wall_ms, measured));
                 }
                 if *verified && *live {
                     self.problems.push(format!(
@@ -402,6 +425,7 @@ impl Replay {
                             Unproven::Expired,
                             "it expired; an earlier version logged that as a probe, but none ran"
                                 .to_owned(),
+                            measured,
                         ),
                     );
                 } else if *verified {
@@ -409,6 +433,7 @@ impl Replay {
                         .entry(credential.0.clone())
                         .or_insert_with(|| Proof {
                             wall_ms,
+                            measured,
                             probe: probe.clone(),
                             observed: observed.clone(),
                             event: event.id.clone(),
@@ -434,8 +459,10 @@ impl Replay {
                     ));
                     return;
                 }
-                self.closed
-                    .insert(credential.0.clone(), (entry.seq, *outcome, detail.clone()));
+                self.closed.insert(
+                    credential.0.clone(),
+                    (entry.seq, *outcome, detail.clone(), measured),
+                );
             }
             _ => {}
         }
@@ -515,15 +542,17 @@ impl Replay {
         let closed = self
             .closed
             .get(credential)
-            .filter(|(seq, ..)| seen_live.is_none_or(|(live, _)| live < seq));
+            .filter(|(seq, ..)| seen_live.is_none_or(|(live, ..)| live < seq));
         let outcome = match (proof, closed) {
             (Some(_), _) => Outcome::ProvenDead,
-            (None, Some((_, Unproven::Expired, _))) => Outcome::Expired,
-            (None, Some((_, Unproven::CannotRevoke, _))) => Outcome::CannotRevoke,
+            (None, Some((_, Unproven::Expired, ..))) => Outcome::Expired,
+            (None, Some((_, Unproven::CannotRevoke, ..))) => Outcome::CannotRevoke,
             (None, None) if brokered => Outcome::Open,
             (None, None) => Outcome::NotIssued,
         };
-        let zombie_ms = proof.map(|proof| proof.wall_ms.saturating_sub(request.wall_ms));
+        let zombie_ms = proof
+            .filter(|proof| proof.measured)
+            .map(|proof| proof.wall_ms.saturating_sub(request.wall_ms));
         Some(Revoked {
             credential: credential.to_owned(),
             derived_from: request.derived_from.clone(),
@@ -534,19 +563,22 @@ impl Replay {
             zombie_ms,
             window_ms: match outcome {
                 Outcome::ProvenDead => zombie_ms,
-                Outcome::Expired => {
-                    expires_ms.map(|expires_ms| expires_ms.saturating_sub(request.wall_ms))
-                }
+                Outcome::Expired => expires_ms
+                    .filter(|_| closed.is_some_and(|(.., measured)| *measured))
+                    .map(|expires_ms| expires_ms.saturating_sub(request.wall_ms)),
                 _ => None,
             },
-            seen_live_ms: seen_live.map(|(_, wall_ms)| wall_ms.saturating_sub(request.wall_ms)),
+            seen_live: seen_live.is_some(),
+            seen_live_ms: seen_live
+                .filter(|(.., measured)| *measured)
+                .map(|(_, wall_ms, _)| wall_ms.saturating_sub(request.wall_ms)),
             expires_ms,
             dead_after_expiry: proof
                 .zip(expires_ms)
                 .is_some_and(|(proof, expires_ms)| proof.wall_ms >= expires_ms),
             closed: closed
                 .filter(|_| proof.is_none())
-                .map(|(_, _, detail)| detail.clone()),
+                .map(|(_, _, detail, _)| detail.clone()),
         })
     }
 

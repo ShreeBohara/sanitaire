@@ -495,7 +495,8 @@ probe recorded later still does.
 - A revocation still unverified after `N` attempts escalates: rotate the parent and alert.
 - **Containment is complete only when every revocation has a `revocation_probed` event with
   `verified: true`.**
-- The **zombie window**, the time from revocation request to verification, is reported.
+- The **zombie window**, the time from revocation request to verification, is reported. If the clock
+  did not move on in between, the window is reported as not measured, never as zero.
 
 ### 8.4 Delegation revocation
 

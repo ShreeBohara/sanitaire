@@ -49,6 +49,7 @@ against that rule, we found places where it does not hold:
 - **State the window, from the log.** The credential may have worked from the request until the first
   dead probe, or until its expiry if there was none. The request's time is the log's, not the time the
   broker picked it up. A live probe after the request is reported as a fact: it did still work then.
+  If the clock was set back, the receipt says that the window cannot be measured.
 - **One receipt per incident.** An incident is one fence, or one operator's request. The kernel writes
   the state change that caused a request on the request itself, as `cause`; nothing is inferred from
   the order of the log. The receipt follows it back to the untrusted source. An operator's request has

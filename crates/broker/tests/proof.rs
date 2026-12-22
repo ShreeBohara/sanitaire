@@ -1028,3 +1028,122 @@ fn a_token_with_an_absurd_lease_is_recorded_and_revoked() {
         assert_eq!(verification["revocations"][0]["dead_after_expiry"], false);
     }
 }
+
+// ----- A clock that was set back measures nothing ----------------------------------------------
+
+/// The log of one revocation: a fence at 10:00:00, then the broker's records at the given times by
+/// the machine's clock. `verified` says what each probe saw.
+fn log_with_clock(at_ms: &[(i64, bool)]) -> Vec<sanitaire_schema::LogEntry> {
+    use sanitaire_kernel::evidence;
+    use sanitaire_schema::{Event, EventBody, EventId, Hlc, LogEntry, NodeId, SpecVersion};
+
+    const START: u64 = 1_795_000_000_000;
+    let credential = NodeId("credential://broker/reports/g-1".to_owned());
+    let mut bodies = vec![
+        (
+            START,
+            EventBody::RevocationRequested {
+                credential: credential.clone(),
+                derived_from: None,
+                backend: "reports".to_owned(),
+                order: 0,
+                cause: None,
+            },
+        ),
+        // Written in the same commit, a little later.
+        (
+            START + 2,
+            EventBody::Released {
+                node: NodeId("agent://a".to_owned()),
+                criteria: Vec::new(),
+                approved_by: None,
+            },
+        ),
+    ];
+    for (offset, verified) in at_ms {
+        bodies.push((
+            START.checked_add_signed(*offset).unwrap(),
+            EventBody::RevocationProbed {
+                credential: credential.clone(),
+                probe: "GET https://api.example.test/token".to_owned(),
+                observed: "-".to_owned(),
+                verified: *verified,
+                live: !verified,
+                expires_ms: None,
+            },
+        ));
+    }
+    let (mut wall_ms, mut logical) = (0, 0);
+    let mut prev_hash = evidence::GENESIS_HASH.to_owned();
+    let mut entries = Vec::new();
+    for (seq, (now, body)) in (1..).zip(bodies) {
+        // As the kernel's clock does: never back.
+        (wall_ms, logical) = if now > wall_ms {
+            (now, 0)
+        } else {
+            (wall_ms, logical + 1)
+        };
+        let node = NodeId("spiffe://example.org/test".to_owned());
+        let event = Event {
+            spec: SpecVersion::V0_1,
+            id: EventId(format!("{seq}@test")),
+            episode: "claude-code/clock".to_owned(),
+            hlc: Hlc {
+                wall_ms,
+                logical,
+                node: node.0.clone(),
+            },
+            actor: node,
+            body,
+        };
+        let entry_hash = evidence::entry_hash(&prev_hash, &event).unwrap();
+        entries.push(LogEntry {
+            seq,
+            prev_hash,
+            entry_hash: entry_hash.clone(),
+            event,
+        });
+        prev_hash = entry_hash;
+    }
+    entries
+}
+
+#[test]
+fn a_window_the_log_did_not_measure_is_not_zero() {
+    let revoked = |at_ms: &[(i64, bool)]| receipt::revocations(&log_with_clock(at_ms)).remove(0);
+
+    let ordinary = revoked(&[(900, false), (1500, true)]);
+    assert_eq!(ordinary.zombie_ms, Some(1500));
+    assert_eq!(ordinary.window_ms, Some(1500));
+    assert_eq!(ordinary.seen_live_ms, Some(900));
+    // Records written together can share one time.
+    let together = revoked(&[(1500, false), (1500, true)]);
+    assert_eq!(together.window_ms, Some(1500));
+
+    let set_back = revoked(&[(-3_600_000, false), (-3_599_000, true)]);
+    assert_eq!(set_back.outcome, receipt::Outcome::ProvenDead);
+    assert_eq!(set_back.zombie_ms, None);
+    assert_eq!(set_back.window_ms, None);
+    assert!(set_back.seen_live, "what the probe saw still counts");
+    assert_eq!(set_back.seen_live_ms, None);
+}
+
+/// The request's time came from a clock that ran an hour ahead and was then corrected.
+#[test]
+fn a_notice_does_not_give_a_window_that_was_not_measured() {
+    let (fixture, id) = accepted_but_never_probed();
+    change(&fixture, &id, |grant| {
+        grant["revocation"]["requested_ms"] = json!(now_ms() + HOUR);
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+    fixture.github.state.lock().unwrap().probe_status = None;
+    let report = broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(report.verified.len(), 1, "{report:?}");
+    let notice = report.notice().unwrap();
+    assert!(
+        notice.contains(receipt::UNMEASURED) && !notice.contains("0.0 s"),
+        "{notice}"
+    );
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    assert!(stored.verified() && stored.zombie_ms().is_none());
+}

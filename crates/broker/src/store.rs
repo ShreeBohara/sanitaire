@@ -223,15 +223,12 @@ impl Grant {
         }
     }
 
-    /// The zombie window: from the request to the probe that saw it dead.
+    /// The zombie window: from the request to the probe that saw it dead. `None` without such a
+    /// probe, or if the clock was set back in between, so that nothing measured it.
     #[must_use]
     pub fn zombie_ms(&self) -> Option<u64> {
         let revocation = self.revocation.as_ref()?;
-        Some(
-            revocation
-                .verified_ms?
-                .saturating_sub(revocation.requested_ms),
-        )
+        revocation.verified_ms?.checked_sub(revocation.requested_ms)
     }
 }
 

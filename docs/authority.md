@@ -198,10 +198,12 @@ outside the session's lock, within the configured budget:
    what was revoked and how long it took. A revocation leaves the queue only once the probe that
    proved it is in the log, so a failed write is retried rather than lost.
    The **zombie window** is the time from the request, as the log has it, to the probe that saw the
-   credential dead. Revocations still unverified when the budget runs out stay queued. They are
-   retried on the session's later hook calls and by `sanitaire broker verify`. As soon as one probe
-   sees the credential live, the notice and `status` say it is still working. After twelve such
-   probes they add the advice to rotate whatever minted it.
+   credential dead. If the machine's clock was set back in between, the notice and the receipt say
+   that the window cannot be measured. A smaller correction, by less than the time that passed, only
+   makes the window look shorter, and nothing shows it. Revocations still unverified when the budget
+   runs out stay queued. They are retried on the session's later hook calls and by `sanitaire broker
+   verify`. As soon as one probe sees the credential live, the notice and `status` say it is still
+   working. After twelve such probes they add the advice to rotate whatever minted it.
 
 Every revocation ends in one of these ways, and only the first is proof:
 
