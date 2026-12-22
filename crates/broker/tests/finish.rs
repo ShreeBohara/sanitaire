@@ -1,0 +1,528 @@
+//! Every requested revocation is finished: a request that never reached the queue, one the broker
+//! could not carry out yet, and one whose session has ended (ADR-0024).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+mod support;
+
+use std::{
+    io::Read as _,
+    net::TcpListener,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use sanitaire_broker::{
+    Broker, BrokerRevoker, CredentialRequest, IssueRequest,
+    ledger::{GuardSession, Issue, Issuing, Ledger},
+};
+use sanitaire_guard::{
+    NoRevoker,
+    engine::now_ms,
+    ops::{self, Closing, Probe, SealedLog},
+};
+use sanitaire_schema::{DelegationFacts, LogEntry};
+use serde_json::{Value, json};
+use support::Fixture;
+
+const SESSION: &str = "3c1e9a52-6f0d-4b7a-9d28-7e5f4a3b2c10";
+const LATER: &str = "b7d40f6e-1c92-4e35-8a6b-0f9e8d7c6b5a";
+const HOUR: u64 = 3_600_000;
+const BUDGET: Duration = Duration::from_secs(3);
+
+fn broker(fixture: &Fixture) -> Broker {
+    Broker::open(&fixture.env).unwrap().expect("broker.toml")
+}
+
+fn issue_to(fixture: &Fixture, session: &str, credential: &str) -> String {
+    broker(fixture)
+        .issue(&IssueRequest {
+            credential: credential.to_owned(),
+            session: session.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        })
+        .unwrap()
+        .grant
+        .id
+}
+
+fn grant_path(fixture: &Fixture, id: &str) -> PathBuf {
+    fixture.env.state.join(format!("broker/grants/{id}.json"))
+}
+
+fn grant(fixture: &Fixture, id: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(grant_path(fixture, id)).unwrap()).unwrap()
+}
+
+fn change(fixture: &Fixture, id: &str, edit: impl Fn(&mut Value)) {
+    let mut value = grant(fixture, id);
+    edit(&mut value);
+    std::fs::write(grant_path(fixture, id), value.to_string()).unwrap();
+}
+
+fn queue(fixture: &Fixture, session: &str) -> PathBuf {
+    let dir = fixture.env.store().session_dir(session);
+    std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("revocations"))
+        })
+        .expect("a queue")
+}
+
+/// Any hook call that reads nothing.
+fn call(fixture: &Fixture, session: &str) -> String {
+    fixture
+        .hook(session, "Stop", &json!({ "stop_hook_active": false }))
+        .stdout
+}
+
+fn receipts(fixture: &Fixture) -> usize {
+    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, Iterator::count)
+}
+
+fn verified(fixture: &Fixture, id: &str) -> bool {
+    grant(fixture, id)["revocation"]["verified_ms"].is_u64()
+}
+
+/// GitHub honors no token any more.
+fn github_forgets(fixture: &Fixture) {
+    for token in fixture.github.state.lock().unwrap().tokens.values_mut() {
+        token.revoked = true;
+        token.lag = 0;
+    }
+}
+
+// ----- Requests that never reached the broker ---------------------------------------------------
+
+/// The guard writes its log, then the queue. A hook killed in between leaves no queue.
+#[test]
+fn a_request_missing_from_the_queue_is_carried_out_on_the_next_call() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
+    call(&fixture, SESSION);
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+    assert_eq!(fixture.github.live_tokens(), 0);
+    assert_eq!(receipts(&fixture), 1);
+}
+
+#[test]
+fn a_request_an_ended_session_lost_is_carried_out_by_the_next_session() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
+    fixture.start(LATER);
+    call(&fixture, LATER);
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+}
+
+/// A queue that cannot be parsed reads as an empty one. The log still names the request, so it is
+/// carried out, and its secret is not taken for one nobody asked about.
+#[test]
+fn a_request_in_a_damaged_queue_is_carried_out() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    std::fs::write(queue(&fixture, SESSION), "{\"credentials\":[\"cred").unwrap();
+    change(&fixture, &id, |grant| {
+        grant["expires_ms"] = json!(now_ms() - 25 * HOUR);
+    });
+    github_forgets(&fixture);
+    call(&fixture, SESSION);
+    let probes = fixture
+        .github
+        .server
+        .count("GET", "/installation/repositories");
+    assert!(probes >= 1, "the secret was still there to probe with");
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+}
+
+#[test]
+fn a_grant_that_cannot_be_read_stays_open_until_it_can() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let kept = std::fs::read(grant_path(&fixture, &id)).unwrap();
+    std::fs::write(grant_path(&fixture, &id), "{").unwrap();
+    let notice = fixture.read_web(SESSION).stdout;
+    assert!(notice.contains(&id), "{notice}");
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert!(fixture.env.store().has_queued_revocations(SESSION));
+
+    std::fs::write(grant_path(&fixture, &id), kept).unwrap();
+    let report = broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(report.verified.len(), 1, "{report:?}");
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// One grant or session that cannot be dealt with does not keep the others from being revoked.
+#[test]
+fn one_failure_does_not_stop_the_other_revocations() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.start(LATER);
+    let ids = [SESSION, LATER].map(|session| issue_to(&fixture, session, "shop-push"));
+    // Whichever session comes first, the other's request is made.
+    let first = SESSION.min(LATER);
+    let log = fixture.env.store().session_dir(first).join("log.jsonl");
+    std::fs::write(log, "{\n{\n").unwrap();
+    let mut asked = vec!["g-unknown".to_owned()];
+    asked.extend(ids);
+    let reports = broker(&fixture).revoke(&asked, BUDGET).unwrap();
+    assert_eq!(fixture.github.live_tokens(), 1, "{reports:?}");
+    let errors: Vec<&String> = reports.iter().flat_map(|report| &report.errors).collect();
+    assert!(
+        errors.iter().any(|error| error.contains("g-unknown"))
+            && errors.iter().any(|error| error.contains(first)),
+        "{errors:?}"
+    );
+}
+
+/// Whoever runs the broker can tell a run that found nothing from one that could not look.
+#[test]
+fn a_run_says_whether_it_read_the_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    assert!(broker(&fixture).cascade(SESSION, BUDGET).log_read);
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    std::fs::write(log, "{\n{\n").unwrap();
+    assert!(!broker(&fixture).cascade(SESSION, BUDGET).log_read);
+}
+
+/// A session whose log takes the grant, and then reports that it did not.
+struct FailsAfterRecording<'a>(GuardSession<'a>);
+
+struct Failing<'a>(Box<dyn Issuing + 'a>);
+
+impl Issuing for Failing<'_> {
+    fn holder(&self) -> &str {
+        self.0.holder()
+    }
+    fn delegation(&self) -> Option<&DelegationFacts> {
+        self.0.delegation()
+    }
+    fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
+        self.0.record(journal)?;
+        Err("the disk is full".to_owned())
+    }
+}
+
+impl Ledger for FailsAfterRecording<'_> {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
+        Ok(Box::new(Failing(self.0.begin_issue(issue)?)))
+    }
+    fn revoke_credentials(&self, ids: &[String], backend: &str) -> Result<Vec<String>, String> {
+        self.0.revoke_credentials(ids, backend)
+    }
+    fn queued_revocations(&self) -> Result<Vec<String>, String> {
+        self.0.queued_revocations()
+    }
+    fn record_probes(&self, probes: &[Probe]) -> Result<(), String> {
+        self.0.record_probes(probes)
+    }
+    fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
+        self.0.close_revocations(closings)
+    }
+    fn entries(&self) -> Result<Vec<LogEntry>, String> {
+        self.0.entries()
+    }
+    fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
+        self.0.dequeue_revocations(done)
+    }
+    fn seal_log(&self) -> Result<SealedLog, String> {
+        self.0.seal_log()
+    }
+}
+
+#[test]
+fn a_grant_the_log_names_although_recording_it_failed_can_still_be_revoked() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let broker = broker(&fixture);
+    let error = broker
+        .issue_in(
+            &FailsAfterRecording(GuardSession::new(&fixture.env, SESSION)),
+            &CredentialRequest {
+                credential: "shop-push".to_owned(),
+                holder: None,
+                parent: None,
+                delegation: None,
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("it was revoked again"), "{error}");
+    let kept = broker.store().grants();
+    assert_eq!(kept.len(), 1, "its record is kept");
+    assert_eq!(kept[0].status(now_ms()), "never handed out");
+
+    fixture.read_web(SESSION);
+    assert!(verified(&fixture, &kept[0].id));
+    assert_eq!(receipts(&fixture), 1);
+}
+
+// ----- Finishing what other sessions left -------------------------------------------------------
+
+#[test]
+fn a_later_session_finishes_what_an_ended_one_left_open() {
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let notice = fixture.read_web(SESSION).stdout;
+    assert!(
+        notice.contains("later calls of any session on this machine"),
+        "{notice}"
+    );
+    fixture.hook(SESSION, "SessionEnd", &json!({ "reason": "exit" }));
+    assert!(!verified(&fixture, &id));
+
+    github_forgets(&fixture);
+    std::thread::sleep(Duration::from_millis(4100));
+    fixture.start(LATER);
+    let notice = call(&fixture, LATER);
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+    assert_eq!(receipts(&fixture), 1);
+    // Whichever of the two calls did it, nothing is left for a third.
+    assert!(!broker(&fixture).store().has_pending(SESSION), "{notice}");
+}
+
+/// A server that takes every connection and never answers, and how many it took.
+fn black_hole() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut sink = [0; 1024];
+                while stream.read(&mut sink).is_ok_and(|read| read > 0) {}
+            });
+        }
+    });
+    (address, taken)
+}
+
+/// GitHub stops answering, for every credential issued until now.
+fn github_goes_silent(fixture: &Fixture) -> Arc<AtomicUsize> {
+    let (address, taken) = black_hole();
+    let path = fixture.env.state.join("broker.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, config.replace(&fixture.github.server.url, &address)).unwrap();
+    taken
+}
+
+/// Fifty calls over two sessions while the backend never answers. The waits are on disk, so the
+/// two share them, and few calls pay for the silence.
+#[test]
+fn a_backend_that_never_answers_costs_few_calls_their_time() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.start(LATER);
+    for _ in 0..2 {
+        issue_to(&fixture, SESSION, "shop-push");
+    }
+    let taken = github_goes_silent(&fixture);
+
+    let mut slow = 0;
+    let mut longest = Duration::ZERO;
+    let started = Instant::now();
+    fixture.read_web(SESSION);
+    for turn in 0..48 {
+        let call_started = Instant::now();
+        call(&fixture, if turn % 2 == 0 { LATER } else { SESSION });
+        let took = call_started.elapsed();
+        longest = longest.max(took);
+        slow += usize::from(took > Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let total = started.elapsed() - Duration::from_millis(4800);
+    let attempts = taken.load(Ordering::SeqCst);
+    eprintln!(
+        "50 calls: {attempts} attempts; the first took the budget, {slow} more waited, at most {longest:?}; {total:?} in all"
+    );
+    assert!(attempts >= 2, "it was tried again");
+    assert!(attempts <= 10, "{attempts} attempts");
+    // The budget is 3 s. A run may overshoot by its bookkeeping, not by another request.
+    assert!(longest < Duration::from_secs(5), "{longest:?}");
+    assert!(slow <= 8, "{slow} of 48 calls waited");
+}
+
+/// An expired credential is retried ever more rarely, up to an hour apart. That wait is not for one
+/// that may still work, even when both sit at the same silent backend.
+#[test]
+fn an_expired_credentials_long_wait_does_not_hold_up_a_live_one() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let expired = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    fixture.github.state.lock().unwrap().probe_status = Some(500);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    change(&fixture, &expired, |grant| {
+        grant["expires_ms"] = json!(now_ms() - 1000);
+        grant["revocation"]["attempts"] = json!(30);
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+    fixture.github.state.lock().unwrap().probe_status = None;
+    // Another credential of the session, requested too but never tried.
+    ops::release(&fixture.env, SESSION).unwrap();
+    let live = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    change(&fixture, &live, |grant| {
+        grant["revocation"] =
+            json!({ "requested_ms": now_ms(), "order": 9, "retry_ms": now_ms() + 2000 });
+    });
+    github_goes_silent(&fixture);
+    broker(&fixture).cascade_in(
+        &GuardSession::new(&fixture.env, SESSION),
+        Duration::from_millis(1500),
+    );
+    let wait = |id: &str, field: &str| {
+        grant(&fixture, id)["revocation"][field]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(now_ms())
+    };
+    assert!(wait(&expired, "next_ms") > 30 * 60_000);
+    assert!(
+        wait(&live, "retry_ms") <= 60_000,
+        "{}",
+        grant(&fixture, &live)
+    );
+}
+
+/// Many sessions left work at a backend that no longer answers. They cost one shared wait.
+#[test]
+fn many_sessions_waiting_on_a_silent_backend_share_one_wait() {
+    let fixture = Fixture::new();
+    for index in 0..12 {
+        let session = format!("00000000-0000-4000-8000-0000000000{index:02}");
+        fixture.start(&session);
+        issue_to(&fixture, &session, "shop-push");
+        fixture.read_web_with(&session, &NoRevoker);
+    }
+    let taken = github_goes_silent(&fixture);
+    fixture.start(LATER);
+    let mut slow = 0;
+    for _ in 0..30 {
+        let started = Instant::now();
+        call(&fixture, LATER);
+        slow += usize::from(started.elapsed() > Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let attempts = taken.load(Ordering::SeqCst);
+    eprintln!("30 calls, 12 sessions: {attempts} attempts, {slow} slow");
+    assert!(attempts >= 2, "it was tried again");
+    assert!(slow <= 6, "{slow} of 30 calls waited");
+}
+
+/// An expired credential harms nobody any more, so one that still works goes first.
+#[test]
+fn what_still_works_is_revoked_before_what_has_expired() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let expired = issue_to(&fixture, SESSION, "shop-push");
+    issue_to(&fixture, SESSION, "reports");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    change(&fixture, &expired, |grant| {
+        grant["expires_ms"] = json!(now_ms() - 1000);
+    });
+    // Every request to GitHub takes the whole budget.
+    github_goes_silent(&fixture);
+    let report = broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(fixture.bao.live_tokens(), 0, "{report:?}");
+}
+
+#[test]
+fn replacing_a_credential_revokes_the_old_one_without_a_receipt() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let old = issue_to(&fixture, SESSION, "shop-push");
+    let new = issue_to(&fixture, SESSION, "shop-push");
+    let reports = broker(&fixture)
+        .retire(std::slice::from_ref(&old), BUDGET)
+        .unwrap();
+    assert_eq!(reports[0].verified.len(), 1, "{reports:?}");
+    assert!(verified(&fixture, &old));
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_eq!(receipts(&fixture), 0, "housekeeping, not an incident");
+
+    // A real incident later has its receipt.
+    fixture.read_web(SESSION);
+    assert!(verified(&fixture, &new));
+    assert_eq!(receipts(&fixture), 1);
+}
+
+/// Not a check but a measurement, for ADR-0024: what a call costs with 200 old sessions, each of
+/// which held a credential. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn cost_with_200_old_sessions() {
+    let fixture = Fixture::new();
+    let time = |what: &str, session: &str| {
+        let mut taken: Vec<Duration> = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                std::hint::black_box(sanitaire_guard::Revoker::revoke(
+                    &BrokerRevoker,
+                    &fixture.env,
+                    session,
+                ));
+                started.elapsed()
+            })
+            .collect();
+        eprintln!("{what}: first {:?}", taken[0]);
+        taken.sort();
+        eprintln!("{what}: median {:?}", taken[10]);
+    };
+    fixture.start(SESSION);
+    time("no other session", SESSION);
+    for index in 0..200 {
+        let session = format!("00000000-0000-4000-8000-000000000{index:03}");
+        fixture.start(&session);
+        issue_to(&fixture, &session, "shop-push");
+        for _ in 0..10 {
+            fixture.hook_with(&session, "Stop", &json!({}), &NoRevoker);
+        }
+    }
+    let log = ops::log(&fixture.env, "00000000-0000-4000-8000-000000000000").unwrap();
+    eprintln!("each old log has {} entries", log.len());
+    fixture.start(LATER);
+    let mut looks: Vec<Duration> = (0..20)
+        .map(|_| {
+            let looked = fixture.env.store().session_dir(LATER).join("broker-looked");
+            std::fs::remove_file(looked).unwrap();
+            let started = Instant::now();
+            sanitaire_guard::Revoker::revoke(&BrokerRevoker, &fixture.env, LATER);
+            started.elapsed()
+        })
+        .collect();
+    looks.sort();
+    eprintln!(
+        "the once-a-session look at 200 logs: least {:?}, median {:?}",
+        looks[0], looks[10]
+    );
+    time("200 old sessions", LATER);
+    issue_to(&fixture, LATER, "shop-push");
+    time("200 old sessions, holding a credential itself", LATER);
+}

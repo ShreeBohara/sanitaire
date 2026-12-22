@@ -5,7 +5,7 @@ pub mod env;
 pub mod github;
 pub mod openbao;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -66,6 +66,8 @@ pub struct Held<'a> {
     pub handle: &'a Value,
     /// Its secret, when the backend needs it and the broker kept it.
     pub secret: Option<&'a str>,
+    /// When a request about it must have ended, if the caller cannot wait longer.
+    pub deadline: Option<Instant>,
 }
 
 /// What a probe saw.

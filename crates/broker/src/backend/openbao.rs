@@ -10,6 +10,8 @@
 //! revokes with `revoke-accessor` and probes with `lookup-accessor`, both under its own token,
 //! so no copy of the secret is kept.
 
+use std::time::Instant;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -63,7 +65,12 @@ impl OpenBao {
         format!("{}/v1/{path}", self.address)
     }
 
-    fn post(&self, path: &str, body: &Value) -> Result<crate::http::Response, String> {
+    fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<crate::http::Response, String> {
         let mut headers = vec![
             ("X-Vault-Token", self.token.as_str()),
             ("X-Vault-Request", "true"),
@@ -72,7 +79,7 @@ impl OpenBao {
             headers.push(("X-Vault-Namespace", namespace.as_str()));
         }
         self.http
-            .send("POST", &self.url(path), &headers, Some(body))
+            .send("POST", &self.url(path), &headers, Some(body), deadline)
     }
 
     fn accessor<'a>(held: &Held<'a>) -> Result<&'a str, String> {
@@ -132,6 +139,7 @@ impl Backend for OpenBao {
                 "display_name": format!("sanitaire-{}", scope.grant),
                 "meta": meta,
             }),
+            None,
         )?;
         if response.status != 200 {
             return Err(format!(
@@ -162,6 +170,7 @@ impl Backend for OpenBao {
             let _ = self.revoke(Held {
                 handle: &handle,
                 secret: None,
+                deadline: None,
             });
             return Err(format!(
                 "OpenBao granted policy {extra}, which was not asked for"
@@ -180,6 +189,7 @@ impl Backend for OpenBao {
         let response = self.post(
             "auth/token/revoke-accessor",
             &json!({ "accessor": accessor }),
+            held.deadline,
         )?;
         match response.status {
             200 | 204 => Ok("revoked by accessor".to_owned()),
@@ -198,9 +208,13 @@ impl Backend for OpenBao {
         if let Some(namespace) = &self.namespace {
             headers.push(("X-Vault-Namespace", namespace.as_str()));
         }
-        let response =
-            self.http
-                .send("GET", &self.url("auth/token/lookup-self"), &headers, None)?;
+        let response = self.http.send(
+            "GET",
+            &self.url("auth/token/lookup-self"),
+            &headers,
+            None,
+            None,
+        )?;
         if response.status != 200 {
             return Err(format!(
                 "the broker's token does not work: {}",
@@ -253,6 +267,7 @@ impl Backend for OpenBao {
         match self.post(
             "auth/token/lookup-accessor",
             &json!({ "accessor": accessor }),
+            held.deadline,
         ) {
             Ok(response) => Probe {
                 sight: match response.status {

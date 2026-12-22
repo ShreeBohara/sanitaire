@@ -515,7 +515,7 @@ fn doctor(env: &Env) -> Result<()> {
             }
         }
     }
-    let pending = broker.store().pending_sessions();
+    let pending = broker.store().pending();
     if !pending.is_empty() {
         println!(
             "  {} session(s) have revocations not verified yet: run `sanitaire broker verify`",

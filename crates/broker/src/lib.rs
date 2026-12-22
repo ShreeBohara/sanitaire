@@ -25,7 +25,7 @@ pub mod seal;
 pub mod store;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -35,7 +35,7 @@ use sanitaire_guard::{
     engine::{BROKER_CREDENTIALS, now_ms},
     ops,
 };
-use sanitaire_schema::Unproven;
+use sanitaire_schema::{EventBody, NodeId, Unproven};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -58,6 +58,19 @@ const ZOMBIE_ATTEMPTS: u32 = 12;
 /// How long after its expiry the broker keeps the secret of a credential no probe has seen dead,
 /// so a later probe can still settle it.
 const EXPIRED_GRACE_MS: u64 = 24 * 3_600_000;
+
+/// What a hook may spend on the revocations other sessions left open.
+const OTHERS_BUDGET: Duration = Duration::from_secs(1);
+
+/// The least time worth starting a request with.
+const LEAST_TIME: Duration = Duration::from_millis(50);
+
+/// The backend named by a request to revoke a credential that a fresh one replaced. That is
+/// housekeeping, not an incident.
+const REPLACED: &str = "sanitaire-broker (replaced)";
+
+/// The file in a session's directory saying that its hooks looked for requests other sessions lost.
+const LOOKED: &str = "broker-looked";
 
 /// How much later than its parent a derived credential may expire: clock skew and rounding.
 const DERIVED_SLACK_MS: u64 = 60_000;
@@ -133,11 +146,16 @@ pub struct CascadeReport {
     pub expired: Vec<String>,
     /// Credentials that cannot be revoked, newly closed without proof: the user must rotate them.
     pub rotate: Vec<String>,
+    /// Whether the ledger's log could be read, so that nothing it requests was overlooked.
+    pub log_read: bool,
     /// What went wrong along the way.
     pub errors: Vec<String>,
     /// The receipts written, one for each incident with nothing left open.
     pub receipts: Vec<PathBuf>,
 }
+
+/// Who retries, and when nobody does.
+const RETRIES: &str = "later calls of any session on this machine retry, and so does `sanitaire broker verify`; if neither runs, they work until they expire";
 
 /// `1 credential`, `2 credentials`.
 fn credentials(count: usize) -> String {
@@ -235,11 +253,27 @@ impl CascadeReport {
         if self.is_empty() {
             return None;
         }
-        let parts = self.clauses(
-            "this session held",
-            "retried on this session's later calls and by `sanitaire broker verify`",
-        );
+        let parts = self.clauses("this session held", RETRIES);
         Some(format!("sanitaire broker: {}.", parts.join("; ")))
+    }
+
+    /// What to tell the user of another session: how it came out, or that a credential still
+    /// works. That a retry got nowhere is not worth their time; the grant records it.
+    #[must_use]
+    fn notice_elsewhere(&self) -> Option<String> {
+        if self.verified.is_empty()
+            && self.expired.is_empty()
+            && self.rotate.is_empty()
+            && self.working.is_empty()
+        {
+            return None;
+        }
+        let parts = self.clauses("another session held", RETRIES);
+        Some(format!(
+            "sanitaire broker, finishing the work of session {}: {}.",
+            self.session,
+            parts.join("; ")
+        ))
     }
 }
 
@@ -296,21 +330,33 @@ impl Broker {
             .collect()
     }
 
-    /// Carries out the queued and pending revocations of every session that has any.
+    /// Carries out the revocations of every session that has any queued, pending or requested in
+    /// its log, whether or not a retry is due.
     #[must_use]
     pub fn cascade_all(&self, budget: Duration) -> Vec<CascadeReport> {
-        // A gateway's ledger is locked by the running gateway, which carries out its own.
+        let guard = self.env.store();
         let mut sessions: Vec<String> = self
             .store
-            .pending_sessions()
+            .pending()
             .into_iter()
-            .filter(|session| !ledger::is_gateway(session))
+            .map(|(session, _)| session)
             .collect();
-        for (session, _) in self.env.store().sessions() {
-            if self.env.store().has_queued_revocations(&session) && !sessions.contains(&session) {
-                sessions.push(session);
-            }
-        }
+        sessions.extend(
+            guard
+                .sessions()
+                .into_iter()
+                .map(|(session, _)| session)
+                .filter(|session| guard.has_queued_revocations(session)),
+        );
+        sessions.extend(
+            self.store
+                .holding()
+                .into_iter()
+                .filter(|session| self.store.log_asks(&guard, session)),
+        );
+        // A gateway's ledger is locked by the running gateway, which carries out its own.
+        let mut seen = BTreeSet::new();
+        sessions.retain(|session| !ledger::is_gateway(session) && seen.insert(session.clone()));
         sessions
             .iter()
             .map(|session| self.cascade(session, budget))
@@ -458,14 +504,16 @@ impl Broker {
         let held = Held {
             handle: &minted.handle,
             secret: Some(minted.secret.as_str()),
+            deadline: None,
         };
-        let undo = |why: String| {
+        let undone = |why: String| {
             let undone = match backend.revoke(held) {
                 Ok(_) => "it was revoked again".to_owned(),
                 Err(error) => format!("revoking it again failed too ({error}): revoke it by hand"),
             };
-            Err(format!("{why}; {undone}"))
+            format!("{why}; {undone}")
         };
+        let undo = |why: String| Err(undone(why));
         if let Some(parent) = &parent
             && minted.expires_ms > parent.expires_ms.saturating_add(DERIVED_SLACK_MS)
         {
@@ -499,7 +547,7 @@ impl Broker {
         } else {
             None
         };
-        let grant = Grant {
+        let mut grant = Grant {
             id: id.clone(),
             credential: request.credential.clone(),
             backend: config.backend.clone(),
@@ -515,6 +563,7 @@ impl Broker {
             revocable: backend.revocable(),
             baseline,
             revocation: None,
+            failed: None,
             principal,
             act,
         };
@@ -528,17 +577,24 @@ impl Broker {
             "credential": grant.credential,
             "holder": grant.holder,
         });
-        if let Err(error) = issuing.record(journal) {
-            let result = undo(format!(
+        let recorded = if ledger::is_gateway(ledger.id()) {
+            // A gateway checks its whole log whenever it starts.
+            Ok(())
+        } else {
+            self.store.hold(&self.env.store(), ledger.id())
+        }
+        .and_then(|()| issuing.record(journal));
+        if let Err(error) = recorded {
+            // The log may name the grant all the same. Its record stays, so that a later request to
+            // revoke it can be carried out.
+            let why = undone(format!(
                 "could not record the grant in the session's log ({error})"
             ));
-            let _ = std::fs::remove_file(
-                self.store
-                    .root()
-                    .join("grants")
-                    .join(format!("{}.json", grant.id)),
-            );
-            return result;
+            grant.failed = Some(why.clone());
+            return Err(match self.store.save(&grant) {
+                Ok(()) => why,
+                Err(error) => format!("{why}; and its record could not be updated ({error})"),
+            });
         }
         Ok(Issued {
             grant,
@@ -600,41 +656,74 @@ impl Broker {
     }
 
     /// Requests revocation of grants (and what was derived from them) through their sessions'
-    /// kernels, then runs the revocation for each session.
+    /// kernels, then runs the revocation for each session. A grant that is unknown, or whose session's
+    /// kernel refuses, is among the reports' errors; the others are revoked all the same.
     ///
     /// # Errors
-    /// Fails if a grant is unknown or its session's kernel refuses.
+    /// Fails if none of the grants can be looked up.
     pub fn revoke(&self, ids: &[String], budget: Duration) -> Result<Vec<CascadeReport>, String> {
+        self.revoke_as(ids, "sanitaire-broker", budget)
+    }
+
+    /// [`Broker::revoke`] for credentials their holder has replaced with fresh ones: housekeeping,
+    /// for which no receipt is written.
+    ///
+    /// # Errors
+    /// As [`Broker::revoke`].
+    pub fn retire(&self, ids: &[String], budget: Duration) -> Result<Vec<CascadeReport>, String> {
+        self.revoke_as(ids, REPLACED, budget)
+    }
+
+    fn revoke_as(
+        &self,
+        ids: &[String],
+        backend: &str,
+        budget: Duration,
+    ) -> Result<Vec<CascadeReport>, String> {
+        // One that cannot be revoked does not keep the others from it.
+        let mut errors = Vec::new();
         let mut by_session: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for id in ids {
-            let grant = self
-                .store
-                .grant(id)?
-                .ok_or_else(|| format!("no grant {id}"))?;
-            if ledger::is_gateway(&grant.session) {
-                return Err(format!(
+            match self.store.grant(id) {
+                Ok(Some(grant)) if ledger::is_gateway(&grant.session) => errors.push(format!(
                     "{id} was issued through {}, whose ledger only the running gateway can change: release or quarantine its holder there",
                     grant.session
-                ));
+                )),
+                Ok(Some(grant)) => by_session
+                    .entry(grant.session.clone())
+                    .or_default()
+                    .push(grant.node),
+                Ok(None) => errors.push(format!("no grant {id}")),
+                Err(error) => errors.push(error),
             }
-            by_session
-                .entry(grant.session.clone())
-                .or_default()
-                .push(grant.node);
         }
-        let mut reports = Vec::new();
-        for (session, nodes) in by_session {
-            let ledger = GuardSession::new(&self.env, &session);
-            ledger.revoke_credentials(&nodes, "sanitaire-broker")?;
-            reports.push(self.cascade_in(&ledger, budget));
+        if by_session.is_empty() && !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        // Every request goes on record before any of them takes time, so that if this process is
+        // killed the next hook of any session carries them out.
+        for (session, nodes) in &by_session {
+            if let Err(error) = GuardSession::new(&self.env, session)
+                .revoke_credentials(nodes, backend)
+                .and_then(|_| self.store.set_pending(session, Some(0)))
+            {
+                errors.push(format!("session {session}: {error}"));
+            }
+        }
+        let mut reports: Vec<CascadeReport> = by_session
+            .keys()
+            .map(|session| self.cascade(session, budget))
+            .collect();
+        if let Some(first) = reports.first_mut() {
+            first.errors.extend(errors);
         }
         Ok(reports)
     }
 
-    /// Carries out a session's queued revocations, parents first, and probes each until a probe
-    /// sees it dead or `budget` runs out; then records what settled each one in the session's
-    /// evidence log and writes a receipt for each incident with nothing left open. Waits for
-    /// another broker process that is already at work.
+    /// Carries out the revocations a session's log requests, parents first, and probes each until a
+    /// probe sees it dead or `budget` runs out; then records what settled each one in the log and
+    /// writes a receipt for each incident with nothing left open. Tries at once even what a failed
+    /// try had put off. Waits for another broker process that is already at work.
     pub fn cascade(&self, session: &str, budget: Duration) -> CascadeReport {
         if ledger::is_gateway(session) {
             return CascadeReport {
@@ -643,13 +732,17 @@ impl Broker {
                 ..CascadeReport::default()
             };
         }
-        self.cascade_in(&GuardSession::new(&self.env, session), budget)
+        self.cascade_waiting(&GuardSession::new(&self.env, session), budget, true)
     }
 
-    /// [`Broker::cascade`] for any ledger, such as a gateway's.
+    /// [`Broker::cascade`] for any ledger, such as a gateway's, leaving alone what is not yet due.
     pub fn cascade_in(&self, ledger: &dyn Ledger, budget: Duration) -> CascadeReport {
+        self.cascade_waiting(ledger, budget, false)
+    }
+
+    fn cascade_waiting(&self, ledger: &dyn Ledger, budget: Duration, now: bool) -> CascadeReport {
         match self.store.lock() {
-            Ok(lock) => self.cascade_locked(&lock, ledger, budget),
+            Ok(lock) => self.cascade_locked(&lock, ledger, budget, now),
             Err(error) => CascadeReport {
                 session: ledger.id().to_owned(),
                 errors: vec![error],
@@ -658,17 +751,46 @@ impl Broker {
         }
     }
 
-    /// Whether `ledger` has revocations queued or still to verify: what [`Broker::cascade_in`]
-    /// would work on.
+    /// Whether `ledger` has a revocation newly queued, or one whose next try is due: what
+    /// [`Broker::cascade_in`] would work on.
     #[must_use]
     pub fn has_work(&self, ledger: &dyn Ledger) -> bool {
-        self.store.has_pending(ledger.id())
-            || ledger
-                .queued_revocations()
-                .is_ok_and(|queued| !queued.is_empty())
+        has_work(&self.store, ledger)
     }
 
-    fn cascade_locked(&self, _lock: &Lock, ledger: &dyn Ledger, budget: Duration) -> CascadeReport {
+    /// Works on the revocations other sessions left open, for at most [`OTHERS_BUDGET`] in all.
+    fn finish_others(&self, lock: &Lock, sessions: &[String]) -> Option<String> {
+        let deadline = Instant::now() + OTHERS_BUDGET;
+        let mut notices = Vec::new();
+        for session in sessions {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < LEAST_TIME {
+                break;
+            }
+            let ledger = GuardSession::new(&self.env, session);
+            let report = self.cascade_locked(lock, &ledger, left, false);
+            notices.extend(report.notice_elsewhere());
+        }
+        // However many sessions wait on a backend that does not answer, they cost one wait.
+        let tries = if out_of_time(deadline) {
+            self.store.others_wait().map_or(0, |(tries, _)| tries) + 1
+        } else {
+            0
+        };
+        let _ = self
+            .store
+            .set_others_wait(tries, now_ms() + backoff_ms(tries, false));
+        (!notices.is_empty()).then(|| notices.join(" "))
+    }
+
+    /// Runs what is due, or everything still open if `now`.
+    fn cascade_locked(
+        &self,
+        _lock: &Lock,
+        ledger: &dyn Ledger,
+        budget: Duration,
+        now: bool,
+    ) -> CascadeReport {
         let session = ledger.id();
         let deadline = Instant::now() + budget;
         let mut report = CascadeReport {
@@ -682,6 +804,39 @@ impl Broker {
                 (Vec::new(), false)
             }
         };
+        // The log decides what is owed. The queue only says that something is: a hook killed
+        // between writing the two leaves its request in the log alone.
+        let checked = store::log_length(&self.env.store(), session);
+        let (requests, log_read) = match ledger.entries() {
+            Ok(entries) => (receipt::revocations(&entries), true),
+            Err(error) => {
+                report.errors.push(error);
+                (Vec::new(), false)
+            }
+        };
+        report.log_read = log_read;
+        let requested: BTreeMap<&str, u64> = requests
+            .iter()
+            .map(|revoked| (revoked.credential.as_str(), revoked.requested_ms))
+            .collect();
+        let mut owed: Vec<&str> = requests
+            .iter()
+            .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
+            .map(|revoked| revoked.credential.as_str())
+            .collect();
+        for node in &queued {
+            if !requested.contains_key(node.as_str()) {
+                owed.push(node);
+            }
+        }
+        // If this process is killed at work, any session's next hook goes on with it.
+        if !owed.is_empty()
+            && let Err(error) = self.store.set_pending(session, Some(0))
+        {
+            report.errors.push(error);
+        }
+        // Owed, but the broker's record of it cannot be read, so it stays open.
+        let mut unreadable: Vec<String> = Vec::new();
         let mut grants = self.store.session_grants(session);
         let mut next_order = grants
             .iter()
@@ -693,22 +848,28 @@ impl Broker {
             })
             .max()
             .unwrap_or(0);
-        // When each was requested, read from the log only when there is something new.
-        let mut requested: Option<BTreeMap<String, u64>> = None;
-        for node in &queued {
-            if let Some(grant) = grants.iter_mut().find(|grant| &grant.node == node)
-                && grant.revocation.is_none()
-            {
-                let requested = requested.get_or_insert_with(|| match ledger.entries() {
-                    Ok(entries) => receipt::revocations(&entries)
-                        .into_iter()
-                        .map(|revoked| (revoked.credential, revoked.requested_ms))
-                        .collect(),
+        for node in owed {
+            let Some(grant) = grants.iter_mut().find(|grant| grant.node == node) else {
+                match self.store.grant_for_node(node) {
                     Err(error) => {
+                        report.pending.push((
+                            node.to_owned(),
+                            format!("its record cannot be read: {error}"),
+                        ));
                         report.errors.push(error);
-                        BTreeMap::new()
+                        unreadable.push(node.to_owned());
                     }
-                });
+                    // Said once, as it leaves the queue. The log and its receipt keep it open.
+                    Ok(_) if queued.iter().any(|queued| queued == node) => {
+                        report.errors.push(format!(
+                            "the broker has no record of {node}, so it cannot revoke it: revoke it at its issuer"
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+                continue;
+            };
+            if grant.revocation.is_none() {
                 grant.revocation = Some(Revocation {
                     requested_ms: requested.get(node).copied().unwrap_or_else(now_ms),
                     order: next_order,
@@ -732,12 +893,23 @@ impl Broker {
                     .is_some_and(|revocation| !settled(revocation))
             })
             .collect();
+        // What still works goes before what has expired; then parents before what derives from them.
+        let started = now_ms();
         work.sort_by_key(|&index| {
-            grants[index]
-                .revocation
-                .as_ref()
-                .map(|revocation| revocation.order)
+            let grant = &grants[index];
+            (
+                grant.expires_ms <= started,
+                grant.revocation.as_ref().map(|revocation| revocation.order),
+            )
         });
+        if now {
+            for &index in &work {
+                if let Some(revocation) = grants[index].revocation.as_mut() {
+                    revocation.retry_ms = 0;
+                    revocation.next_ms = 0;
+                }
+            }
+        }
 
         let mut backends: BTreeMap<String, Box<dyn Backend>> = BTreeMap::new();
         let mut sealer: Option<Sealer> = None;
@@ -755,13 +927,16 @@ impl Broker {
             if revocation.closed() || (accepted && grant.sealed.is_some()) {
                 continue;
             }
-            if Instant::now() >= deadline {
+            if !accepted && revocation.retry_ms > now_ms() {
+                continue;
+            }
+            if out_of_time(deadline) {
                 break;
             }
             let backend = match load_backend(self, &mut backends, &grant.backend) {
                 Ok(backend) => backend,
                 Err(error) => {
-                    note_error(grant, &error);
+                    put_off(grant, &error);
                     report.errors.push(error);
                     self.persist(grant, &mut report);
                     continue;
@@ -789,7 +964,7 @@ impl Broker {
             let secret = match open_secret(self, &mut sealer, grant, backend.needs_secret()) {
                 Ok(secret) => secret,
                 Err(error) => {
-                    note_error(grant, &error);
+                    put_off(grant, &error);
                     report.errors.push(error);
                     self.persist(grant, &mut report);
                     continue;
@@ -798,18 +973,24 @@ impl Broker {
             let held = Held {
                 handle: &grant.handle,
                 secret: secret.as_deref().map(String::as_str),
+                deadline: Some(deadline),
             };
-            let outcome = backend.revoke(held);
-            if let Some(revocation) = grant.revocation.as_mut() {
-                match outcome {
-                    Ok(detail) => {
+            match backend.revoke(held) {
+                Ok(detail) => {
+                    if let Some(revocation) = grant.revocation.as_mut() {
                         revocation.revoked = Some((now_ms(), detail));
                         revocation.error = None;
                     }
-                    Err(error) => revocation.error = Some(error),
+                    self.persist(grant, &mut report);
+                }
+                Err(error) => {
+                    put_off(grant, &error);
+                    self.persist(grant, &mut report);
+                    if out_of_time(deadline) {
+                        self.put_off_rest(&mut grants, &work, index, &mut report);
+                    }
                 }
             }
-            self.persist(grant, &mut report);
         }
 
         // Probe until each revoked credential is seen dead, or the budget runs out. One that has
@@ -820,12 +1001,19 @@ impl Broker {
                 .iter()
                 .copied()
                 .filter(|&index| {
-                    to_probe(&grants[index], now).is_some_and(|next_ms| next_ms <= now)
+                    grants[index]
+                        .next_probe(now)
+                        .is_some_and(|next_ms| next_ms <= now)
                 })
                 .collect();
             for index in due {
-                if Instant::now() >= deadline {
-                    break;
+                // The wait of one put off by another that got no answer.
+                if out_of_time(deadline)
+                    || grants[index]
+                        .next_probe(now)
+                        .is_none_or(|next_ms| next_ms > now)
+                {
+                    continue;
                 }
                 let grant = &mut grants[index];
                 let backend = match load_backend(self, &mut backends, &grant.backend) {
@@ -850,6 +1038,7 @@ impl Broker {
                 let probe = backend.probe(Held {
                     handle: &grant.handle,
                     secret: secret.as_deref().map(String::as_str),
+                    deadline: Some(deadline),
                 });
                 let at = now_ms();
                 let dead = probe.sight == Sight::Dead;
@@ -881,7 +1070,7 @@ impl Broker {
                     } else if last && revocation.live_after_expiry_ms.is_none() {
                         revocation.expired_ms = Some(at);
                     } else {
-                        revocation.next_ms = at + backoff_ms(revocation.attempts);
+                        revocation.next_ms = at + backoff_ms(revocation.attempts, expired);
                     }
                     if revocation.closed() {
                         // Proven dead, or given up on: nothing needs the secret any more.
@@ -897,17 +1086,20 @@ impl Broker {
                         .push((grant.node.clone(), grant.zombie_ms().unwrap_or(0)));
                 }
                 self.persist(grant, &mut report);
+                if probe.sight == Sight::Unclear && out_of_time(deadline) {
+                    self.put_off_rest(&mut grants, &work, index, &mut report);
+                }
             }
             let waiting: Vec<u64> = work
                 .iter()
-                .filter_map(|&index| to_probe(&grants[index], now_ms()))
+                .filter_map(|&index| grants[index].next_probe(now_ms()))
                 .collect();
             let Some(next) = waiting.iter().min().copied() else {
                 break;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = Duration::from_millis(next.saturating_sub(now_ms()));
-            if remaining.is_zero() || wait >= remaining {
+            if remaining < LEAST_TIME || wait >= remaining {
                 break;
             }
             std::thread::sleep(wait.max(Duration::from_millis(10)));
@@ -970,11 +1162,14 @@ impl Broker {
             )),
         }
 
+        // When the next try is due. A record that cannot be read may be repaired by then.
+        let mut due: Vec<u64> = unreadable.iter().map(|_| now_ms() + 60_000).collect();
         for &index in &work {
             let grant = &grants[index];
             let Some(revocation) = &grant.revocation else {
                 continue;
             };
+            due.extend(grant.next_due(now_ms()));
             if settled(revocation) {
                 continue;
             }
@@ -999,9 +1194,10 @@ impl Broker {
             }
             report.pending.push((grant.node.clone(), why));
         }
-        // Done with: what the broker did not issue, and what is settled in the log.
+        // Done with: what the broker has no record of, and what is settled in the log.
         let done: Vec<String> = queued
             .iter()
+            .filter(|node| !unreadable.contains(node))
             .filter(|node| {
                 grants
                     .iter()
@@ -1013,7 +1209,19 @@ impl Broker {
         if let Err(error) = ledger.dequeue_revocations(&done) {
             report.errors.push(error);
         }
-        if let Err(error) = self.store.set_pending(session, !report.pending.is_empty()) {
+        let mut marked = self.store.set_pending(session, due.into_iter().min());
+        if !ledger::is_gateway(session) && log_read {
+            let holds = !unreadable.is_empty() || grants.iter().any(still_to_deal_with);
+            // Only once the retry is on record may the log count as looked at.
+            marked = marked.and_then(|()| {
+                if holds {
+                    self.store.set_checked(session, checked)
+                } else {
+                    self.let_go(session, checked)
+                }
+            });
+        }
+        if let Err(error) = marked {
             report.errors.push(error);
         }
         if !settled_now.is_empty() {
@@ -1027,18 +1235,83 @@ impl Broker {
         report
     }
 
+    /// Puts off the other open revocations at the backend of `grants[index]`, which did not answer
+    /// it, for as long: each would otherwise cost another call its whole budget to find that out.
+    /// One that may still work never waits longer than its own failures could make it.
+    fn put_off_rest(
+        &self,
+        grants: &mut [Grant],
+        work: &[usize],
+        index: usize,
+        report: &mut CascadeReport,
+    ) {
+        let backend = grants[index].backend.clone();
+        let Some(until) = grants[index].next_due(now_ms()) else {
+            return;
+        };
+        let most = now_ms() + backoff_ms(u32::MAX, false);
+        for &other in work {
+            let grant = &mut grants[other];
+            let until = if grant.expires_ms > now_ms() {
+                until.min(most)
+            } else {
+                until
+            };
+            if other == index || grant.backend != backend {
+                continue;
+            }
+            if let Some(revocation) = grant.revocation.as_mut()
+                && !revocation.closed()
+            {
+                revocation.retry_ms = revocation.retry_ms.max(until);
+                revocation.next_ms = revocation.next_ms.max(until);
+                self.persist(grant, report);
+            }
+        }
+    }
+
+    /// Stops watching a session's log, unless it was issued a credential meanwhile: issuing does not
+    /// wait for the broker's lock.
+    fn let_go(&self, session: &str, checked: u64) -> Result<(), String> {
+        self.store.let_go(session)?;
+        if self
+            .store
+            .session_grants(session)
+            .iter()
+            .any(still_to_deal_with)
+        {
+            self.store.set_checked(session, checked)?;
+        }
+        Ok(())
+    }
+
     /// Erases the kept secrets of credentials that expired a day ago and whose revocation nobody
-    /// asked for. One whose revocation was requested is probed once more first, by the run that
-    /// works on it.
+    /// asked for, and stops watching the logs of sessions with nothing left. One whose revocation
+    /// was requested is probed once more first, by the run that works on it.
     fn erase_expired_secrets(&self, session: &str, report: &mut CascadeReport) {
         let now = now_ms();
-        for mut grant in self.store.grants() {
-            // Requested, but not yet taken off its session's queue. Only a gateway can read its
-            // own.
+        let guard = self.env.store();
+        let (grants, unreadable) = self.store.read_grants();
+        if unreadable.is_empty() {
+            for other in self.store.holding() {
+                let holds = |grant: &Grant| grant.session == other && still_to_deal_with(grant);
+                if other != session
+                    && !grants.iter().any(holds)
+                    && !guard.has_queued_revocations(&other)
+                    && !self.store.log_asks(&guard, &other)
+                    && let Err(error) = self.let_go(&other, 0)
+                {
+                    report.errors.push(error);
+                }
+            }
+        }
+        for mut grant in grants {
+            // Requested, but not yet worked on. Only a gateway can read its own.
             let queued = || {
                 grant.session != session
                     && (ledger::is_gateway(&grant.session)
-                        || self.env.store().has_queued_revocations(&grant.session))
+                        || guard.has_queued_revocations(&grant.session)
+                        || self.store.log_asks(&guard, &grant.session))
             };
             if grant.sealed.is_some()
                 && grant.revocation.is_none()
@@ -1064,10 +1337,26 @@ impl Broker {
             .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
             .map(|revoked| revoked.credential)
             .collect();
+        let replaced: Vec<&NodeId> = sealed
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.event.body {
+                EventBody::RevocationRequested {
+                    credential,
+                    backend,
+                    ..
+                } if backend == REPLACED => Some(credential),
+                _ => None,
+            })
+            .collect();
         let mut paths = Vec::new();
         for incident in receipt::incidents(&sealed.entries) {
             let has = |nodes: &[String]| incident.credentials.iter().any(|c| nodes.contains(c));
-            if !has(settled) || has(&open) {
+            let housekeeping = incident
+                .credentials
+                .iter()
+                .all(|credential| replaced.iter().any(|node| &node.0 == credential));
+            if !has(settled) || has(&open) || housekeeping {
                 continue;
             }
             let bundle = receipt::build(ledger.id(), sealed.clone(), &incident);
@@ -1141,13 +1430,18 @@ fn settled(revocation: &Revocation) -> bool {
     revocation.settled()
 }
 
-/// When the credential's next probe is due, if it should be probed at all: its revocation is open,
-/// and the backend accepted it or the credential has expired.
-fn to_probe(grant: &Grant, now: u64) -> Option<u64> {
-    let revocation = grant.revocation.as_ref()?;
-    // An expired one whose secret is gone was closed before probing.
-    (!revocation.closed() && (revocation.revoked.is_some() || grant.expires_ms <= now))
-        .then_some(revocation.next_ms)
+/// Whether a grant may still need work: its revocation is open, or could still be requested while
+/// the credential or its kept secret matters.
+fn still_to_deal_with(grant: &Grant) -> bool {
+    match &grant.revocation {
+        Some(revocation) => !revocation.settled(),
+        None => grant.expires_ms.saturating_add(EXPIRED_GRACE_MS) > now_ms(),
+    }
+}
+
+/// Whether too little time is left to start another request.
+fn out_of_time(deadline: Instant) -> bool {
+    deadline.saturating_duration_since(Instant::now()) < LEAST_TIME
 }
 
 /// What to record when a revocation ends without proof, or `None` while it is open.
@@ -1195,6 +1489,16 @@ fn note_error(grant: &mut Grant, error: &str) {
     }
 }
 
+/// Notes a failure to revoke, and when to try again. The wait is on disk, so sessions share it.
+fn put_off(grant: &mut Grant, error: &str) {
+    note_error(grant, error);
+    let expired = grant.expires_ms <= now_ms();
+    if let Some(revocation) = grant.revocation.as_mut() {
+        revocation.tries += 1;
+        revocation.retry_ms = now_ms() + backoff_ms(revocation.tries, expired);
+    }
+}
+
 fn record(probe: &Probe, at_ms: u64) -> ProbeRecord {
     ProbeRecord {
         at_ms,
@@ -1209,39 +1513,96 @@ fn record(probe: &Probe, at_ms: u64) -> ProbeRecord {
     }
 }
 
-/// The wait before probe number `attempts + 1`: 250 ms, doubling, at most a minute.
-fn backoff_ms(attempts: u32) -> u64 {
-    (250u64 << attempts.saturating_sub(1).min(8)).min(60_000)
+/// The wait after try number `tries`: 250 ms, doubling, at most a minute, or an hour once the
+/// credential has expired.
+fn backoff_ms(tries: u32, expired: bool) -> u64 {
+    let most = if expired { 3_600_000 } else { 60_000 };
+    (250u64 << tries.saturating_sub(1).min(14)).min(most)
 }
 
-/// The revoker the hook uses: it runs a session's queued revocations within the configured
-/// budget, and costs two `stat`s when there are none.
+/// Whether a ledger has a revocation newly queued, or one whose next try is due.
+fn has_work(store: &Store, ledger: &dyn Ledger) -> bool {
+    let queued = || ledger.queued_revocations().unwrap_or_default();
+    match store.pending_due(ledger.id()) {
+        None => !queued().is_empty(),
+        Some(due) if due <= now_ms() => true,
+        // Not due, but a later fence may have queued another credential.
+        Some(_) => queued().iter().any(|node| {
+            matches!(store.grant_for_node(node), Ok(Some(grant)) if grant.revocation.is_none())
+        }),
+    }
+}
+
+/// Once per session, looks for requests other sessions lost, and marks them pending for hooks to
+/// work on. It reads what the logs of sessions still holding a credential gained since they were
+/// last checked.
+fn look_for_lost(env: &Env, store: &Store, session: &str) {
+    let guard = env.store();
+    let dir = guard.session_dir(session);
+    let looked = dir.join(LOOKED);
+    if looked.exists() || !dir.exists() {
+        return;
+    }
+    for other in store.holding() {
+        if other != session
+            && !store.has_pending(&other)
+            && (guard.has_queued_revocations(&other) || store.log_asks(&guard, &other))
+        {
+            let _ = store.set_pending(&other, Some(0));
+        }
+    }
+    let _ = std::fs::write(looked, "");
+}
+
+/// The revoker the hook uses. It runs the revocations this session owes within the configured
+/// budget. If there are none, it spends at most a second on those other sessions left open. With
+/// neither, it costs a few file checks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BrokerRevoker;
 
 impl Revoker for BrokerRevoker {
     fn revoke(&self, env: &Env, session: &str) -> Option<String> {
-        if !env.store().has_queued_revocations(session)
-            && !Store::new(&env.state).has_pending(session)
+        let store = Store::new(&env.state);
+        look_for_lost(env, &store, session);
+        let own = has_work(&store, &GuardSession::new(env, session))
+            || store.log_asks(&env.store(), session);
+        let now = now_ms();
+        let others: Vec<String> = if own || store.others_wait().is_some_and(|(_, next)| next > now)
         {
+            Vec::new()
+        } else {
+            store
+                .pending()
+                .into_iter()
+                .filter(|(other, due)| {
+                    other != session && *due <= now && !ledger::is_gateway(other)
+                })
+                .map(|(other, _)| other)
+                .collect()
+        };
+        if !own && others.is_empty() {
             return None;
         }
+        let problem = |problem: String| own.then_some(problem);
         match Broker::open(env) {
             Ok(Some(broker)) => {
-                let budget = Duration::from_millis(broker.config.budget_ms());
-                // Another broker process is already at work; the queue keeps until a later call.
+                // Another broker process is already at work; what is owed keeps until a later call.
                 match broker.store.try_lock() {
-                    Ok(Some(lock)) => broker
-                        .cascade_locked(&lock, &GuardSession::new(env, session), budget)
-                        .notice(),
+                    Ok(Some(lock)) if own => {
+                        let budget = Duration::from_millis(broker.config.budget_ms());
+                        broker
+                            .cascade_locked(&lock, &GuardSession::new(env, session), budget, false)
+                            .notice()
+                    }
+                    Ok(Some(lock)) => broker.finish_others(&lock, &others),
                     Ok(None) => None,
-                    Err(error) => Some(format!("sanitaire broker cannot revoke: {error}")),
+                    Err(error) => problem(format!("sanitaire broker cannot revoke: {error}")),
                 }
             }
-            Ok(None) => Some(format!(
+            Ok(None) => problem(format!(
                 "sanitaire broker: credentials are queued for revocation but {CONFIG_FILE} is missing, so nothing can revoke them. Restore it and run `sanitaire broker verify`."
             )),
-            Err(error) => Some(format!("sanitaire broker cannot revoke: {error}")),
+            Err(error) => problem(format!("sanitaire broker cannot revoke: {error}")),
         }
     }
 }
@@ -1251,10 +1612,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_doubles_to_a_minute() {
-        assert_eq!(backoff_ms(1), 250);
-        assert_eq!(backoff_ms(2), 500);
-        assert_eq!(backoff_ms(5), 4000);
-        assert_eq!(backoff_ms(20), 60_000);
+    fn backoff_doubles_to_a_minute_and_to_an_hour_after_expiry() {
+        assert_eq!(backoff_ms(1, false), 250);
+        assert_eq!(backoff_ms(2, false), 500);
+        assert_eq!(backoff_ms(5, false), 4000);
+        assert_eq!(backoff_ms(20, false), 60_000);
+        assert_eq!(backoff_ms(5, true), 4000);
+        assert_eq!(backoff_ms(40, true), 3_600_000);
     }
 }

@@ -117,6 +117,7 @@ impl Backend for GitHubApp {
             &url,
             &Self::headers(&authorization),
             Some(&json!({ "repositories": repositories, "permissions": wanted })),
+            None,
         )?;
         if response.status != 201 {
             return Err(format!(
@@ -138,6 +139,7 @@ impl Backend for GitHubApp {
             let _ = self.revoke(Held {
                 handle: &handle,
                 secret: Some(token),
+                deadline: None,
             });
             return Err(format!("GitHub granted more than asked: {problem}"));
         }
@@ -160,6 +162,7 @@ impl Backend for GitHubApp {
             &format!("{}/installation/token", self.api),
             &Self::headers(&authorization),
             None,
+            held.deadline,
         )?;
         match response.status {
             204 => Ok("revoked".to_owned()),
@@ -180,6 +183,7 @@ impl Backend for GitHubApp {
             "GET",
             &format!("{}/app/installations/{}", self.api, self.installation_id),
             &Self::headers(&authorization),
+            None,
             None,
         )?;
         match response.status {
@@ -223,10 +227,13 @@ impl Backend for GitHubApp {
             };
         };
         let authorization = format!("Bearer {token}");
-        match self
-            .http
-            .send("GET", &url, &Self::headers(&authorization), None)
-        {
+        match self.http.send(
+            "GET",
+            &url,
+            &Self::headers(&authorization),
+            None,
+            held.deadline,
+        ) {
             Ok(response) => Probe {
                 sight: match response.status {
                     200 => Sight::Live,

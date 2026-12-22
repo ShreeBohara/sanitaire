@@ -280,13 +280,16 @@ impl Credentials {
             }
             return;
         };
-        self.reconcile(&broker);
+        // Until a run has read the log, look even if nothing is queued: the log may hold requests
+        // that the gateway stopped before queueing.
+        let mut log_read = false;
         loop {
-            if broker.has_work(&*self.gate) {
+            if !log_read || broker.has_work(&*self.gate) {
                 let (broker, gate) = (broker.clone(), self.gate.clone());
                 let budget = Duration::from_millis(broker.config().budget_ms());
                 match tokio::task::spawn_blocking(move || broker.cascade_in(&*gate, budget)).await {
                     Ok(report) => {
+                        log_read |= report.log_read;
                         if let Some(notice) = notice(&report) {
                             eprintln!("{notice}");
                         }
@@ -299,32 +302,6 @@ impl Credentials {
                 () = tokio::time::sleep(RETRY) => {}
                 _ = stop.changed() => break,
             }
-        }
-    }
-
-    /// Queues revocations the log requests but the queue lost (the gateway stopped between writing
-    /// one and the other), unless the broker has already settled them.
-    fn reconcile(&self, broker: &Broker) {
-        let (Ok(requested), Ok(queued)) = (
-            self.gate.requested_revocations(),
-            self.gate.queued_revocations(),
-        ) else {
-            return;
-        };
-        let missing: Vec<String> = requested
-            .into_iter()
-            .filter(|node| !queued.contains(node))
-            .filter(|node| match broker.store().grant_for_node(node) {
-                Ok(Some(grant)) => !grant
-                    .revocation
-                    .as_ref()
-                    .is_some_and(sanitaire_broker::store::Revocation::settled),
-                Ok(None) => false,
-                Err(_) => true,
-            })
-            .collect();
-        if let Err(error) = self.gate.queue_revocations(&missing) {
-            eprintln!("sanitaire gateway: could not queue revocations: {error}");
         }
     }
 

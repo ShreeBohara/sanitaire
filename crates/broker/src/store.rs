@@ -5,7 +5,12 @@
 //!   broker.toml                       the configuration
 //!   broker/lock                       held while a revocation run changes grants
 //!   broker/grants/<grant>.json        one per credential issued: what, to whom, how to revoke it
-//!   broker/pending/<session>          present while a session has revocations not yet verified
+//!   broker/pending/<session>          present while a session has revocations not yet verified:
+//!                                     when the next try is due
+//!   broker/held/<session>             present while a session has credentials not yet dealt with:
+//!                                     how far its log was checked for requests
+//!   broker/others-wait                present while work for other sessions keeps running out of
+//!                                     time: when to try it again
 //!   broker/receipts/<session>-<seq>.json   signed receipts, one per incident
 //! ```
 //!
@@ -15,17 +20,40 @@
 
 use std::{
     fs::{self, OpenOptions},
+    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use sanitaire_guard::store::write_atomic;
+use sanitaire_guard::store::{Store as GuardStore, write_atomic};
 use sanitaire_schema::ActorClaim;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// How long to wait for another broker process.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How a request to revoke a credential starts in a log entry.
+const REQUEST: &[u8] = b"\"revocation_requested\"";
+
+/// How much of a log may be read again before the marker is moved past it.
+const REREAD: u64 = 64 * 1024;
+
+/// A session with revocations still to be done or verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Pending {
+    session: String,
+    /// When the next try is due, in milliseconds since the Unix epoch.
+    next_ms: u64,
+}
+
+/// A session holding credentials whose revocation may still be requested or finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Holding {
+    session: String,
+    /// Its log was checked for requests up to this byte.
+    checked: u64,
+}
 
 /// A credential the broker issued.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +93,10 @@ pub struct Grant {
     /// Its revocation, once requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation: Option<Revocation>,
+    /// Why it was never handed out, if recording it failed. The holder's log may name it all the
+    /// same, so the record stays and a request to revoke it can be carried out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     /// The principal its holder acts for, from the holder's delegation (§5.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
@@ -98,6 +130,12 @@ pub struct Revocation {
     /// When the backend accepted the revocation, and what it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked: Option<(u64, String)>,
+    /// How many times revoking it failed.
+    #[serde(default)]
+    pub tries: u32,
+    /// After a failure, when to try revoking it again.
+    #[serde(default)]
+    pub retry_ms: u64,
     /// The last error revoking it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -153,6 +191,32 @@ impl Revocation {
 }
 
 impl Grant {
+    /// When there is next something to do about its revocation, or `None` if nothing is left.
+    #[must_use]
+    pub fn next_due(&self, now_ms: u64) -> Option<u64> {
+        let revocation = self.revocation.as_ref()?;
+        if revocation.settled() {
+            return None;
+        }
+        if revocation.closed() {
+            // Only the log entry is missing.
+            return Some(now_ms);
+        }
+        let retry = revocation.revoked.is_none().then_some(revocation.retry_ms);
+        retry.into_iter().chain(self.next_probe(now_ms)).min()
+    }
+
+    /// When the next probe is due, if it should be probed at all: its revocation is open, and the
+    /// backend accepted it or the credential has expired.
+    #[must_use]
+    pub fn next_probe(&self, now_ms: u64) -> Option<u64> {
+        let revocation = self.revocation.as_ref()?;
+        (!revocation.closed() && (revocation.revoked.is_some() || self.expires_ms <= now_ms))
+            .then_some(revocation.next_ms)
+    }
+}
+
+impl Grant {
     /// Whether it is revoked and a probe showed it dead.
     #[must_use]
     pub fn verified(&self) -> bool {
@@ -195,6 +259,7 @@ impl Grant {
             Some(revocation) if revocation.last_seen_live() => "STILL WORKING when last probed",
             Some(revocation) if revocation.revoked.is_some() => "revoked, not yet verified",
             Some(_) => "revocation requested",
+            None if self.failed.is_some() => "never handed out",
             None if self.expires_ms <= now_ms => "expired",
             None => "live",
         }
@@ -382,74 +447,217 @@ impl Store {
             .collect()
     }
 
-    fn pending_path(&self, session: &str) -> PathBuf {
-        let safe: String = session
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
+    /// A file of `kind` for a session.
+    fn marker(&self, kind: &str, session: &str) -> PathBuf {
+        self.root.join(kind).join(file_name(session))
+    }
+
+    fn write_marker(&self, path: &Path, value: &impl Serialize) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+            restrict(&self.root);
+        }
+        let text = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+        write_atomic(path, &text)
+    }
+
+    /// Every marker of `kind`, by file name.
+    fn markers<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Vec<T> {
+        fs::read_dir(self.root.join(kind))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| fs::read(entry.path()).ok())
+                    .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+                    .collect()
             })
-            .take(128)
-            .collect();
-        self.root.join("pending").join(safe)
+            .unwrap_or_default()
     }
 
     /// Whether a session has revocations still to be done or verified. One `stat`.
     #[must_use]
     pub fn has_pending(&self, session: &str) -> bool {
-        self.pending_path(session).exists()
+        self.marker("pending", session).exists()
     }
 
-    /// Marks or clears a session's pending revocations.
+    /// When the next try at a session's pending revocations is due, if it has any.
+    #[must_use]
+    pub fn pending_due(&self, session: &str) -> Option<u64> {
+        let bytes = fs::read(self.marker("pending", session)).ok()?;
+        // One that cannot be read is due now.
+        Some(serde_json::from_slice::<Pending>(&bytes).map_or(0, |pending| pending.next_ms))
+    }
+
+    /// Records when the next try at a session's pending revocations is due, or that it has none.
     ///
     /// # Errors
     /// Fails if the marker cannot be written or removed.
-    pub fn set_pending(&self, session: &str, pending: bool) -> Result<(), String> {
-        let path = self.pending_path(session);
-        if pending {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-            }
-            fs::write(&path, session).map_err(|error| error.to_string())
-        } else {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    Err(error.to_string())
-                }
-                _ => Ok(()),
-            }
+    pub fn set_pending(&self, session: &str, due_ms: Option<u64>) -> Result<(), String> {
+        let path = self.marker("pending", session);
+        match due_ms {
+            Some(next_ms) => self.write_marker(
+                &path,
+                &Pending {
+                    session: session.to_owned(),
+                    next_ms,
+                },
+            ),
+            None => remove(&path),
         }
     }
 
-    /// Sessions with pending revocations.
+    /// Sessions with pending revocations, and when the next try at each is due, soonest first.
     #[must_use]
-    pub fn pending_sessions(&self) -> Vec<String> {
-        fs::read_dir(self.root.join("pending"))
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub fn pending(&self) -> Vec<(String, u64)> {
+        let mut pending: Vec<(String, u64)> = self
+            .markers::<Pending>("pending")
+            .into_iter()
+            .map(|pending| (pending.session, pending.next_ms))
+            .collect();
+        pending.sort_by_key(|(_, next_ms)| *next_ms);
+        pending
+    }
+
+    /// How many times in a row working for other sessions ran out of time, and when to try again.
+    #[must_use]
+    pub fn others_wait(&self) -> Option<(u32, u64)> {
+        let bytes = fs::read(self.root.join("others-wait")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Records [`Store::others_wait`]; none if `tries` is 0.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written or removed.
+    pub fn set_others_wait(&self, tries: u32, next_ms: u64) -> Result<(), String> {
+        let path = self.root.join("others-wait");
+        if tries == 0 {
+            return remove(&path);
+        }
+        self.write_marker(&path, &(tries, next_ms))
+    }
+
+    /// Notes that a session is about to hold a credential, before its log says so.
+    ///
+    /// # Errors
+    /// Fails if the marker cannot be written.
+    pub fn hold(&self, guard: &GuardStore, session: &str) -> Result<(), String> {
+        let path = self.marker("held", session);
+        if path.exists() {
+            return Ok(());
+        }
+        self.set_checked(session, log_length(guard, session))
+    }
+
+    /// Notes that a session's log was checked for requests up to byte `checked`.
+    ///
+    /// # Errors
+    /// Fails if the marker cannot be written.
+    pub fn set_checked(&self, session: &str, checked: u64) -> Result<(), String> {
+        self.write_marker(
+            &self.marker("held", session),
+            &Holding {
+                session: session.to_owned(),
+                checked,
+            },
+        )
+    }
+
+    /// Notes that a session holds nothing that is still to be dealt with.
+    ///
+    /// # Errors
+    /// Fails if the marker cannot be removed.
+    pub fn let_go(&self, session: &str) -> Result<(), String> {
+        remove(&self.marker("held", session))
+    }
+
+    /// Sessions holding credentials that are still to be dealt with.
+    #[must_use]
+    pub fn holding(&self) -> Vec<String> {
+        self.markers::<Holding>("held")
+            .into_iter()
+            .map(|holding| holding.session)
+            .collect()
+    }
+
+    /// Whether a session's log requests a revocation the broker has not looked at. The guard
+    /// writes the log first and the queue second, so a hook killed in between leaves the request
+    /// in the log alone. Reads only what the log has gained since it was last checked, and nothing
+    /// but one missing file for a session that holds no credential.
+    #[must_use]
+    pub fn log_asks(&self, guard: &GuardStore, session: &str) -> bool {
+        let Ok(bytes) = fs::read(self.marker("held", session)) else {
+            return false;
+        };
+        let checked =
+            serde_json::from_slice::<Holding>(&bytes).map_or(0, |holding| holding.checked);
+        let gained = fs::File::open(log_path(guard, session)).and_then(|mut log| {
+            let length = log.metadata()?.len();
+            // Shorter than before: something is wrong with it, so read all of it.
+            let from = if length < checked { 0 } else { checked };
+            let mut gained = Vec::new();
+            if length > from {
+                log.seek(SeekFrom::Start(from))?;
+                log.read_to_end(&mut gained)?;
+            }
+            Ok((from, gained))
+        });
+        let Ok((from, gained)) = gained else {
+            return false;
+        };
+        if gained.windows(REQUEST.len()).any(|part| part == REQUEST) {
+            return true;
+        }
+        // Up to the last whole line: another hook may be writing the next one.
+        let whole = gained
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |last| last as u64 + 1);
+        if whole >= REREAD {
+            let _ = self.set_checked(session, from + whole);
+        }
+        false
     }
 
     /// Where the receipt goes for the incident whose first request is entry `seq` of a session's
     /// log.
     #[must_use]
     pub fn receipt_path(&self, session: &str, seq: u64) -> PathBuf {
-        let name = self
-            .pending_path(session)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
         self.root
             .join("receipts")
-            .join(format!("{name}-{seq}.json"))
+            .join(format!("{}-{seq}.json", file_name(session)))
     }
+}
+
+/// A session's id as a file name.
+fn file_name(session: &str) -> String {
+    session
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect()
+}
+
+fn remove(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn log_path(guard: &GuardStore, session: &str) -> PathBuf {
+    guard.session_dir(session).join("log.jsonl")
+}
+
+/// How long a session's log is, in bytes.
+pub(crate) fn log_length(guard: &GuardStore, session: &str) -> u64 {
+    fs::metadata(log_path(guard, session)).map_or(0, |log| log.len())
 }
 
 /// Before ADR-0024 an expiry was kept as a probe that saw the credential dead. None ran, so it is
