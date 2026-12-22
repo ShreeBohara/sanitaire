@@ -512,11 +512,14 @@ impl Report {
         }
     }
 
-    /// Number of files that could not be analyzed and that nobody accepted.
+    /// Number of files that could not be analyzed. Accepting one does not make it analyzed, so
+    /// those count too.
     #[must_use]
     pub fn unread(&self) -> usize {
+        let accepted = self.suppressed.iter().map(|accepted| &accepted.finding);
         self.findings
             .iter()
+            .chain(accepted)
             .filter(|finding| finding.rule == UNREAD)
             .count()
     }

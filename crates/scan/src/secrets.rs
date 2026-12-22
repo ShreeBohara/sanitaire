@@ -147,7 +147,48 @@ fn is_prose(word: &str) -> bool {
 }
 
 fn any_literal(text: &str, hit: &Captures<'_>) -> bool {
-    literal(text, hit) && !is_prose(value(hit))
+    literal(text, hit) && !is_prose(value(hit)) && !goes_on(text, hit)
+}
+
+/// Whether a sentence goes on after a plain word: `redis-cli -a replaced by a file`.
+fn goes_on(text: &str, hit: &Captures<'_>) -> bool {
+    let end = hit.get(0).map_or(0, |all| all.end());
+    let next = text[end..]
+        .strip_prefix(' ')
+        .map(|rest| rest.split(|c: char| !c.is_ascii_alphabetic()).next());
+    value(hit).bytes().all(|byte| byte.is_ascii_lowercase())
+        && next.flatten().is_some_and(|next| {
+            matches!(
+                next,
+                "a" | "an"
+                    | "and"
+                    | "as"
+                    | "at"
+                    | "because"
+                    | "but"
+                    | "by"
+                    | "for"
+                    | "from"
+                    | "if"
+                    | "in"
+                    | "instead"
+                    | "into"
+                    | "is"
+                    | "it"
+                    | "of"
+                    | "on"
+                    | "or"
+                    | "since"
+                    | "so"
+                    | "that"
+                    | "the"
+                    | "to"
+                    | "was"
+                    | "when"
+                    | "which"
+                    | "with"
+            )
+        })
 }
 
 /// `--password=VALUE` and the like. With a space instead of `=`, a plain lowercase word may be the

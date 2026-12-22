@@ -138,7 +138,7 @@
       "location": {
         "column": 11,
         "file": ".github/workflows/issue-triage.yml",
-        "line": 17
+        "line": 18
       },
       "message": "`github.event.issue.title` is interpolated into Claude Code's prompt or command line.",
       "name": "untrusted-text-in-agent-prompt",
@@ -173,7 +173,7 @@
         "file": ".github/workflows/issue-triage.yml",
         "line": 13
       },
-      "message": "Claude Code runs on `issues`, which any GitHub user can cause. Everything the agent reads from the event is attacker-controlled.",
+      "message": "Claude Code runs on `issues`, which any GitHub user can cause. Everything the agent reads from the event is attacker-controlled. This action refuses accounts without write access, but `allowed_non_write_users` lets some in.",
       "name": "agent-on-untrusted-trigger",
       "path": [
         {

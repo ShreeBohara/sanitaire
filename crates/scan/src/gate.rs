@@ -60,6 +60,18 @@ pub fn anyone_can_start<'c>(
             .all(|condition| gate.admits(condition))
 }
 
+/// Whether an `if:` is text around an expression instead of one expression. GitHub fills the
+/// expression in, and the text that results is not empty, which counts as true. A space or a line
+/// break outside `${{ }}` is enough, such as the one that ends a `|` block.
+#[must_use]
+pub fn always_true(condition: &str) -> bool {
+    let one = condition
+        .strip_prefix("${{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .is_some_and(|inner| !inner.contains("}}"));
+    condition.contains("${{") && !one
+}
+
 struct Gate<'a> {
     trigger: &'a Trigger,
     labels: &'a TemplateLabels,
@@ -100,16 +112,13 @@ impl Gate<'_> {
     }
 
     fn admits(&self, condition: &str) -> bool {
-        let condition = condition.trim();
-        let bare = match condition.strip_prefix("${{") {
-            // `${{ a }} && ${{ b }}` is a non-empty string, which is always true.
-            Some(rest) => match rest.strip_suffix("}}") {
-                Some(inner) if !inner.contains("}}") => inner,
-                _ => return true,
-            },
-            None if condition.contains("${{") => return true,
-            None => condition,
-        };
+        if always_true(condition) {
+            return true;
+        }
+        let bare = condition
+            .strip_prefix("${{")
+            .and_then(|rest| rest.strip_suffix("}}"))
+            .unwrap_or(condition);
         Parser::parse(bare).is_none_or(|expr| self.may_hold(&expr))
     }
 
@@ -223,15 +232,14 @@ impl Gate<'_> {
     }
 
     /// Whether a label present now was just put there by a maintainer. Later events (an edit, a
-    /// comment, a push) let anyone act on what was labeled before.
+    /// comment, a review, a push) let anyone act on what was labeled before.
     fn label_is_fresh(&self) -> bool {
         let types = &self.trigger.types;
-        self.trigger.event != "issue_comment"
-            && self.trigger.event != "discussion_comment"
-            && !types.is_empty()
+        !types.is_empty()
             && types.iter().all(|activity| {
                 activity == "opened"
-                    || activity == "created"
+                    // What is created on every other event is a comment.
+                    || (activity == "created" && self.trigger.event == "discussion")
                     || MAINTAINER_ACTIVITY.contains(&activity.as_str())
             })
     }

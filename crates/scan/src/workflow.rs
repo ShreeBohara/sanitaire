@@ -11,7 +11,8 @@ use regex::Regex;
 use crate::{
     agents::{self, AgentUse, Shell},
     follow::{self, Followed, Language, Repo},
-    shell::Vars,
+    gate,
+    shell::{Dialect, Vars},
     yaml::{self, Node},
 };
 
@@ -162,6 +163,8 @@ impl Permissions {
 pub struct Step {
     /// Position in the job, starting at 1.
     pub index: usize,
+    /// `id:`.
+    pub id: Option<String>,
     /// `name:`.
     pub name: Option<String>,
     /// `uses:`.
@@ -199,7 +202,7 @@ impl Step {
     /// The AI agent this step runs, if any. Of several, the one with the most shell access.
     #[must_use]
     pub fn agent(&self) -> Option<AgentUse> {
-        let inputs = self
+        let mut inputs = self
             .with
             .iter()
             .map(|pair| (pair.key.clone(), pair.value.clone()))
@@ -209,11 +212,16 @@ impl Step {
             .and_then(|uses| {
                 agents::action_agent(uses)
                     .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        let (name, given) = self.wrapped_agent()?;
+                        inputs = given;
+                        Some(name)
+                    })
                     .or_else(|| self.unlisted_agent(uses))
             })
             .map(|name| AgentUse {
+                shell: agents::shell_of_action(&name, &inputs),
                 name,
-                shell: agents::shell_of_inputs(&inputs),
                 file: None,
             })
             .into_iter()
@@ -223,6 +231,57 @@ impl Step {
                     if next.shell > best.shell { next } else { best }
                 },
             )
+    }
+
+    /// The agent action that another action runs, such as one that retries: its name is an input,
+    /// and its own inputs are text in another.
+    fn wrapped_agent(&self) -> Option<(String, Vec<(String, String)>)> {
+        let name = self.with.iter().find_map(|pair| {
+            let value = pair.value.trim();
+            (value.contains('/') && value.contains('@') && !value.contains(char::is_whitespace))
+                .then(|| agents::action_agent(value))?
+        })?;
+        let inputs = self
+            .with
+            .iter()
+            .find(|pair| pair.key.eq_ignore_ascii_case("with"))
+            .and_then(|pair| yaml::parse(&pair.value).ok())
+            .map(|node| pairs(Some(&node)))
+            .unwrap_or_default();
+        let inputs = inputs.into_iter().map(|pair| (pair.key, pair.value));
+        Some((name.to_owned(), inputs.collect()))
+    }
+
+    /// The input that lets accounts without write access start an agent action that otherwise
+    /// refuses them, if there is one.
+    #[must_use]
+    pub fn opening_input(&self) -> Option<&str> {
+        self.with
+            .iter()
+            .find(|pair| {
+                !pair.value.trim().is_empty()
+                    && ["allowed_non_write_users", "allowed_bots"]
+                        .iter()
+                        .any(|name| pair.key.eq_ignore_ascii_case(name))
+            })
+            .map(|pair| pair.key.as_str())
+    }
+
+    /// Whether the step is Anthropic's action, which checks that whoever caused `event` can write
+    /// to the repository (`docs/security.md` there). A copy of it may not, and neither does the
+    /// base action. `workflow_run` is left out because older versions do not check it.
+    #[must_use]
+    pub fn checks_access(&self, event: &str) -> bool {
+        self.uses_action(&["anthropics/claude-code-action"])
+            && matches!(
+                event,
+                "issues"
+                    | "issue_comment"
+                    | "pull_request_target"
+                    | "pull_request_review"
+                    | "pull_request_review_comment"
+            )
+            && self.runs.agents.is_empty()
     }
 
     /// An action this scanner has no name for, but which takes a prompt and a model provider's
@@ -354,6 +413,8 @@ pub struct Workflow {
     pub size: usize,
     /// What it calls that is not in the repository or was not followed: where, and what.
     pub not_followed: Vec<(Position, String)>,
+    /// Scripts it runs that could not be read to their end: the file, and why.
+    pub unread: BTreeSet<(String, String)>,
 }
 
 fn at(node: &Node) -> Position {
@@ -429,7 +490,7 @@ fn defaults(inputs: Option<&Node>) -> BTreeMap<String, String> {
         .iter()
         .map(|entry| {
             (
-                entry.key.clone(),
+                entry.key.to_ascii_lowercase(),
                 text(&entry.value, "default").unwrap_or_default(),
             )
         })
@@ -442,6 +503,7 @@ fn steps(node: &Node) -> Vec<Step> {
         .enumerate()
         .map(|(index, step)| Step {
             index: index + 1,
+            id: text(step, "id"),
             name: text(step, "name"),
             uses: text(step, "uses"),
             run: text(step, "run"),
@@ -478,18 +540,19 @@ fn size(pairs: &[Pair], conditions: &[String]) -> usize {
     pairs.chain(conditions.iter().map(String::len)).sum()
 }
 
-/// `text` with every `<context>.NAME` in its expressions replaced by the caller's value.
+/// `text` with every `<context>.NAME` in its expressions replaced by the caller's value. GitHub
+/// ignores the case of both names; `values` has lowercase keys.
 fn fill(text: &str, context: &str, values: &BTreeMap<String, String>, budget: &Budget) -> String {
-    if !text.contains(context) || values.is_empty() {
+    if !text.contains("${{") || values.is_empty() {
         return text.to_owned();
     }
     EXPRESSION
         .replace_all(text, |captures: &regex::Captures<'_>| {
             let inner = captures[1].trim();
             if let Some(value) = inner
-                .strip_prefix(context)
-                .and_then(|rest| rest.strip_prefix('.'))
-                .and_then(|name| values.get(name))
+                .split_once('.')
+                .filter(|(name, _)| name.eq_ignore_ascii_case(context))
+                .and_then(|(_, name)| values.get(&name.to_ascii_lowercase()))
             {
                 return if budget.take(value.len()) {
                     value.clone()
@@ -512,8 +575,8 @@ fn fill_bare(
     REFERENCE
         .replace_all(inner, |captures: &regex::Captures<'_>| {
             let value = values
-                .get(&captures[2])
-                .filter(|_| &captures[1] == context)
+                .get(&captures[2].to_ascii_lowercase())
+                .filter(|_| captures[1].eq_ignore_ascii_case(context))
                 // Quoting can double it.
                 .filter(|value| budget.take(2 * value.len()));
             match value {
@@ -537,7 +600,10 @@ fn fill_bare(
 
 /// An `if:` with the caller's inputs in place. It is an expression with or without `${{ }}`.
 fn fill_condition(text: &str, inputs: &BTreeMap<String, String>, budget: &Budget) -> String {
-    if text.contains("${{") {
+    if gate::always_true(text) {
+        // Filled in, it could look like an expression.
+        text.to_owned()
+    } else if text.contains("${{") {
         fill(text, "inputs", inputs, budget)
     } else {
         fill_bare(text, "inputs", inputs, budget)
@@ -586,9 +652,16 @@ impl Step {
     ) {
         let script = |pair: &&Pair| pair.key == "script";
         let is_script_action = self.uses_action(&["actions/github-script"]);
+        let mut handed_over = false;
         let (source, code) = match (&self.run, self.with.iter().find(script)) {
             (Some(run), _) => (run.clone(), false),
             (None, Some(script)) if is_script_action => (script.value.clone(), true),
+            _ if self.hands_over_commands() => {
+                handed_over = true;
+                let commands = self.with.iter().filter(|pair| holds_command(&pair.key));
+                let commands = commands.map(|pair| pair.value.as_str()).collect::<Vec<_>>();
+                (commands.join("\n"), false)
+            }
             _ => match self
                 .uses
                 .as_deref()
@@ -609,7 +682,8 @@ impl Step {
             },
         };
         self.runs = Followed::default();
-        let shell = self.shell.as_deref().or(shell).unwrap_or("bash");
+        let named = self.shell.as_deref().or(shell);
+        let shell = named.unwrap_or("bash");
         let language = if code
             || ["python", "node", "perl", "ruby"]
                 .iter()
@@ -617,7 +691,14 @@ impl Step {
         {
             Language::Code
         } else {
-            Language::Shell
+            Language::Shell(match named {
+                Some(name) if name.contains("pwsh") || name.contains("powershell") => {
+                    Some(Dialect::PowerShell)
+                }
+                Some(name) if name.contains("cmd") => Some(Dialect::Cmd),
+                Some(_) => Some(Dialect::Posix),
+                None => None,
+            })
         };
         let directory = self
             .directory
@@ -635,24 +716,127 @@ impl Step {
                 vars.insert(name.to_owned(), vec![format!("./{action}")]);
             }
         }
-        let rounds = matrix
+        let used = |name: &str| source.contains(&format!("matrix.{name}"));
+        let combinations = matrix
             .iter()
-            .filter(|(name, _)| source.contains(&format!("matrix.{name}")))
-            .map(|(_, values)| values.len())
-            .max()
-            .unwrap_or(1)
-            .clamp(1, MAX_MATRIX);
-        for round in 0..rounds {
+            .filter(|(name, values)| used(name) && !values.is_empty())
+            .fold(1, |all: usize, (_, values)| {
+                all.saturating_mul(values.len())
+            });
+        if combinations > MAX_MATRIX {
+            self.runs.not_followed.insert(format!(
+                "its matrix makes {combinations} different commands, and only {MAX_MATRIX} were \
+                 tried"
+            ));
+        }
+        for round in 0..combinations.min(MAX_MATRIX) {
+            // Every combination if there are few. Otherwise as many values of each key as fit.
+            let mut place = 1;
             for (name, values) in matrix.iter().filter(|(_, values)| !values.is_empty()) {
+                let at = if combinations > MAX_MATRIX {
+                    round
+                } else {
+                    round / place
+                };
+                if used(name) {
+                    place *= values.len();
+                }
                 vars.insert(
                     format!("matrix.{name}"),
-                    vec![values[round % values.len()].clone()],
+                    vec![values[at % values.len()].clone()],
                 );
             }
             self.runs
                 .merge(follow::follow(repo, &source, language, &vars, &directory));
         }
+        if handed_over {
+            self.runs.merge(self.agents_in_inputs());
+            // The action decides what language its input is in, so this need not be a shell script.
+            for (_, why) in std::mem::take(&mut self.runs.unread) {
+                self.runs.merge(follow::follow(
+                    repo,
+                    &source,
+                    Language::Code,
+                    &vars,
+                    &directory,
+                ));
+                self.runs.not_followed.insert(format!(
+                    "the command given to `{}` could not be read as a shell script ({why})",
+                    self.uses.as_deref().unwrap_or_default()
+                ));
+            }
+        }
     }
+
+    /// Whether the step uses an action from elsewhere that this scanner knows nothing about. It
+    /// may run the commands it is given.
+    fn hands_over_commands(&self) -> bool {
+        self.uses.as_deref().is_some_and(|uses| {
+            !uses.starts_with("./")
+                && !uses.starts_with("docker://")
+                && agents::action_agent(uses).is_none()
+        })
+    }
+
+    /// Agents that single lines of the other inputs seem to start. Text for people is left out.
+    fn agents_in_inputs(&self) -> Followed {
+        let mut found = Followed::default();
+        for pair in &self.with {
+            let words = key_words(&pair.key);
+            if !holds_command(&pair.key) && !words.iter().any(|word| PROSE.contains(&word.as_str()))
+            {
+                found.agents.extend(follow::agents_in_lines(&pair.value));
+            }
+        }
+        found
+    }
+}
+
+/// Words in the names of inputs that hold text for people or models.
+const PROSE: &[&str] = &[
+    "body",
+    "changelog",
+    "comment",
+    "description",
+    "instructions",
+    "message",
+    "notes",
+    "prompt",
+    "summary",
+    "text",
+    "title",
+];
+
+/// The words of an input's name, in lowercase: `runCmd` and `run-cmd` are `run` and `cmd`.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in key.chars() {
+        if !c.is_ascii_alphanumeric() || (lower && c.is_ascii_uppercase()) {
+            words.push(String::new());
+        }
+        lower = c.is_ascii_lowercase();
+        if let Some(word) = words.last_mut()
+            && c.is_ascii_alphanumeric()
+        {
+            word.push(c.to_ascii_lowercase());
+        }
+    }
+    words
+}
+
+/// Whether an action's input holds a command, going by its name: `command`, `runCmd`, `script`,
+/// `on_retry_command`, `inlineScript`.
+fn holds_command(key: &str) -> bool {
+    key_words(key).iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "run" | "exec" | "execute" | "commands" | "scripts"
+        ) || ["command", "cmd", "script"]
+            .iter()
+            .any(|end| word.ends_with(end))
+            && !["typescript", "javascript", "transcript"].contains(&word.as_str())
+    })
 }
 
 /// Adds `step`, and the steps of the local action it uses with its inputs in place.
@@ -709,7 +893,7 @@ fn include_step(
     inputs.extend(
         step.with
             .iter()
-            .map(|pair| (pair.key.clone(), pair.value.clone())),
+            .map(|pair| (pair.key.to_ascii_lowercase(), pair.value.clone())),
     );
     let runs = action.get("runs");
     let using = runs
@@ -731,6 +915,17 @@ fn include_step(
         return;
     }
     let outer = step.clone();
+    // An action's inputs are text, and the text `false` counts as true.
+    let texts = inputs
+        .iter()
+        .map(|(name, value)| {
+            let value = match value.as_str() {
+                "true" | "false" => format!("${{{{ '{value}' }}}}"),
+                _ => value.clone(),
+            };
+            (name.clone(), value)
+        })
+        .collect();
     // Everything each inner step gets a copy of.
     let inherited = size(&outer.env, &outer.conditions) + outer.label().len() + path.len();
     out.push(step);
@@ -747,7 +942,7 @@ fn include_step(
             return;
         }
         let fill = |text: &str| fill(text, "inputs", &inputs, budget);
-        inner.fill(&fill, &inputs, budget, outer.at);
+        inner.fill(&fill, &texts, budget, outer.at);
         inner.name = Some(format!("{} › {}", outer.label(), inner.label()));
         inner.index = outer.index;
         inner.action = Some(path.clone());
@@ -849,6 +1044,7 @@ impl Workflow {
             shell: run_default(&root, "shell"),
             size: source.len(),
             not_followed: Vec::new(),
+            unread: BTreeSet::new(),
         };
         workflow.follow_steps(&Repo::default());
         Ok(workflow)
@@ -858,6 +1054,7 @@ impl Workflow {
     /// (from `workflows`, by path), the steps of its local actions, and the scripts its steps run.
     pub fn follow(&mut self, repo: &Repo, workflows: &BTreeMap<String, Self>) {
         self.not_followed.clear();
+        self.unread.clear();
         let budget = Budget(Cell::new(MAX_INCLUDED));
         let mut jobs = Vec::new();
         for job in std::mem::take(&mut self.jobs) {
@@ -933,12 +1130,12 @@ impl Workflow {
         inputs.extend(
             job.with
                 .iter()
-                .map(|pair| (pair.key.clone(), pair.value.clone())),
+                .map(|pair| (pair.key.to_ascii_lowercase(), pair.value.clone())),
         );
         let secrets = job
             .secrets
             .iter()
-            .map(|pair| (pair.key.clone(), pair.value.clone()))
+            .map(|pair| (pair.key.to_ascii_lowercase(), pair.value.clone()))
             .collect::<BTreeMap<_, _>>();
         let fill = |text: &str| {
             let text = fill(text, "inputs", &inputs, budget);
@@ -1010,6 +1207,22 @@ impl Workflow {
                     shell.as_deref(),
                     directory.as_deref(),
                 );
+                for (file, why) in &step.runs.unread {
+                    let (file, what) = match file {
+                        Some(file) => (file.clone(), "this script".to_owned()),
+                        None => (
+                            self.path.clone(),
+                            format!(
+                                "the script of {} › {}, line {}",
+                                job.id,
+                                step.label(),
+                                step.at.line
+                            ),
+                        ),
+                    };
+                    self.unread
+                        .insert((file, format!("{what} was not read to the end: {why}")));
+                }
                 for problem in &step.runs.not_followed {
                     self.not_followed.push((step.at, problem.clone()));
                 }
@@ -1066,6 +1279,40 @@ impl Workflow {
         }
         for (text, _) in step.texts() {
             found.extend(secrets_in(text));
+        }
+        found
+    }
+
+    /// Credentials that earlier steps of the job made and this one receives, such as the token of
+    /// a GitHub App. They stand as they are written: `steps.app.outputs.token`.
+    #[must_use]
+    pub fn made_credentials(job: &Job, step: &Step) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for (text, _) in step.texts() {
+            for hit in STEP_OUTPUT.captures_iter(text) {
+                let output = hit[2].to_ascii_lowercase();
+                let certain = output.ends_with("token")
+                    || ["password", "secret", "credential"]
+                        .iter()
+                        .any(|word| output.contains(word));
+                let maker = job.steps.iter().find(|step| {
+                    let id = step.id.as_deref();
+                    id.is_some_and(|id| id.eq_ignore_ascii_case(&hit[1]))
+                });
+                // A script's `token` may be anything, unless it had a secret to make it from.
+                let made = maker.is_some_and(|maker| {
+                    (certain && maker.uses.is_some())
+                        || ((certain || output.contains("key"))
+                            && maker.texts().any(|(text, _)| {
+                                secrets_in(text)
+                                    .iter()
+                                    .any(|name| name != "GITHUB_TOKEN" && !is_model_secret(name))
+                            }))
+                });
+                if made && !is_model_secret(&output) {
+                    found.insert(hit[0].to_owned());
+                }
+            }
         }
         found
     }
@@ -1138,7 +1385,21 @@ impl Workflow {
 
 #[allow(clippy::expect_used)]
 static SECRET_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"secrets\.([A-Za-z_][A-Za-z0-9_]*)|secrets\[\s*['"]([^'"]+)['"]\s*\]"#)
+    Regex::new(r#"(?i)secrets\.([A-Z_][A-Z0-9_]*)|secrets\[\s*['"]([^'"]+)['"]\s*\]"#)
+        .expect("valid pattern")
+});
+
+/// References that may be to any secret: all of them at once, or one that is named at run time.
+#[allow(clippy::expect_used)]
+static ANY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)tojson\(\s*secrets\s*\)|\bsecrets\.\*|\bsecrets\[\s*[^'"\]\s][^\]\n]*\]"#)
+        .expect("valid pattern")
+});
+
+/// `steps.ID.outputs.NAME` inside an expression.
+#[allow(clippy::expect_used)]
+static STEP_OUTPUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bsteps\.([A-Z_][A-Z0-9_-]*)\.outputs\.([A-Z_][A-Z0-9_-]*)")
         .expect("valid pattern")
 });
 
@@ -1149,7 +1410,7 @@ static EXPRESSION: LazyLock<Regex> =
 /// `inputs.NAME` or `secrets.NAME` inside an expression.
 #[allow(clippy::expect_used)]
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(inputs|secrets)\.([A-Za-z_][A-Za-z0-9_-]*)").expect("valid pattern")
+    Regex::new(r"(?i)\b(inputs|secrets)\.([A-Za-z_][A-Za-z0-9_-]*)").expect("valid pattern")
 });
 
 /// Event fields an attacker controls, after GitHub Security Lab's list of untrusted inputs.
@@ -1179,13 +1440,19 @@ static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid pattern")
 });
 
-/// Names of the secrets a text references.
+/// Names of the secrets a text references, in uppercase, since GitHub ignores their case. A
+/// reference that may be to any secret stands for itself.
 #[must_use]
 pub fn secrets_in(text: &str) -> BTreeSet<String> {
     SECRET_REFERENCE
         .captures_iter(text)
         .filter_map(|captures| captures.get(1).or_else(|| captures.get(2)))
-        .map(|name| name.as_str().to_owned())
+        .map(|name| name.as_str().to_ascii_uppercase())
+        .chain(
+            ANY_SECRET
+                .find_iter(text)
+                .map(|hit| hit.as_str().to_owned()),
+        )
         .collect()
 }
 

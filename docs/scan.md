@@ -56,7 +56,12 @@ binaries are published.
   Commands are read as a shell reads them, so the spelling does not matter:
   - package runners (`npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `uvx`), a path to the program, and
     wrappers such as `timeout`, `env`, `sudo`, `docker run` and `bash -c`;
-  - continued lines, quotes, here-documents, substitutions and variables the workflow sets.
+  - continued lines, quotes, here-documents, substitutions and variables the workflow sets;
+  - commands handed to another action, such as one that retries or connects over SSH, in an input
+    whose name says so (`command`, `script`, `runCmd`).
+
+  As a cross-check, each line that would start one of the best-known agents counts too, unless the
+  line plainly holds text, such as an `echo` or a commit message.
 - **Scripts.** A step is followed into the repository's own files: shell, Python and JavaScript
   scripts and what they import, `package.json` scripts, Makefiles, justfiles, local actions and
   local reusable workflows, with matrix values filled in. A step that runs something the scanner
@@ -72,13 +77,23 @@ binaries are published.
     `COLLABORATOR`;
   - a named `github.actor` that is not a bot, and pull requests from the repository itself.
 
-  Any other condition counts as no gate.
-- **Authority in reach.** The agent's own step always sees its inputs and environment. With a shell
+  Any other condition counts as no gate. So does an `if:` with anything outside its `${{ }}`, even a
+  space or the line break that ends a `|` block: GitHub treats it as text, and text is true.
+
+  One gate is not in an `if:`. `anthropics/claude-code-action`
+  [refuses accounts without write access](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md)
+  on issues, pull requests, comments and reviews, so it counts as gated there. Setting
+  `allowed_non_write_users` or `allowed_bots` opens it. Copies of the action and its base action are
+  not counted, and neither are checks that other actions make.
+- **Authority in reach.** The agent's own step always sees its inputs and environment, including
+  tokens that earlier steps made, such as a GitHub App's. With a shell
   it sees every secret of its job, because code on the runner can read the runner's memory.
   An agent limited to commands that only read or label is treated as having no shell.
   `gh api` counts as reading only when one exact address is allowed, because it can also write.
   Model-provider keys are reported separately from authority: leaking one costs money but grants
   nothing over the repository.
+  Some actions let their agent run commands without being told to: `run-gemini-cli` always passes
+  `--yolo`, and `openai/codex-action` allows commands in a sandbox.
 - **Cache scope.** Untrusted events run in the default branch's context, so code they run can write
   cache entries that scheduled and release workflows restore.
 - **Agent-to-agent.** Events created with `GITHUB_TOKEN` never start workflows, so an agent can only
@@ -97,6 +112,12 @@ A file the scanner could not analyze is a SAN301 finding, never a pass:
 - the JSON report lists it under `errors`;
 - the SARIF report has a result, an error under `toolExecutionNotifications`, and
   `executionSuccessful: false`.
+
+A script that ends inside a quote, a here-document or a `${` counts as not analyzed too. The scanner
+may have taken commands for text.
+
+Accepting a SAN301 finding, as described below, takes it out of the exit status. The report still
+says `INCOMPLETE`, and SARIF still says `executionSuccessful: false`.
 
 Credentials in such a file are still found, because they are searched for in its text. JSON with
 comments and trailing commas, which VS Code and others accept, is read like any other. A symbolic
@@ -132,16 +153,21 @@ workflow.
 A clean result means that no rule matched in what was read. It does not mean the repository is safe.
 
 What it does not see:
+- **Whose text an agent obeys.** A gate decides who starts the agent, not what the agent reads.
+  Behind a label gate, an outsider's issue in the prompt can still steer it. The scanner reports
+  event text in the prompt of a gated agent as SAN102 at medium. It cannot tell when the agent
+  fetches the text itself.
 - **Other repositories.** A reusable workflow elsewhere gets a note. An action elsewhere does not,
-  unless it is a known agent or takes a prompt and a model key.
+  unless it is a known agent, is given a command, or takes a prompt and a model key.
 - **Values set at run time.** A command built from a step's output, `GITHUB_ENV`, a download or a
   file written earlier in the job is not followed. Where the command itself shows this, it gets a
   note.
-- **Some local files.** Taskfiles and other task runners get a note. A program in a compiled
-  language gets none, and a file over 4 MiB is not read.
+- **Some local files.** Taskfiles and other task runners get a note, and so do `go run` and
+  `cargo run`. Another program in a compiled language gets none, and a file over 4 MiB is not read.
   Scripts and workflows that grow too large, or call each other too deeply, are read in part and get
-  a note.
-- **Agents it does not know**, and calls to a model's API without an agent.
+  a note. So does a matrix with more than 16 combinations in one command.
+- **Agents it does not know**, and calls to a model's API without an agent. That includes agents
+  built with a framework in a Python script, such as Google ADK, LangChain or CrewAI.
 - **Gates it does not know.** A check in an earlier job or step, such as a permission lookup, is not
   recognized. The agent is reported as exposed; accept the finding with a reason.
 - **Labels that another workflow applies.** A labeler that runs on anyone's pull request makes a
@@ -158,6 +184,8 @@ It is not a general secret scanner or Actions linter:
 - A password in a command is found after `--password`, in `PGPASSWORD` and `MYSQL_PWD`, and after the
   short option of programs known to read one (`mysql`, `sshpass`, `docker login` and a few others).
   Another program's `-p` is not reported.
+- Not detected: `curl -u user:password`, a password in an `https://` address, and a plain value under
+  a name like `LINEAR_API_KEY` in `.mcp.json` whose form is not known.
 - Run gitleaks and zizmor too (this repository does). They cover template injection, unpinned actions
   and leaked secrets everywhere.
 - Directories of dependencies and build output (`node_modules`, `target`, `vendor` and the like) are

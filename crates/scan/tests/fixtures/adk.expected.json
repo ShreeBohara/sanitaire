@@ -114,6 +114,39 @@
         }
       ],
       "rule": "SAN103",
+      "severity": "critical"
+    },
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/pr-triage.yml",
+        "line": 12
+      },
+      "message": "Gemini CLI may run any shell command (`--yolo`, which this action always passes). An injected instruction becomes code execution on the runner, which can read every secret of the job from the runner's memory.",
+      "name": "exposed-agent-with-shell",
+      "path": [
+        {
+          "kind": "feed",
+          "label": "`pull_request_target` event, which any GitHub user can cause",
+          "location": {
+            "column": 3,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 3
+          },
+          "node": "feed://github/pull_request_target"
+        },
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/pr-triage.yml › triage › Triage the pull request",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/pr-triage.yml",
+            "line": 12
+          },
+          "node": "agent://.github/workflows/pr-triage.yml#triage/1"
+        }
+      ],
+      "rule": "SAN104",
       "severity": "high"
     },
     {
@@ -151,11 +184,34 @@
     },
     {
       "location": {
+        "column": 9,
+        "file": ".github/workflows/gemini-dispatch.yml",
+        "line": 16
+      },
+      "message": "Gemini CLI runs unattended with `--yolo`, which this action always passes; anything it reads at runtime can make it run any command on the runner.",
+      "name": "permission-bypass",
+      "path": [
+        {
+          "kind": "agent",
+          "label": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke › Run Gemini",
+          "location": {
+            "column": 9,
+            "file": ".github/workflows/gemini-dispatch.yml",
+            "line": 16
+          },
+          "node": "agent://.github/workflows/gemini-dispatch.yml#invoke/2"
+        }
+      ],
+      "rule": "SAN203",
+      "severity": "medium"
+    },
+    {
+      "location": {
         "column": 11,
         "file": ".github/workflows/gemini-dispatch.yml",
         "line": 20
       },
-      "message": "`github.event.comment.body` is interpolated into Gemini CLI's input. Whoever can write that text, including an agent posting as a trusted account, can steer the agent.",
+      "message": "`github.event.comment.body` is interpolated into Gemini CLI's input. A gate decides who starts the agent, not whose text it obeys: whoever can write that text can steer it.",
       "name": "untrusted-text-in-agent-prompt",
       "path": [
         {
@@ -294,10 +350,10 @@
     ]
   },
   "summary": {
-    "critical": 1,
+    "critical": 2,
     "high": 2,
     "low": 0,
-    "medium": 2
+    "medium": 3
   },
   "suppressed_summary": {
     "critical": 0,

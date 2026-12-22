@@ -1,6 +1,6 @@
 //! Attack paths through GitHub Actions: rules SAN101 to SAN107 and SAN203 for CI.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 use crate::{
     agents::{AgentUse, Shell},
@@ -182,6 +182,8 @@ pub fn analyze(workflows: &[Workflow], labels: &TemplateLabels) -> Vec<Finding> 
                     .copied()
                     .filter(|trigger| {
                         gate::anyone_can_start(trigger, conditions(job, step), labels)
+                            && !(step.checks_access(&trigger.event)
+                                && step.opening_input().is_none())
                     })
                     .collect::<Vec<_>>();
                 match open.first().copied() {
@@ -223,8 +225,8 @@ fn trusted_agent(
             Finding::new(
                 "SAN102",
                 format!(
-                    "`{context}` is interpolated into {name}'s input. Whoever can write that \
-                     text, including an agent posting as a trusted account, can steer the agent."
+                    "`{context}` is interpolated into {name}'s input. A gate decides who starts the \
+                     agent, not whose text it obeys: whoever can write that text can steer it."
                 ),
                 location(workflow, at),
                 vec![agent_hop(workflow, job, step, agent)],
@@ -261,19 +263,34 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
     let shell = &agent.shell;
     let agent = describe(agent);
     let label_checked = conditions(job, step).any(|condition| condition.contains("label"));
+    let mut why = String::new();
+    if conditions(job, step).any(gate::always_true) {
+        why.push_str(
+            " Its `if:` is always true: with anything outside `${{ }}`, even a space or a line \
+             break, it is text and not a condition.",
+        );
+    } else if label_checked {
+        why.push_str(
+            " The label check does not stop them: once the label is there, or if a template puts \
+             it there, anyone's next edit, comment or push starts the agent.",
+        );
+    }
+    if let Some(input) = step
+        .opening_input()
+        .filter(|_| step.checks_access(&trigger.event))
+    {
+        let _ = write!(
+            why,
+            " This action refuses accounts without write access, but `{input}` lets some in."
+        );
+    }
 
     findings.push(Finding::new(
         "SAN101",
         format!(
             "{agent} runs on `{}`, which any GitHub user can cause. Everything the agent reads \
-             from the event is attacker-controlled.{}",
+             from the event is attacker-controlled.{why}",
             trigger.event,
-            if label_checked {
-                " The label check does not stop them: once the label is there, or if a template \
-                 puts it there, anyone's next edit, comment or push starts the agent."
-            } else {
-                ""
-            }
         ),
         at.clone(),
         vec![feed.clone(), me.clone()],
@@ -320,7 +337,8 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
     } else {
         workflow.step_secrets(job, step)
     };
-    let secrets = authority_secrets(&reachable);
+    let mut secrets = authority_secrets(&reachable);
+    secrets.extend(Workflow::made_credentials(job, step));
     let permissions = workflow.permissions_of(job);
     let writes = permissions.writes();
     let unspecified = matches!(permissions, crate::workflow::Permissions::Unspecified);

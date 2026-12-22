@@ -149,7 +149,11 @@ static CLIS: &[Cli] = &[
         packages: &["@github/copilot"],
         libraries: &["@github/copilot-sdk"],
         headless: &["-p", "--prompt", "--allow-tool"],
-        management: &["login", "logout", "update", "plugin", "init"],
+        management: &[
+            "login", "logout", "update", "plugin", "init",
+            // AWS Copilot, which deploys containers, has the same name.
+            "app", "deploy", "env", "job", "pipeline", "run", "secret", "storage", "svc", "task",
+        ],
         bypasses: &["--allow-all-tools", "--allow-all"],
         open_by_default: None,
     },
@@ -342,8 +346,19 @@ fn package_name(word: &str) -> String {
 impl Cli {
     /// Whether `args` hold a flag or subcommand that only an unattended run uses.
     fn is_headless(&self, args: &[String]) -> bool {
-        args.iter().any(|arg| {
+        args.iter().enumerate().any(|(at, arg)| {
             let flag = arg.split('=').next().unwrap_or(arg);
+            // `agent -p 8080` names a port, and `agent` may be any program.
+            let port = |word: &String| {
+                word.contains(|c: char| c.is_ascii_digit())
+                    && word.chars().all(|c| c.is_ascii_digit() || ".:".contains(c))
+            };
+            if flag == "-p"
+                && !self.shared_programs.is_empty()
+                && args.get(at + 1).is_some_and(port)
+            {
+                return false;
+            }
             self.headless.contains(&flag)
                 || self.bypasses.contains(&flag)
                 || (flag.starts_with("--") && BYPASSES.contains(&flag))
@@ -364,7 +379,7 @@ impl Cli {
 }
 
 /// The agent that `word` names, as a program or a package.
-fn named(word: &str) -> Option<(&'static Cli, bool)> {
+pub(crate) fn named(word: &str) -> Option<(&'static Cli, bool)> {
     let program = program_name(word);
     let package = package_name(word);
     // `nixpkgs#claude-code`
@@ -402,6 +417,38 @@ pub fn started_within(words: &[String]) -> Option<(&'static Cli, usize)> {
         let (cli, _) = named(word)?;
         let args = &words[at + 1..];
         (!cli.manages(args) && cli.is_headless(args)).then_some((cli, at))
+    })
+}
+
+/// Lines that start an unattended agent wherever they stand, by the agent's name. They know
+/// nothing of quotes, so they find an agent also where the reader of commands lost its way.
+#[allow(clippy::expect_used)]
+static LINES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    [
+        (r"claude\s+(?:.*\s)?(?:-p|--print)\b", "Claude Code CLI"),
+        (r"codex\s+(?:exec|e)\b", "Codex CLI"),
+        (r"gemini\s+(?:.*\s)?(?:-p|--prompt|--yolo)\b", "Gemini CLI"),
+        (r"aider\s", "Aider"),
+        (r"opencode\s+run\b", "OpenCode"),
+        (r"cursor-agent\b", "Cursor agent"),
+        (r"goose\s+run\b", "Goose"),
+    ]
+    .into_iter()
+    .map(|(pattern, name)| {
+        let pattern = format!(r"(?:^|[\s;&|(])({pattern})");
+        (
+            Regex::new(&pattern).expect("agent patterns are valid"),
+            name,
+        )
+    })
+    .collect()
+});
+
+/// The agents `line` seems to start, each with where its name begins.
+pub(crate) fn in_line(line: &str) -> impl Iterator<Item = (&'static Cli, usize)> {
+    LINES.iter().filter_map(move |(pattern, name)| {
+        let at = pattern.captures(line)?.get(1)?.start();
+        Some((CLIS.iter().find(|cli| cli.name == *name)?, at))
     })
 }
 
@@ -669,6 +716,59 @@ pub fn shell_of_inputs(inputs: &[(String, String)]) -> Shell {
         })
         .max()
         .unwrap_or(Shell::None)
+}
+
+/// The shell access an agent action gives, with what it does when no input says otherwise.
+#[must_use]
+pub fn shell_of_action(agent: &str, inputs: &[(String, String)]) -> Shell {
+    let given = shell_of_inputs(inputs);
+    let input = |name: &str| {
+        inputs
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map_or("", |(_, value)| value.trim())
+    };
+    let default = match agent {
+        // Its settings can still leave the shell out, or limit it to some commands.
+        "Gemini CLI" if !limits_tools(input("settings")) => {
+            Shell::Unrestricted("`--yolo`, which this action always passes".to_owned())
+        }
+        "Codex"
+            if input("sandbox").is_empty()
+                && input("permission-profile").is_empty()
+                && !input("codex-args").contains("sandbox") =>
+        {
+            Shell::Limited(
+                "commands in a sandbox (`workspace-write`, this action's default)".to_owned(),
+            )
+        }
+        "OpenCode" => {
+            Shell::Unrestricted("OpenCode, which allows every command by default".to_owned())
+        }
+        _ => Shell::None,
+    };
+    given.max(default)
+}
+
+/// Whether Gemini CLI settings name the tools there are, or leave out the shell.
+fn limits_tools(settings: &str) -> bool {
+    let Ok(document) = serde_json::from_str::<Value>(settings) else {
+        // Expressions can keep it from being JSON.
+        return ["\"core\"", "\"coreTools\""]
+            .iter()
+            .any(|key| settings.contains(key));
+    };
+    let list = |pointers: [&str; 2]| {
+        pointers
+            .iter()
+            .find_map(|pointer| document.pointer(pointer)?.as_array())
+    };
+    list(["/tools/core", "/coreTools"]).is_some()
+        || list(["/tools/exclude", "/excludeTools"]).is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool == "run_shell_command" || tool == "ShellTool")
+        })
 }
 
 /// An agent some step runs.

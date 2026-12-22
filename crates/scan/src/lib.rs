@@ -397,6 +397,15 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
             });
         }
     }
+    // Several workflows may run the same script.
+    let mut unread: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (file, why) in workflows.iter().flat_map(|workflow| &workflow.unread) {
+        unread.entry(file).or_default().insert(why);
+    }
+    for (file, why) in unread {
+        let why = why.into_iter().collect::<Vec<_>>().join("; ");
+        walk.fail(file.to_owned(), why);
+    }
     let labels = template_labels(root, &walk.files, &mut collected.notes);
     collected.findings.extend(ci::analyze(&workflows, &labels));
 

@@ -5,6 +5,9 @@
 //! in the script or in the workflow's `env:`. It does not evaluate: both branches of an `if` are
 //! commands, and a value it cannot know stays in the word as written (`$NAME`). For a scanner that
 //! is the safe direction, since a command that might run counts as one that does.
+//!
+//! A quote it misreads could swallow the rest of a script. So it says when something is still open
+//! at the end ([`Script::open`]), and whoever asks must not take such a script as read.
 
 use std::collections::BTreeMap;
 
@@ -50,6 +53,9 @@ pub struct Script {
     pub assigned: Vec<String>,
     /// Whether a limit was reached, so that some of the script was not read.
     pub cut_short: bool,
+    /// What was still open when the script ended, such as a quote. The commands after it may have
+    /// been taken for text.
+    pub open: Option<&'static str>,
     /// How much text variables have added so far.
     expanded: usize,
     /// How much was copied for subshells so far.
@@ -72,14 +78,128 @@ fn weight(items: &[String]) -> usize {
     items.iter().map(|item| item.len() + 32).sum()
 }
 
+/// The language a script is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// `sh`, `bash` and their like.
+    Posix,
+    /// `PowerShell`, where a backtick escapes and a backslash does not.
+    PowerShell,
+    /// `cmd.exe`, where `'` is an ordinary character and `^` escapes.
+    Cmd,
+}
+
 /// Reads `source`. `vars` holds the variables known at its start, and is updated with those the
 /// script assigns.
 #[must_use]
 pub fn read(source: &str, vars: &mut Vars) -> Script {
+    read_as(source, vars, Dialect::Posix)
+}
+
+/// The same for a script in `dialect`.
+#[must_use]
+pub fn read_as(source: &str, vars: &mut Vars, dialect: Dialect) -> Script {
     let mut script = Script::default();
     let source = source.replace("\r\n", "\n");
-    Reader::new(&source, vars, &mut script, 0).run();
+    if dialect == Dialect::Cmd {
+        read_cmd(&source, vars, &mut script);
+    } else {
+        let mut reader = Reader::new(&source, vars, &mut script, 0);
+        reader.power = dialect == Dialect::PowerShell;
+        reader.run();
+    }
     script
+}
+
+/// Reads a batch script. Its quotes end with the line, so nothing stays open.
+fn read_cmd(source: &str, vars: &mut Vars, out: &mut Script) {
+    let mut command = Command::default();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = source.chars().peekable();
+    loop {
+        let c = chars.next();
+        let ends_line = matches!(c, None | Some('\n'));
+        match c {
+            Some('^') if !quoted => match chars.next() {
+                // A continued line goes on where the next one starts.
+                Some('\n') | None => {}
+                Some(next) => word.get_or_insert_default().push(next),
+            },
+            Some('"') => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            Some(c) if !ends_line && (quoted || !" \t&|()".contains(c)) => {
+                word.get_or_insert_default().push(c);
+            }
+            _ => {
+                quoted = false;
+                if let Some(word) = word.take() {
+                    let word = percent_variables(&word, vars, out);
+                    let word = word.trim_start_matches('@');
+                    // `call x` runs x.
+                    if !(command.words.is_empty() && word.eq_ignore_ascii_case("call")) {
+                        command.words.push(word.to_owned());
+                    }
+                }
+                if matches!(c, Some(' ' | '\t')) {
+                    continue;
+                }
+                if out.commands.len() >= MAX_COMMANDS {
+                    out.cut_short = true;
+                    return;
+                }
+                let done = std::mem::take(&mut command);
+                let mut words = done.words.iter();
+                let first = words.next().map(|word| word.to_ascii_lowercase());
+                if first.as_deref() == Some("set")
+                    && let Some((name, value)) = words.next().and_then(|word| assignment(word))
+                {
+                    out.assigned.push(value.to_owned());
+                    vars.insert(name.to_owned(), vec![value.to_owned()]);
+                }
+                let comment = first.is_some_and(|word| word == "rem" || word.starts_with("::"));
+                if comment && !ends_line {
+                    // `&` and the like are part of a comment.
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                } else if !comment && !done.words.is_empty() {
+                    out.commands.push(done);
+                }
+                command.piped = c == Some('|');
+            }
+        }
+        if c.is_none() {
+            return;
+        }
+    }
+}
+
+/// `word` with every known `%NAME%` replaced.
+fn percent_variables(word: &str, vars: &Vars, out: &mut Script) -> String {
+    let mut text = String::new();
+    let mut rest = word;
+    while let Some((before, after)) = rest.split_once('%') {
+        text.push_str(before);
+        let known = after
+            .split_once('%')
+            .and_then(|(name, after)| Some((vars.get(name)?, after)));
+        match known {
+            Some((items, after)) if charge(&mut out.expanded, || weight(items), MAX_EXPANDED) => {
+                text.push_str(&items.join(" "));
+                rest = after;
+            }
+            _ => {
+                text.push('%');
+                rest = after;
+            }
+        }
+    }
+    text + rest
 }
 
 /// Splits `text` into words as a shell would, ignoring command boundaries.
@@ -140,6 +260,10 @@ struct Reader<'a> {
     pending: Vec<(String, bool)>,
     /// How many `if`, `case` and loops are open. What they assign may or may not happen.
     branches: usize,
+    /// Whether this is `PowerShell`.
+    power: bool,
+    /// Whether this is the inside of `NAME=( … )`, where a line break only separates items.
+    array: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -155,6 +279,28 @@ impl<'a> Reader<'a> {
             redirect: Redirect::None,
             pending: Vec::new(),
             branches: 0,
+            power: false,
+            array: false,
+        }
+    }
+
+    /// Notes that `what` was still open at the end.
+    fn left_open(&mut self, what: &'static str) {
+        self.out.open.get_or_insert(what);
+    }
+
+    /// Reads the substitutions in `text`, which is not a command itself.
+    fn substitutions(&mut self, text: &str) {
+        if !(text.contains("$(") || (text.contains('`') && !self.power)) {
+            return;
+        }
+        if let Some(mut vars) = self.subshell() {
+            // Whether quotes pair up in text says nothing about the script.
+            let open = self.out.open;
+            let mut reader = Reader::new(text, &mut vars, self.out, self.depth + 1);
+            reader.power = self.power;
+            reader.double_quoted(None);
+            self.out.open = open;
         }
     }
 
@@ -192,9 +338,22 @@ impl<'a> Reader<'a> {
                 // PowerShell's line continuation. In a POSIX shell a backtick right before a line
                 // break would open a substitution, which nobody writes.
                 '`' if self.peek(1) == Some('\n') => self.at += 2,
+                '`' if self.power => {
+                    if let Some(next) = self.peek(1) {
+                        self.push_char(next);
+                    }
+                    self.at += 2;
+                }
+                '<' if self.power && self.peek(1) == Some('#') => {
+                    while self.at < self.chars.len() && !self.starts_with("#>") {
+                        self.at += 1;
+                    }
+                    self.at += 2;
+                }
+                '@' if self.power && self.word.is_none() && self.here_string() => {}
                 // The one of cmd.exe.
                 '^' if self.peek(1) == Some('\n') => self.at += 2,
-                '\\' => {
+                '\\' if !self.power => {
                     if let Some(next) = self.peek(1) {
                         self.push_char(next);
                     }
@@ -215,17 +374,27 @@ impl<'a> Reader<'a> {
                         self.at += 1;
                     }
                 }
-                '\n' => {
+                '\n' if !self.array => {
                     self.end_command(false);
                     self.at += 1;
                 }
-                ' ' | '\t' => {
+                ' ' | '\t' | '\n' => {
                     self.end_word();
                     self.at += 1;
                 }
                 '<' | '>' => self.redirection(),
                 '&' if self.peek(1) == Some('>') => self.at += 1,
                 '(' if self.array_starts() => self.array(),
+                '(' if self.word.is_none() && self.peek(1) == Some('(') && !self.power => {
+                    match self.arithmetic(2) {
+                        // `(( n = 1 << 2 ))` computes; its `<<` opens no here-document.
+                        Some(inner) => self.substitutions(&inner),
+                        None => {
+                            self.end_command(false);
+                            self.at += 1;
+                        }
+                    }
+                }
                 '|' => {
                     let or = self.peek(1) == Some('|');
                     self.end_command(!or);
@@ -253,10 +422,74 @@ impl<'a> Reader<'a> {
         while let Some(c) = self.peek(0) {
             self.at += 1;
             if c == '\'' {
-                break;
+                if self.power && self.peek(0) == Some('\'') {
+                    self.at += 1;
+                } else {
+                    return;
+                }
             }
             self.push_char(c);
         }
+        self.left_open("a quote");
+    }
+
+    /// Reads `PowerShell`'s `@' … '@` and `@" … "@`, which end at the start of a line.
+    fn here_string(&mut self) -> bool {
+        let Some(quote @ ('"' | '\'')) = self.peek(1) else {
+            return false;
+        };
+        if self.peek(2) != Some('\n') {
+            return false;
+        }
+        self.at += 2;
+        let start = self.at + 1;
+        while self.at < self.chars.len()
+            && !(self.peek(0) == Some('\n')
+                && self.peek(1) == Some(quote)
+                && self.peek(2) == Some('@'))
+        {
+            self.at += 1;
+        }
+        let end = self.at.max(start).min(self.chars.len());
+        let body = self.chars[start.min(end)..end].iter().collect::<String>();
+        if self.at >= self.chars.len() {
+            self.left_open("a here-string");
+        }
+        self.at += 3;
+        if quote == '"' {
+            self.substitutions(&body);
+        }
+        self.push(&body);
+        true
+    }
+
+    /// The text of `(( … ))`, whose content starts `skip` characters ahead, if this is one and not
+    /// two subshells. Moves past it.
+    fn arithmetic(&mut self, skip: usize) -> Option<String> {
+        let start = self.at + skip;
+        let mut depth = 2;
+        let mut at = start;
+        while let Some(c) = self.chars.get(at) {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 1 {
+                break;
+            }
+            at += 1;
+        }
+        // A hostile script could make every one of its parentheses look through all of it.
+        if !charge(&mut self.out.copied, || at - start, MAX_COPIED) {
+            self.out.cut_short = true;
+            return None;
+        }
+        if self.chars.get(at + 1) != Some(&')') || depth != 1 {
+            return None;
+        }
+        self.at = at + 2;
+        Some(self.chars[start..at].iter().collect())
     }
 
     /// Reads up to `end` (or the end of the text), expanding as inside double quotes.
@@ -264,10 +497,21 @@ impl<'a> Reader<'a> {
         while let Some(c) = self.peek(0) {
             if Some(c) == end {
                 self.at += 1;
-                break;
+                if self.power && self.peek(0) == end {
+                    self.push_char(c);
+                    self.at += 1;
+                    continue;
+                }
+                return;
             }
             match c {
-                '\\' => {
+                '`' if self.power => {
+                    if let Some(next) = self.peek(1) {
+                        self.push_char(next);
+                    }
+                    self.at += 2;
+                }
+                '\\' if !self.power => {
                     match self.peek(1) {
                         Some('\n') => {}
                         Some(next @ ('"' | '\\' | '$' | '`')) => self.push_char(next),
@@ -286,38 +530,69 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        if end.is_some() {
+            self.left_open("a quote");
+        }
     }
 
     /// Reads an expansion that starts at `$` or a backtick.
     fn expansion(&mut self, quoted: bool) {
         if self.starts_with("${{") {
             let start = self.at;
-            while self.at < self.chars.len() && !self.starts_with("}}") {
+            let mut text = false;
+            while self.at < self.chars.len() && (text || !self.starts_with("}}")) {
+                // Its strings may hold braces: `fromJSON('{"a":{}}')`.
+                text ^= self.peek(0) == Some('\'');
                 self.at += 1;
+            }
+            if self.at >= self.chars.len() {
+                self.left_open("`${{`");
             }
             let inner = self.chars[(start + 3).min(self.at)..self.at]
                 .iter()
                 .collect::<String>();
             self.at = (self.at + 2).min(self.chars.len());
-            let name = inner.trim();
-            let name = name.strip_prefix("env.").unwrap_or(name);
+            let mut name = inner.trim().to_owned();
+            // GitHub ignores the case of `env`, `github` and `matrix`.
+            if let Some((context, _)) = name.split_once('.') {
+                let context = context.to_ascii_lowercase();
+                name.replace_range(..context.len(), &context);
+            }
+            let name = name.strip_prefix("env.").unwrap_or(&name);
             let raw = self.chars[start..self.at].iter().collect::<String>();
             self.insert(name, &raw, quoted);
-        } else if self.starts_with("$((") {
-            let inner = self.balanced(2);
-            self.push(&format!("$({inner})"));
+        } else if self.starts_with("$((")
+            && let Some(inner) = self.arithmetic(3)
+        {
+            self.substitutions(&inner);
+            self.push(&format!("$(({inner}))"));
+        } else if self.starts_with("$[")
+            && !self.power
+            && let Some(length) = self.chars[self.at..]
+                .iter()
+                .take(MAX_WORD)
+                .take_while(|c| **c != '\n')
+                .position(|c| *c == ']')
+        {
+            // The old way to write `$((…))`.
+            let end = self.at + length + 1;
+            let text = self.chars[self.at..end].iter().collect::<String>();
+            self.at = end;
+            self.substitutions(&text);
+            self.push(&text);
         } else if self.starts_with("$(") {
             let inner = self.balanced(2);
             self.nested(&inner);
             self.push(&format!("$({inner})"));
         } else if self.starts_with("${") {
             let start = self.at;
-            while self.peek(0).is_some_and(|c| c != '}') {
-                self.at += 1;
+            let closed = self.skip_braces(quoted, 0);
+            if !closed {
+                self.left_open("`${`");
             }
-            let inner = self.chars[start + 2..self.at].iter().collect::<String>();
-            self.at = (self.at + 1).min(self.chars.len());
             let raw = self.chars[start..self.at].iter().collect::<String>();
+            let inner = raw[2..raw.len() - usize::from(closed)].to_owned();
+            self.substitutions(&inner);
             let end = match inner.chars().next() {
                 Some('@' | '*') => 1,
                 _ => inner
@@ -325,7 +600,10 @@ impl<'a> Reader<'a> {
                     .unwrap_or(inner.len()),
             };
             let (name, rest) = inner.split_at(end);
-            let default = rest.strip_prefix(':').unwrap_or(rest).strip_prefix('-');
+            let default = rest
+                .strip_prefix(':')
+                .unwrap_or(rest)
+                .strip_prefix(['-', '=']);
             match default {
                 Some(default) if !self.vars.contains_key(name) => {
                     let default = default.trim_matches(['"', '\'']).to_owned();
@@ -349,6 +627,9 @@ impl<'a> Reader<'a> {
                 self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
             }
             let end = self.at.min(self.chars.len());
+            if end == self.chars.len() {
+                self.left_open("a substitution");
+            }
             let inner = self.chars[start.min(end)..end].iter().collect::<String>();
             self.at = (end + 1).min(self.chars.len());
             self.nested(&inner);
@@ -356,7 +637,11 @@ impl<'a> Reader<'a> {
         } else if !quoted && self.peek(1) == Some('\'') {
             self.at += 2;
             self.push("");
-            while let Some(c) = self.peek(0) {
+            loop {
+                let Some(c) = self.peek(0) else {
+                    self.left_open("a quote");
+                    break;
+                };
                 self.at += 1;
                 match c {
                     '\'' => break,
@@ -458,6 +743,9 @@ impl<'a> Reader<'a> {
         self.at = start;
         self.skip_group(0);
         let end = self.at.min(self.chars.len());
+        if end == self.chars.len() {
+            self.left_open("a parenthesis");
+        }
         self.at = (end + 1).min(self.chars.len());
         self.chars[start.min(end)..end].iter().collect()
     }
@@ -469,7 +757,15 @@ impl<'a> Reader<'a> {
         let mut documents: Vec<(String, bool)> = Vec::new();
         while let Some(c) = self.peek(0) {
             match c {
-                '\\' => self.at += 1,
+                '\\' if !self.power => self.at += 1,
+                '`' if self.power => self.at += 1,
+                '$' if self.starts_with("${") && nesting < MAX_NESTING => {
+                    self.skip_braces(false, nesting + 1);
+                    continue;
+                }
+                '(' if self.peek(1) == Some('(') && !self.power && self.arithmetic(2).is_some() => {
+                    continue;
+                }
                 '\'' => {
                     self.at += 1;
                     while self.peek(0).is_some_and(|c| c != '\'') {
@@ -483,7 +779,7 @@ impl<'a> Reader<'a> {
                     }
                 }
                 '<' if self.starts_with("<<<") => self.at += 2,
-                '<' if self.starts_with("<<") => {
+                '<' if self.starts_with("<<") && !self.power => {
                     self.at += 2;
                     let strip_tabs = self.peek(0) == Some('-');
                     self.at += usize::from(strip_tabs);
@@ -527,21 +823,74 @@ impl<'a> Reader<'a> {
     /// Moves from an opening double quote to the closing one.
     fn skip_double_quoted(&mut self, nesting: usize) {
         self.at += 1;
+        let escape = if self.power { '`' } else { '\\' };
         while self.peek(0).is_some_and(|c| c != '"') {
             if self.starts_with("$(") && nesting < MAX_NESTING {
                 self.at += 2;
                 self.skip_group(nesting + 1);
                 self.at += 1;
+            } else if self.starts_with("${") && nesting < MAX_NESTING {
+                self.skip_braces(true, nesting + 1);
             } else {
-                self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
+                self.at += if self.peek(0) == Some(escape) { 2 } else { 1 };
             }
         }
+    }
+
+    /// Moves from `${` past the brace that closes it, past quotes and expansions inside. Returns
+    /// whether there is one.
+    fn skip_braces(&mut self, quoted: bool, nesting: usize) -> bool {
+        self.at += 2;
+        if self.peek(0) == Some('{') {
+            // `${{ … }}`, a value that GitHub fills in.
+            while self.at < self.chars.len() && !self.starts_with("}}") {
+                self.at += 1;
+            }
+            self.at = (self.at + 2).min(self.chars.len());
+            return true;
+        }
+        while let Some(c) = self.peek(0) {
+            match c {
+                '}' => {
+                    self.at += 1;
+                    return true;
+                }
+                '\\' if !self.power => self.at += 2,
+                // Between double quotes, a single one is mostly an ordinary character:
+                // `"${name:-it's}"`.
+                '\'' if !quoted => {
+                    self.at += 1;
+                    while self.peek(0).is_some_and(|c| c != '\'') {
+                        self.at += 1;
+                    }
+                    self.at += 1;
+                }
+                '\'' if self.starts_with("'}'") || self.starts_with("'\"'") => self.at += 3,
+                '"' if nesting < MAX_NESTING => {
+                    self.skip_double_quoted(nesting + 1);
+                    self.at += 1;
+                }
+                '$' if self.starts_with("$(") && nesting < MAX_NESTING => {
+                    self.at += 2;
+                    self.skip_group(nesting + 1);
+                    self.at += 1;
+                }
+                '$' if self.starts_with("${") && nesting < MAX_NESTING => {
+                    self.skip_braces(quoted, nesting + 1);
+                }
+                _ => self.at += 1,
+            }
+        }
+        self.at = self.at.min(self.chars.len());
+        false
     }
 
     /// Reads the commands of a substitution.
     fn nested(&mut self, inner: &str) {
         if let Some(mut vars) = self.subshell() {
-            Reader::new(inner, &mut vars, self.out, self.depth + 1).run();
+            let mut reader = Reader::new(inner, &mut vars, self.out, self.depth + 1);
+            reader.power = self.power;
+            reader.run();
         }
     }
 
@@ -561,6 +910,10 @@ impl<'a> Reader<'a> {
             return;
         }
         self.end_word();
+        if self.power && self.starts_with("<<") {
+            // Not PowerShell after all.
+            self.left_open("a here-document");
+        }
         let (redirect, length) = if self.starts_with("<<<") {
             (Redirect::HereString, 3)
         } else if self.starts_with("<<-") {
@@ -596,17 +949,14 @@ impl<'a> Reader<'a> {
                 copied: self.out.copied,
                 ..Script::default()
             };
-            // Line breaks separate an array's items, not commands.
-            Reader::new(
-                &inner.replace('\n', " "),
-                &mut vars,
-                &mut inside,
-                self.depth + 1,
-            )
-            .run();
+            let mut reader = Reader::new(&inner, &mut vars, &mut inside, self.depth + 1);
+            reader.power = self.power;
+            reader.array = true;
+            reader.run();
             self.out.expanded = inside.expanded;
             self.out.copied = inside.copied;
             self.out.cut_short |= inside.cut_short;
+            self.out.open = self.out.open.or(inside.open);
             let last = inside.commands.pop();
             // Substitutions inside the array are commands; its own items come last.
             self.out.commands.extend(inside.commands);
@@ -633,6 +983,14 @@ impl<'a> Reader<'a> {
             return;
         };
         match std::mem::replace(&mut self.redirect, Redirect::None) {
+            // The body of `function name {` and `coproc name {` is commands.
+            Redirect::None
+                if word == "{"
+                    && self.command.words.len() == 2
+                    && ["function", "coproc"].contains(&self.command.words[0].as_str()) =>
+            {
+                self.command.words.clear();
+            }
             Redirect::None => self.command.words.push(word),
             Redirect::Drop => {}
             Redirect::Input => self.command.stdin_file = Some(word),
@@ -728,19 +1086,19 @@ impl<'a> Reader<'a> {
     /// Reads a here-document's body. `at` is at the line break before it, and ends at the one
     /// after its delimiter.
     fn here_document(&mut self, delimiter: &str, strip_tabs: bool) -> String {
-        let body = self.document_lines(delimiter, strip_tabs);
-        // Substitutions in the body run too, whatever reads it.
-        if (body.contains("$(") || body.contains('`'))
-            && let Some(mut vars) = self.subshell()
-        {
-            Reader::new(&body, &mut vars, self.out, self.depth + 1).double_quoted(None);
+        let (body, closed) = self.document_lines(delimiter, strip_tabs);
+        if !closed {
+            self.left_open("a here-document");
         }
+        // Substitutions in the body run too, whatever reads it.
+        self.substitutions(&body);
         body
     }
 
-    /// The lines from the next one to `delimiter`.
-    fn document_lines(&mut self, delimiter: &str, strip_tabs: bool) -> String {
+    /// The lines from the next one to `delimiter`, and whether there is one.
+    fn document_lines(&mut self, delimiter: &str, strip_tabs: bool) -> (String, bool) {
         let mut body = String::new();
+        let mut closed = false;
         while self.at < self.chars.len() {
             self.at += 1;
             let start = self.at.min(self.chars.len());
@@ -756,13 +1114,14 @@ impl<'a> Reader<'a> {
                 &line
             };
             if line == delimiter {
+                closed = true;
                 break;
             }
             body.push_str(line);
             body.push('\n');
         }
         self.at = self.at.min(self.chars.len());
-        body
+        (body, closed)
     }
 }
 

@@ -413,6 +413,7 @@ jobs:
         with:
           prompt: ${{{{ github.event.issue.title }}}}
           claude_args: --allowedTools \"{tools}\"
+          allowed_non_write_users: \"*\"
 "
     )
 }
@@ -696,4 +697,448 @@ fn every_sarif_shape_validates() {
         .map(|error| format!("{} at {}", error, error.instance_path()))
         .collect::<Vec<_>>();
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// The next tests hold what an independent review of these changes got past them.
+
+/// `issue_workflow` whose step says `with` in place of `run`: an action and its inputs.
+fn issue_action(uses: &str, with: &str) -> String {
+    let with = with.replace('\n', "\n          ");
+    format!(
+        "on:
+  issues:
+    types: [opened]
+permissions: {{}}
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {uses}
+        with:
+          {with}
+        env:
+          NPM_TOKEN: ${{{{ secrets.NPM_TOKEN }}}}
+"
+    )
+}
+
+#[test]
+fn nothing_in_a_script_hides_the_agent_after_it() {
+    let agent = "claude -p hi --dangerously-skip-permissions";
+    for (index, run) in [
+        "(( n = 1 << 2 ))\nAGENT",
+        "n=$(( 1 << 2 ))\nAGENT",
+        "for ((i = 1 << 1; i < 4; i++)); do\nAGENT\ndone",
+        "x=${a:-\"}\"}\nAGENT",
+        "x=\"${a:-it's}\"\nAGENT",
+        "x=${a:-$(AGENT)}",
+        "function ask { AGENT; }\nask",
+        "coproc AGENT",
+        "git bisect run AGENT",
+        "git submodule foreach 'AGENT'",
+        "git rebase main --exec 'AGENT'",
+        "git config alias.ask '!AGENT'",
+        "trap 'AGENT' EXIT",
+        "Start-Process claude -ArgumentList '-p hi --dangerously-skip-permissions'",
+        "alias ask='AGENT'",
+        "list=(\n  one # it's a comment\n)\nAGENT",
+        "cat issue.md | claude -p '' --dangerously-skip-permissions",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let run = run.replace("AGENT", agent);
+        let report = with_workflow(&format!("hidden-{index}"), &issue_workflow(&run));
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{run}"
+        );
+        assert_eq!(report.errors.len(), 0, "{run}");
+    }
+}
+
+#[test]
+fn a_script_is_read_in_the_language_of_its_shell() {
+    let agent = "claude -p hi --dangerously-skip-permissions";
+    for (index, (shell, before)) in [
+        ("cmd", "echo Don't panic"),
+        ("cmd", "rem \"quoted\ncall"),
+        ("pwsh", "$path = \"C:\\work\\\""),
+        ("pwsh", "Write-Host \"a `\" quote\""),
+        ("pwsh", "<# it's a comment #>"),
+        ("pwsh", "$text = @'\nit's text\n'@"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let run = if before.ends_with("call") {
+            format!("{before} {agent}")
+        } else {
+            format!("{before}\n{agent}")
+        };
+        let workflow = issue_workflow(&run).replace(
+            "        run: |",
+            &format!("        shell: {shell}\n        run: |"),
+        );
+        let report = with_workflow(&format!("dialect-{index}"), &workflow);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{before}"
+        );
+        assert_eq!(report.errors.len(), 0, "{before}");
+    }
+}
+
+#[test]
+fn a_script_that_ends_inside_a_quote_is_not_a_pass() {
+    for (index, run) in [
+        "echo \"unfinished\nmake build",
+        "echo 'unfinished\nmake build",
+        "cat <<END\nmake build",
+        "x=${a:-\nmake build",
+        "x=$(make build",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("open-{index}"), &issue_workflow(run));
+        assert_eq!(rules(&report), ["SAN301"], "{run}");
+        assert!(text::render(&report).contains("INCOMPLETE"), "{run}");
+    }
+    // The file to look at is the script, not the workflow that runs it.
+    let report = repository(
+        "open-file",
+        &[
+            (".github/workflows/agent.yml", &issue_workflow("ci/a.sh")),
+            ("ci/a.sh", "#!/bin/sh\necho \"unfinished\nmake build\n"),
+        ],
+    );
+    assert_eq!(rules(&report), ["SAN301"]);
+    assert_eq!(report.findings[0].location.file, "ci/a.sh");
+}
+
+#[test]
+fn a_line_that_starts_an_agent_is_reported_even_if_the_script_is_misread() {
+    let agent = "claude -p hi --dangerously-skip-permissions";
+    for (index, run) in [
+        "echo \"unfinished\nAGENT",
+        "cat > run.sh <<'END'\nAGENT\nEND\nsh ./other/run.sh",
+        "echo AGENT > run.sh\nsh run.sh",
+        "echo AGENT | sh",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let run = run.replace("AGENT", agent);
+        let report = with_workflow(&format!("line-{index}"), &issue_workflow(&run));
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{run}"
+        );
+    }
+    // Text about an agent stays text.
+    for (index, run) in [
+        "echo \"Run claude -p to try it\"",
+        "git commit -m \"docs: explain claude -p and codex exec\"",
+        "# claude -p hi",
+        "cat > notes.md <<'END'\nclaude -p hi\nEND",
+        "echo \"Usage:\n  claude -p hi\n\"",
+        "git commit -m \"docs: say more\n\nclaude -p works now\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("about-{index}"), &issue_workflow(run));
+        assert_eq!(rules(&report), Vec::<&str>::new(), "{run}");
+    }
+}
+
+#[test]
+fn a_condition_that_is_always_true_is_no_gate() {
+    let trusted = "github.event.comment.author_association == 'OWNER'";
+    for (index, (condition, gated)) in [
+        (format!("${{{{ {trusted} }}}}"), true),
+        (format!("|-\n      ${{{{ {trusted} }}}}"), true),
+        (format!("|\n      ${{{{ {trusted} }}}}"), false),
+        (format!(">\n      ${{{{ {trusted} }}}}"), false),
+        (format!("\"${{{{ {trusted} }}}} \""), false),
+        // Without `${{ }}` the whole text is the expression.
+        (format!("|\n      {trusted}"), true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let workflow = issue_workflow("claude -p hi")
+            .replace("issues:\n    types: [opened]", "issue_comment: {}")
+            .replace("  triage:\n", &format!("  triage:\n    if: {condition}\n"));
+        let report = with_workflow(&format!("always-{index}"), &workflow);
+        assert_eq!(!rules(&report).contains(&"SAN101"), *gated, "{condition}");
+        let explained = text::render(&report).contains("always true");
+        assert_eq!(explained, !gated, "{condition}");
+    }
+}
+
+#[test]
+fn an_earlier_label_does_not_gate_later_comments() {
+    for (index, (on, event)) in [
+        (
+            "pull_request_review_comment: { types: [created] }",
+            "pull_request",
+        ),
+        (
+            "pull_request_review: { types: [submitted] }",
+            "pull_request",
+        ),
+        ("issue_comment: { types: [created] }", "issue"),
+        ("discussion_comment: { types: [created] }", "discussion"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let condition = format!("contains(github.event.{event}.labels.*.name, 'agent')");
+        let workflow = issue_workflow("claude -p hi")
+            .replace("issues:\n    types: [opened]", on)
+            .replace("  triage:\n", &format!("  triage:\n    if: {condition}\n"));
+        let report = with_workflow(&format!("stale-label-{index}"), &workflow);
+        assert!(rules(&report).contains(&"SAN101"), "{on}");
+    }
+}
+
+#[test]
+fn a_command_given_to_another_action_is_read() {
+    let agent = "claude -p hi --dangerously-skip-permissions";
+    for (index, (uses, with)) in [
+        ("nick-fields/retry@v3", "command: AGENT"),
+        ("appleboy/ssh-action@v1", "script: |\n  cd app\n  AGENT"),
+        ("someone/unknown@v1", "runCmd: AGENT"),
+        ("someone/unknown@v1", "on-retry-command: AGENT"),
+        // Any other input, unless it holds text for people.
+        ("someone/unknown@v1", "options: |\n  AGENT"),
+        (
+            "someone/unknown@v1",
+            "action: anthropics/claude-code-base-action@v1\nwith: |\n  claude_args: --dangerously-skip-permissions",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let with = with.replace("AGENT", agent);
+        let report = with_workflow(&format!("handed-{index}"), &issue_action(uses, &with));
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{uses} {with}"
+        );
+    }
+    let report = with_workflow(
+        "handed-text",
+        &issue_action("someone/comment@v1", "body: Run claude -p to try it"),
+    );
+    assert_eq!(rules(&report), Vec::<&str>::new());
+}
+
+#[test]
+fn every_secret_an_agent_reaches_counts() {
+    let workflow = |before: &str, value: &str| {
+        issue_workflow("claude -p hi --dangerously-skip-permissions")
+            .replace("${{ secrets.NPM_TOKEN }}", value)
+            .replace("      - uses: actions/checkout@v5\n", before)
+    };
+    let app = "      - uses: actions/create-github-app-token@v2\n        id: app\n        \
+               with: { app-id: 1, private-key: \"${{ vars.NOT_A_SECRET }}\" }\n";
+    for (index, (before, value, named)) in [
+        (
+            app,
+            "${{ steps.app.outputs.token }}",
+            "steps.app.outputs.token",
+        ),
+        ("", "${{ toJSON(secrets) }}", "toJSON(secrets)"),
+        ("", "${{ Secrets.npm_token }}", "NPM_TOKEN"),
+        ("", "${{ SECRETS['NPM_TOKEN'] }}", "NPM_TOKEN"),
+        ("", "${{ secrets[matrix.name] }}", "secrets[matrix.name]"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("reached-{index}"), &workflow(before, value));
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{value}"
+        );
+        assert!(text::render(&report).contains(named), "{value}");
+    }
+    // The workflow's own token is not a secret of someone's, whatever its case.
+    let report = with_workflow("reached-own", &workflow("", "${{ secrets.github_token }}"));
+    assert_eq!(severity(&report, "SAN103"), None);
+}
+
+#[test]
+fn an_action_that_lets_its_agent_run_commands_says_so() {
+    for (index, (uses, with, expected)) in [
+        (
+            "google-github-actions/run-gemini-cli@v0",
+            "prompt: hi",
+            Some(Severity::High),
+        ),
+        (
+            "google-github-actions/run-gemini-cli@v0",
+            "prompt: hi\nsettings: '{\"tools\": {\"core\": [\"read_file\"]}}'",
+            None,
+        ),
+        (
+            "openai/codex-action@v1",
+            "prompt: hi",
+            Some(Severity::Medium),
+        ),
+        (
+            "openai/codex-action@v1",
+            "prompt: hi\nsandbox: read-only",
+            None,
+        ),
+        (
+            "sst/opencode/github@latest",
+            "prompt: hi",
+            Some(Severity::High),
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("default-{index}"), &issue_action(uses, with));
+        assert_eq!(severity(&report, "SAN104"), *expected, "{uses} {with}");
+    }
+}
+
+#[test]
+fn matrix_values_that_are_not_tried_are_said() {
+    let workflow = |tools: &str| {
+        issue_workflow("${{ matrix.tool }} ${{ matrix.flag }}").replace(
+            "  triage:\n",
+            &format!(
+                "  triage:\n    strategy:\n      matrix:\n        tool: [{tools}]\n        \
+                 flag: ['--version', '-p hi']\n"
+            ),
+        )
+    };
+    let many = (0..17).map(|n| format!("tool{n}")).collect::<Vec<_>>();
+    let report = with_workflow("matrix-many", &workflow(&many.join(", ")));
+    assert!(text::render(&report).contains("only 16 were"));
+    // A few are all tried, in every combination.
+    let report = with_workflow("matrix-few", &workflow("claude, make"));
+    assert!(rules(&report).contains(&"SAN101"));
+    assert!(!text::render(&report).contains("only 16 were"));
+}
+
+#[test]
+fn the_action_that_checks_who_started_it_is_gated() {
+    let workflow = |uses: &str, with: &str| {
+        issue_action(uses, &format!("prompt: hi\n{with}"))
+            .replace("issues:\n    types: [opened]", "issue_comment: {}")
+    };
+    let official = "anthropics/claude-code-action@v1";
+    let report = with_workflow("checks", &workflow(official, ""));
+    assert_eq!(rules(&report), Vec::<&str>::new());
+    for (index, (uses, with)) in [
+        (official, "allowed_non_write_users: \"*\""),
+        (official, "allowed_bots: \"*\""),
+        // These have no such check, or none that is known.
+        ("anthropics/claude-code-base-action@v1", ""),
+        ("anthropics/claude-code-action/base-action@v1", ""),
+        ("someone/claude-code-action@v1", ""),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("checks-{index}"), &workflow(uses, with));
+        assert!(rules(&report).contains(&"SAN101"), "{uses} {with}");
+        if let Some((input, _)) = with.split_once(':') {
+            assert!(text::render(&report).contains(input), "{with}");
+        }
+    }
+}
+
+#[test]
+fn programs_that_share_an_agents_name_are_not_agents() {
+    let report = with_workflow(
+        "namesakes",
+        &issue_workflow("copilot svc deploy --name api\nagent -p 8080\n./agent -p 127.0.0.1:80"),
+    );
+    assert!(!rules(&report).iter().any(|rule| rule.starts_with("SAN10")));
+    let settings =
+        |command: &str| json!({"permissions": {"allow": [format!("Bash({command})")]}}).to_string();
+    let sentence = settings("git commit -m 'redis-cli -a replaced by a file'");
+    let report = repository("sentence", &[(".claude/settings.json", &sentence)]);
+    assert!(!rules(&report).contains(&"SAN202"));
+    for (name, command) in [
+        ("redis-word", "redis-cli -a hunter ping"),
+        ("redis-password", "redis-cli -a Secret99 ping"),
+    ] {
+        let report = repository(name, &[(".claude/settings.json", &settings(command))]);
+        assert!(rules(&report).contains(&"SAN202"), "{command}");
+    }
+}
+
+#[test]
+fn accepting_an_unread_file_does_not_make_it_read() {
+    let report = repository(
+        "accepted-unread",
+        &[
+            (".mcp.json", "{ \"a\": [ }"),
+            (
+                ".sanitaire-scan.yml",
+                "suppress:\n  - rule: SAN301\n    file: .mcp.json\n    reason: A template.\n",
+            ),
+        ],
+    );
+    assert_eq!(rules(&report), Vec::<&str>::new());
+    assert_eq!(report.suppressed.len(), 1);
+    assert!(text::render(&report).contains("INCOMPLETE"));
+    let log = sarif::to_sarif(&report);
+    let run = &log["runs"][0]["invocations"][0];
+    assert_eq!(run["executionSuccessful"], json!(false));
+}
+
+#[test]
+fn scripts_that_other_scripts_and_installs_run_are_followed() {
+    let agent = "claude -p hi --dangerously-skip-permissions";
+    let package = |hook: &str| json!({"scripts": {hook: agent}}).to_string();
+    for (index, (run, files)) in [
+        (
+            "ci/a.sh",
+            vec![
+                ("ci/a.sh", "\"$(dirname \"$0\")/b.sh\"\n".to_owned()),
+                ("ci/b.sh", agent.to_owned()),
+            ],
+        ),
+        (
+            "ci/a.sh",
+            vec![
+                (
+                    "ci/a.sh",
+                    "HERE=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nsource \"$HERE/b.sh\"\n"
+                        .to_owned(),
+                ),
+                ("ci/b.sh", agent.to_owned()),
+            ],
+        ),
+        ("npm ci", vec![("package.json", package("postinstall"))]),
+        ("npm install", vec![("package.json", package("prepare"))]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let workflow = issue_workflow(run);
+        let mut all = vec![(".github/workflows/agent.yml", workflow.as_str())];
+        all.extend(files.iter().map(|(path, text)| (*path, text.as_str())));
+        let report = repository(&format!("beside-{index}"), &all);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{index} {run}"
+        );
+    }
 }

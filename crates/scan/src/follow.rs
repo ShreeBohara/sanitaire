@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{
     agents::{self, AgentUse},
     secrets,
-    shell::{self, Command, Vars},
+    shell::{self, Command, Dialect, Vars},
 };
 
 /// How many files deep a step is followed.
@@ -105,11 +105,14 @@ impl Repo {
 /// How a step's text is to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
-    /// A shell script.
-    Shell,
+    /// A shell script. Without a dialect it may be `PowerShell`, as on Windows runners.
+    Shell(Option<Dialect>),
     /// A program in another language, searched for the commands and libraries that start agents.
     Code,
 }
+
+/// The language of a script that nothing says more about.
+const SHELL: Language = Language::Shell(Some(Dialect::Posix));
 
 /// What a step runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -120,6 +123,8 @@ pub struct Followed {
     pub files: Vec<(String, String)>,
     /// What it runs that was not followed, and why.
     pub not_followed: BTreeSet<String>,
+    /// Scripts that could not be read to their end, by file (none for the step's own), and why.
+    pub unread: BTreeSet<(Option<String>, String)>,
 }
 
 impl Followed {
@@ -128,6 +133,7 @@ impl Followed {
         self.agents.extend(other.agents);
         self.files.extend(other.files);
         self.not_followed.extend(other.not_followed);
+        self.unread.extend(other.unread);
     }
 }
 
@@ -142,7 +148,7 @@ pub fn follow(
 ) -> Followed {
     let mut tracer = Tracer::new(repo, directory);
     match language {
-        Language::Shell => tracer.shell(source, vars, None, 0),
+        Language::Shell(dialect) => tracer.script(source, vars, None, dialect, 0),
         Language::Code => tracer.code(source, None, 0),
     }
     tracer.out
@@ -159,10 +165,20 @@ pub fn follow_file(repo: &Repo, path: &str, directory: &str) -> Followed {
 /// The first agent a command line starts, without following any file.
 #[must_use]
 pub fn agent_in(script: &str) -> Option<AgentUse> {
-    follow(&Repo::default(), script, Language::Shell, &Vars::new(), "")
+    follow(&Repo::default(), script, SHELL, &Vars::new(), "")
         .agents
         .into_iter()
         .next()
+}
+
+/// The agents that single lines of `text` seem to start.
+#[must_use]
+pub fn agents_in_lines(text: &str) -> Vec<AgentUse> {
+    let everything = [text.to_owned()];
+    unexplained_agents(text)
+        .into_iter()
+        .map(|(cli, args)| agents::agent_use(cli, &args, &everything, None))
+        .collect()
 }
 
 /// Words of the shell's grammar that a command can follow.
@@ -190,6 +206,7 @@ const PREFIXES: &[(&str, &[&str], usize)] = &[
     ),
     ("doas", &["-u", "-C"], 0),
     ("command", &[], 0),
+    ("coproc", &[], 0),
     ("builtin", &[], 0),
     ("exec", &["-a"], 0),
     ("time", &["-f", "-o"], 0),
@@ -312,7 +329,8 @@ const TAKES_COMMAND: &[&str] = &[
     "retry",
 ];
 
-/// Programs that never run their arguments. An agent's name among them is only text.
+/// Programs that never run their arguments. An agent's name among them is only text. `git` and
+/// `gh` are not here, because some of their subcommands do.
 const INERT: &[&str] = &[
     "echo",
     "printf",
@@ -338,7 +356,6 @@ const INERT: &[&str] = &[
     "unzip",
     "curl",
     "wget",
-    "git",
     "jq",
     "yq",
     "grep",
@@ -368,13 +385,11 @@ const INERT: &[&str] = &[
     "exit",
     "break",
     "continue",
-    "trap",
     "wait",
     "cd",
     "pushd",
     "popd",
     "read",
-    "alias",
     "case",
     "for",
     "select",
@@ -413,8 +428,22 @@ const INERT: &[&str] = &[
 
 /// Task runners whose files are not read.
 const TASK_RUNNERS: &[&str] = &[
-    "task", "rake", "turbo", "nx", "lerna", "tox", "nox", "invoke", "poe", "gulp", "grunt", "mage",
-    "ant", "mvn", "gradle",
+    "task",
+    "rake",
+    "turbo",
+    "nx",
+    "lerna",
+    "tox",
+    "nox",
+    "invoke",
+    "poe",
+    "gulp",
+    "grunt",
+    "mage",
+    "ant",
+    "mvn",
+    "gradle",
+    "run-parts",
 ];
 
 const SHELLS: &[&str] = &[
@@ -431,6 +460,7 @@ const SHELLS: &[&str] = &[
 
 const INTERPRETERS: &[&str] = &[
     "node", "nodejs", "deno", "tsx", "ts-node", "ruby", "perl", "php", "python", "pypy", "pypy3",
+    "zx", "jiti",
 ];
 
 const CODE_EXTENSIONS: &[&str] = &[
@@ -626,6 +656,8 @@ struct Tracer<'a> {
     visited: BTreeSet<String>,
     /// Directories relative paths may start from: the step's own, those it changes to, the root.
     directories: Vec<String>,
+    /// The directory of the script being followed.
+    beside: Option<String>,
 }
 
 /// What the commands of one script share.
@@ -647,6 +679,7 @@ impl<'a> Tracer<'a> {
             out: Followed::default(),
             visited: BTreeSet::new(),
             directories,
+            beside: None,
         }
     }
 
@@ -656,13 +689,63 @@ impl<'a> Tracer<'a> {
             .insert(format!("{}: {why}", show(what)));
     }
 
+    /// Follows a whole script. What cannot be read to its end counts as not analyzed, and an agent
+    /// that a line of it seems to start is reported although the commands do not show it.
+    fn script(
+        &mut self,
+        source: &str,
+        vars: &Vars,
+        file: Option<&str>,
+        dialect: Option<Dialect>,
+        depth: usize,
+    ) {
+        let before = self.out.agents.len();
+        let mut open = self.read(source, vars, file, dialect.unwrap_or(Dialect::Posix), depth);
+        if open.is_some() && dialect.is_none() {
+            // Text that no POSIX shell accepts may be the PowerShell of a Windows runner.
+            open = open.and(self.read(source, vars, file, Dialect::PowerShell, depth));
+        }
+        if let Some(open) = open {
+            self.out.unread.insert((
+                file.map(ToOwned::to_owned),
+                format!("it ends inside {open}, so commands in it may have been taken for text"),
+            ));
+        }
+        for (cli, args) in unexplained_agents(source) {
+            if self.out.agents[before..]
+                .iter()
+                .all(|agent| agent.name != cli.name)
+            {
+                let everything = [source.to_owned()];
+                self.out
+                    .agents
+                    .push(agents::agent_use(cli, &args, &everything, file));
+            }
+        }
+    }
+
+    /// Follows commands given as text, such as the argument of `bash -c`.
     fn shell(&mut self, source: &str, vars: &Vars, file: Option<&str>, depth: usize) {
+        if let Some(open) = self.read(source, vars, file, Dialect::Posix, depth) {
+            self.skip(source, &format!("it ends inside {open}"));
+        }
+    }
+
+    /// Reads a script and follows its commands. Returns what was still open at its end.
+    fn read(
+        &mut self,
+        source: &str,
+        vars: &Vars,
+        file: Option<&str>,
+        dialect: Dialect,
+        depth: usize,
+    ) -> Option<&'static str> {
         if depth > MAX_DEPTH {
             self.skip(source, "nested too deeply to follow");
-            return;
+            return None;
         }
         let mut vars = vars.clone();
-        let script = shell::read(source, &mut vars);
+        let script = shell::read_as(source, &mut vars, dialect);
         if script.cut_short {
             self.skip(file.unwrap_or(source), "too large to read all of it");
         }
@@ -675,6 +758,7 @@ impl<'a> Tracer<'a> {
         for command in &script.commands {
             self.command(command, &context);
         }
+        script.open
     }
 
     /// Reads commands from `file` (a package.json or a Makefile), which run in its directory.
@@ -682,7 +766,7 @@ impl<'a> Tracer<'a> {
         let before = self.directories.clone();
         let here = file.rsplit_once('/').map_or("", |(here, _)| here);
         self.directories.insert(0, here.to_owned());
-        self.shell(source, vars, Some(file), depth);
+        self.script(source, vars, Some(file), Some(Dialect::Posix), depth);
         self.directories = before;
     }
 
@@ -732,7 +816,36 @@ impl<'a> Tracer<'a> {
             }
             "source" | "." => {
                 if let Some(path) = args.first() {
-                    self.file(path, &args[1..], Language::Shell, context.vars, deeper);
+                    self.file(path, &args[1..], SHELL, context.vars, deeper);
+                }
+            }
+            "git" => self.git(args, context),
+            // `Start-Process claude -ArgumentList '-p x'`
+            name if name.eq_ignore_ascii_case("start-process") => {
+                let words = args.iter().filter(|word| {
+                    ![
+                        "-filepath",
+                        "-argumentlist",
+                        "-args",
+                        "-wait",
+                        "-nonewwindow",
+                    ]
+                    .contains(&word.to_ascii_lowercase().as_str())
+                });
+                let line = words.map(|word| word.replace(',', " ")).collect::<Vec<_>>();
+                self.shell(&line.join(" "), context.vars, context.file, deeper);
+            }
+            "alias" => {
+                for (_, command) in args.iter().filter_map(|word| word.split_once('=')) {
+                    self.shell(command, context.vars, context.file, deeper);
+                }
+            }
+            "go" | "cargo" if args.first().is_some_and(|word| word == "run") => {
+                self.skip(&words.join(" "), "it runs a program that is built first");
+            }
+            "trap" => {
+                if let Some(handler) = args.iter().find(|word| !word.starts_with('-')) {
+                    self.shell(handler, context.vars, context.file, deeper);
                 }
             }
             "eval" => self.shell(&args.join(" "), context.vars, context.file, deeper),
@@ -753,6 +866,9 @@ impl<'a> Tracer<'a> {
                 && !first.starts_with(['$', '<']) =>
             {
                 self.shell(&first, context.vars, context.file, deeper);
+            }
+            _ if first.starts_with('$') && self.find(&first).is_ok() => {
+                self.file(&first, args, SHELL, context.vars, deeper);
             }
             _ if first.starts_with("$(") => {
                 // `$(which claude) -p`
@@ -778,7 +894,7 @@ impl<'a> Tracer<'a> {
                     SHELL_EXTENSIONS.contains(&extension) || CODE_EXTENSIONS.contains(&extension)
                 }) =>
             {
-                self.file(&first, args, Language::Shell, context.vars, deeper);
+                self.file(&first, args, SHELL, context.vars, deeper);
                 self.unknown(command, &program, &words, context);
             }
             _ => self.unknown(command, &program, &words, context),
@@ -829,6 +945,52 @@ impl<'a> Tracer<'a> {
         }
         if takes_command && let Some(stdin) = &command.stdin {
             self.shell(stdin, context.vars, context.file, context.depth + 1);
+        }
+    }
+
+    /// The commands that `git` runs: for a bisection, in submodules, between rebased commits and
+    /// as an alias. Its other arguments are text.
+    fn git(&mut self, args: &[String], context: &Context<'_>) {
+        let deeper = context.depth + 1;
+        for word in args {
+            // `git config alias.ask '!claude -p'` and `git -c alias.ask='!claude -p' ask`
+            let value = word
+                .split_once('=')
+                .map_or(word.as_str(), |(_, value)| value);
+            if let Some(command) = value.strip_prefix('!') {
+                self.shell(command, context.vars, context.file, deeper);
+            }
+        }
+        match after_flags(args, &["-C", "-c", "--git-dir", "--work-tree"]) {
+            [bisect, run, words @ ..] if bisect == "bisect" && run == "run" => {
+                self.command(
+                    &Command {
+                        words: words.to_vec(),
+                        ..Command::default()
+                    },
+                    context,
+                );
+            }
+            [submodule, foreach, words @ ..]
+                if submodule == "submodule" && foreach == "foreach" =>
+            {
+                let words = after_flags(words, &[]).join(" ");
+                self.shell(&words, context.vars, context.file, deeper);
+            }
+            [rebase, words @ ..] if rebase == "rebase" => {
+                for (at, word) in words.iter().enumerate() {
+                    let command = match word.as_str() {
+                        "-x" | "--exec" => words.get(at + 1).map(String::as_str),
+                        word => word
+                            .strip_prefix("--exec=")
+                            .or_else(|| word.strip_prefix("-x").filter(|rest| !rest.is_empty())),
+                    };
+                    if let Some(command) = command {
+                        self.shell(command, context.vars, context.file, deeper);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -889,7 +1051,7 @@ impl<'a> Tracer<'a> {
             Some(path) => self.file(
                 path,
                 words.get(index + 1..).unwrap_or_default(),
-                Language::Shell,
+                SHELL,
                 context.vars,
                 deeper,
             ),
@@ -897,7 +1059,7 @@ impl<'a> Tracer<'a> {
                 if let Some(stdin) = &command.stdin {
                     self.shell(stdin, context.vars, context.file, deeper);
                 } else if let Some(path) = &command.stdin_file {
-                    self.file(path, &[], Language::Shell, context.vars, deeper);
+                    self.file(path, &[], SHELL, context.vars, deeper);
                 } else if command.piped {
                     self.skip(
                         &format!("| {}", words.join(" ")),
@@ -1035,7 +1197,12 @@ impl<'a> Tracer<'a> {
     /// Finds a file from any directory the script may be in. Returns its path and text.
     fn find(&self, path: &str) -> Result<(String, String), Unread> {
         let mut problem = Unread::Missing;
-        for directory in &self.directories {
+        // `"$(dirname "$0")/b.sh"` and `"$HERE/b.sh"` mostly name a file next to the script.
+        let (path, beside) = match unknown_directory(path) {
+            Some(rest) => (rest, self.beside.as_ref()),
+            None => (path, None),
+        };
+        for directory in beside.into_iter().chain(&self.directories) {
             let Some(joined) = join(directory, path) else {
                 continue;
             };
@@ -1082,16 +1249,22 @@ impl<'a> Tracer<'a> {
             .unwrap_or_default();
         let language = match extension(&path) {
             Some(extension) if CODE_EXTENSIONS.contains(&extension) => Language::Code,
-            Some(extension) if SHELL_EXTENSIONS.contains(&extension) => Language::Shell,
-            _ if shebang.contains("sh") => Language::Shell,
+            Some("ps1") => Language::Shell(Some(Dialect::PowerShell)),
+            Some("bat" | "cmd") => Language::Shell(Some(Dialect::Cmd)),
+            Some(extension) if SHELL_EXTENSIONS.contains(&extension) => SHELL,
+            _ if shebang.contains("pwsh") => Language::Shell(Some(Dialect::PowerShell)),
+            _ if shebang.contains("sh") => SHELL,
             _ if !shebang.is_empty() => Language::Code,
             _ => assume,
         };
         match language {
-            Language::Shell => {
+            Language::Shell(dialect) => {
                 let mut vars = vars.clone();
                 set_arguments(&mut vars, args);
-                self.shell(&text, &vars, Some(&path), depth);
+                let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+                let before = self.beside.replace(directory.to_owned());
+                self.script(&text, &vars, Some(&path), dialect, depth);
+                self.beside = before;
             }
             Language::Code => self.code(&text, Some(&path), depth),
         }
@@ -1148,6 +1321,14 @@ impl<'a> Tracer<'a> {
             return self.package_manager(program, rest.get(1..).unwrap_or_default(), context);
         }
         let (name, args, explicit) = match subcommand.as_str() {
+            // Without the name of a package, it runs the hooks of this one.
+            "install" | "i" | "ci"
+                if rest
+                    .iter()
+                    .all(|word| word.starts_with('-') && word != "--ignore-scripts") =>
+            {
+                ("install", &[][..], false)
+            }
             "run" | "run-script" => {
                 let rest = after_flags(rest, &["-w", "--workspace", "--filter"]);
                 let Some((name, args)) = rest.split_first() else {
@@ -1184,11 +1365,14 @@ impl<'a> Tracer<'a> {
             else {
                 continue;
             };
-            if scripts[name].as_str().is_none() {
+            let mut hooks = vec![format!("pre{name}"), name.to_owned(), format!("post{name}")];
+            if name == "install" {
+                hooks.push("prepare".to_owned());
+            } else if scripts[name].as_str().is_none() {
                 continue;
             }
             found = true;
-            for hook in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
+            for hook in hooks {
                 let Some(body) = scripts[&hook].as_str() else {
                     continue;
                 };
@@ -1208,7 +1392,7 @@ impl<'a> Tracer<'a> {
                 break;
             }
         }
-        if found || self.repo.root.is_none() {
+        if found || self.repo.root.is_none() || name == "install" {
             return;
         }
         if program == "bun" && extension(name).is_some() {
@@ -1350,6 +1534,120 @@ impl<'a> Tracer<'a> {
             self.out.files.push((path.clone(), recipe.body.clone()));
         }
     }
+}
+
+#[allow(clippy::expect_used)]
+static HERE_DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<<-?\s*\\?["']?([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid pattern")
+});
+
+#[allow(clippy::expect_used)]
+static OUTPUT_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#">\s*["']?([^\s"'<>|&;$]+)"#).expect("valid pattern"));
+
+/// The agents that single lines of a script seem to start, with their arguments. Each line is read
+/// on its own, so that no mistake about the lines before it can hide one. Lines that certainly
+/// hold an agent's name as text are left out: comments, `echo`, and documents that `cat` prints.
+fn unexplained_agents(source: &str) -> Vec<(&'static agents::Cli, Vec<String>)> {
+    let mut found = Vec::new();
+    if !source
+        .lines()
+        .any(|line| agents::in_line(line).next().is_some())
+    {
+        return found;
+    }
+    let mut document: Option<String> = None;
+    let mut documents = 0;
+    let mut rest = source;
+    while !rest.is_empty() {
+        let from_here = rest;
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = after;
+        if let Some(end) = &document {
+            if line.trim() == end {
+                document = None;
+            }
+            continue;
+        }
+        // Each one looks through the rest of the script, so a hostile one gets no more.
+        documents += usize::from(line.contains("<<"));
+        if documents < MAX_FILES
+            && let Some(hit) = HERE_DOCUMENT.captures(line)
+            && rest.lines().any(|line| line.trim() == &hit[1])
+            && only_text(line, true)
+            // Unless the script uses the file that the document goes to.
+            && !runs_output(line, rest)
+        {
+            document = Some(hit[1].to_owned());
+            continue;
+        }
+        // `echo "` and `git commit -m "` whose text goes on for some lines.
+        if documents < MAX_FILES && line.contains(['"', '\'']) && only_text(line, true) {
+            let mut end = line.len();
+            while documents < MAX_FILES
+                && end < from_here.len()
+                && shell::read(&from_here[..end], &mut Vars::new()).open == Some("a quote")
+            {
+                documents += 1;
+                let next = &from_here[end + 1..];
+                end += 1 + next.find('\n').unwrap_or(next.len());
+            }
+            if only_text(&from_here[..end], false) {
+                rest = from_here.get(end + 1..).unwrap_or_default();
+                continue;
+            }
+        }
+        let mut agents = agents::in_line(line).peekable();
+        if agents.peek().is_none() || (only_text(line, false) && !runs_output(line, rest)) {
+            continue;
+        }
+        found.extend(agents.map(|(cli, at)| (cli, shell::words(&line[at..]).split_off(1))));
+    }
+    found
+}
+
+/// Whether `line` writes a file that the `rest` of the script names again and so may run.
+fn runs_output(line: &str, rest: &str) -> bool {
+    OUTPUT_FILE.captures(line).is_some_and(|file| {
+        !file[1].ends_with(".md") && !file[1].ends_with(".txt") && rest.contains(&file[1])
+    })
+}
+
+/// Whether some lines, read on their own, only run programs that take an agent's name as text.
+/// `open` allows a here-document that starts on it.
+fn only_text(line: &str, open: bool) -> bool {
+    let script = shell::read(line, &mut Vars::new());
+    // What a variable holds may be run somewhere else.
+    let stored = !script.assigned.is_empty() && script.commands.is_empty();
+    !stored
+        && (open || script.open.is_none())
+        && script.commands.iter().all(|command| {
+            let mut words = command.words.clone();
+            for _ in 0..8 {
+                match unwrap(&words) {
+                    Some(inner) => words = inner,
+                    None => break,
+                }
+            }
+            words.first().is_none_or(|first| {
+                let program = agents::program_name(first);
+                INERT.contains(&program)
+                    || ["git", "gh"].contains(&program)
+                    || (agents::named(first).is_some() && agents::started_by(&words).is_none())
+            })
+        })
+}
+
+/// What follows the directory in a path that starts with an unknown one: `b.sh` in `$HERE/b.sh`.
+fn unknown_directory(path: &str) -> Option<&str> {
+    let rest = if path.starts_with("$(") {
+        &path[path.rfind(')')? + 1..]
+    } else if path.starts_with('$') {
+        &path[path.find('/')?..]
+    } else {
+        return None;
+    };
+    rest.strip_prefix('/').filter(|rest| !rest.is_empty())
 }
 
 /// Sets `$1`, `$2`, … and `$@`.
