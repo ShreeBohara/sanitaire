@@ -1234,3 +1234,219 @@ fn scripts_that_other_scripts_and_installs_run_are_followed() {
         );
     }
 }
+
+/// A job on `issues` with these steps, each a YAML list item without its indentation.
+fn issue_steps(steps: &[&str]) -> String {
+    let steps = steps.iter().map(|step| step.replace('\n', "\n        "));
+    let steps = steps.map(|step| format!("      - {step}\n"));
+    format!(
+        "on:\n  issues:\n    types: [opened]\npermissions: {{}}\njobs:\n  triage:\n    \
+         runs-on: ubuntu-latest\n    steps:\n{}",
+        steps.collect::<String>()
+    )
+}
+
+#[test]
+fn an_agent_in_a_script_that_an_earlier_step_wrote_is_found() {
+    let agent = "claude -p hi --dangerously-skip-permissions";
+    let document = |to: &str| format!("run: |\n  {to} <<'EOF'\n  #!/bin/sh\n  {agent}\n  EOF");
+    for (index, (write, run)) in [
+        (document("sudo tee /usr/local/bin/triage"), "triage"),
+        (document("tee -a ci/run.sh > /dev/null"), "bash ci/run.sh"),
+        (document("cat > ci/run.sh"), "./ci/run.sh"),
+        (
+            document("cat >> \"$RUNNER_TEMP/run\""),
+            "\"$RUNNER_TEMP/run\"",
+        ),
+        (document("cat > run.txt"), "sh run.txt"),
+        (format!("run: echo '{agent}' >> ci/run.sh"), "sh ci/run.sh"),
+        (
+            format!("run: |\n  {{\n    echo '#!/bin/sh'\n    echo \"{agent}\"\n  }} > go"),
+            "./go",
+        ),
+        // Nothing says what this runs, so it may be the script.
+        (document("cat > ci/run.sh"), "make all"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for between in ["run: true", "uses: actions/setup-node@v4"] {
+            let run = format!("run: {run}\nenv:\n  NPM_TOKEN: ${{{{ secrets.NPM_TOKEN }}}}");
+            let report = with_workflow(
+                &format!("written-{index}"),
+                &issue_steps(&[write, between, &run]),
+            );
+            assert_eq!(
+                severity(&report, "SAN103"),
+                Some(Severity::Critical),
+                "{write} {run}"
+            );
+        }
+    }
+    // Text for people, and a script that nothing after it can run.
+    for (index, steps) in [
+        vec![
+            document("cat >> $GITHUB_STEP_SUMMARY"),
+            "run: make".to_owned(),
+        ],
+        vec![document("cat > docs/usage.md"), "run: make docs".to_owned()],
+        vec![document("cat > ci/run.sh")],
+        vec![
+            document("cat > ci/run.sh"),
+            "uses: actions/upload-artifact@v4".to_owned(),
+        ],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let steps = steps.iter().map(String::as_str).collect::<Vec<_>>();
+        let report = with_workflow(&format!("written-text-{index}"), &issue_steps(&steps));
+        assert_eq!(rules(&report), Vec::<&str>::new(), "{steps:?}");
+    }
+}
+
+#[test]
+fn secrets_that_earlier_steps_leave_count_when_the_agent_can_send_them() {
+    let agent = |tools: &str| format!("run: claude -p hi {tools}");
+    let sends = "--allowedTools \"Bash(cat:*),WebFetch\"";
+    let login = "uses: docker/login-action@v3\nwith:\n  password: ${{ secrets.REGISTRY }}";
+    let environment = "run: echo \"T=${{ secrets.REGISTRY }}\" >> $GITHUB_ENV";
+    let file = "run: echo \"//r/:_authToken=$T\" > ~/.npmrc\nenv:\n  T: ${{ secrets.REGISTRY }}";
+    let script = "uses: actions/github-script@v7\nenv:\n  T: ${{ secrets.REGISTRY }}\nwith:\n  \
+                  script: core.exportVariable('T', process.env.T)";
+    for left in [login, environment, file, script] {
+        for tools in [
+            sends,
+            "--allowedTools Read,WebFetch",
+            "--allowedTools \"Read,Bash(gh issue comment:*)\"",
+        ] {
+            let report = with_workflow("left", &issue_steps(&[left, &agent(tools)]));
+            assert!(
+                severity(&report, "SAN103") >= Some(Severity::High),
+                "{left} {tools}"
+            );
+            assert!(text::render(&report).contains("REGISTRY"), "{left} {tools}");
+        }
+        // Its answer goes out in a later step, or in the action's own comment.
+        let comment = "run: gh issue comment 1 --body-file answer";
+        let steps = [left, &agent("--allowedTools Read"), comment];
+        let report = with_workflow("left-comment", &issue_steps(&steps));
+        assert_eq!(severity(&report, "SAN103"), Some(Severity::High), "{left}");
+        for with in ["prompt: ''", "prompt: hi\n  track_progress: true"] {
+            let action = format!(
+                "uses: anthropics/claude-code-action@v1\nwith:\n  \
+                 allowed_non_write_users: '*'\n  {with}"
+            );
+            let report = with_workflow("left-answer", &issue_steps(&[left, &action]));
+            assert!(
+                severity(&report, "SAN103") >= Some(Severity::High),
+                "{left} {with}"
+            );
+        }
+        // No way out.
+        for tools in [
+            "--allowedTools Read",
+            "--allowedTools Read --disallowedTools WebFetch",
+        ] {
+            let report = with_workflow("left-only-read", &issue_steps(&[left, &agent(tools)]));
+            assert_eq!(severity(&report, "SAN103"), None, "{left} {tools}");
+        }
+    }
+    // Steps that only use a secret.
+    for used in [
+        "run: curl https://example.com -H \"A: $T\"\nenv:\n  T: ${{ secrets.REGISTRY }}",
+        "uses: slackapi/slack-github-action@v2\nwith:\n  token: ${{ secrets.REGISTRY }}",
+        "uses: actions/checkout@v5\nwith:\n  token: ${{ secrets.REGISTRY }}\n  \
+         persist-credentials: false",
+        "uses: actions/github-script@v7\nwith:\n  github-token: ${{ secrets.REGISTRY }}\n  \
+         script: return 1",
+    ] {
+        let report = with_workflow("left-nothing", &issue_steps(&[used, &agent(sends)]));
+        assert_eq!(severity(&report, "SAN103"), None, "{used}");
+    }
+}
+
+#[test]
+fn a_repository_that_takes_too_much_work_is_not_a_pass() {
+    let agent = "run: claude -p hi";
+    let report = with_workflow("work", &issue_steps(&vec![agent; 4000]));
+    assert!(rules(&report).contains(&"SAN301"));
+    assert_eq!(report.worst(), Some(Severity::Critical));
+    let rendered = text::render(&report);
+    assert!(rendered.contains("more work than one scan does"));
+    assert!(rendered.contains("INCOMPLETE"));
+    // The same script over and over is no such work.
+    let script = "true\n".repeat(20_000);
+    let workflow = issue_steps(&vec!["run: bash ci/a.sh"; 2000]);
+    let files = [
+        (".github/workflows/a.yml", workflow.as_str()),
+        ("ci/a.sh", script.as_str()),
+    ];
+    assert_eq!(severity(&repository("same-script", &files), "SAN301"), None);
+}
+
+#[test]
+fn a_job_is_gated_by_the_jobs_it_needs() {
+    let workflow = |condition: &str, between: &str| {
+        format!(
+            "on: issue_comment\npermissions: {{}}\njobs:\n  check:\n    \
+             if: github.event.comment.author_association == 'OWNER'\n    \
+             runs-on: ubuntu-latest\n    steps:\n      - run: true\n  \
+             middle:\n    needs: check\n{between}    runs-on: ubuntu-latest\n    \
+             steps:\n      - run: true\n  agent:\n    needs: [middle]\n{condition}    \
+             runs-on: ubuntu-latest\n    steps:\n      - run: claude -p hi\n"
+        )
+    };
+    for condition in ["", "    if: github.event.comment.body == '/go'\n"] {
+        let report = with_workflow("needs", &workflow(condition, ""));
+        assert_eq!(severity(&report, "SAN101"), None, "{condition}");
+    }
+    for status in [
+        "always()",
+        "failure()",
+        "cancelled()",
+        "${{ !Cancelled () }}",
+    ] {
+        let condition = format!("    if: \"{status}\"\n");
+        for workflow in [workflow(&condition, ""), workflow("", &condition)] {
+            let report = with_workflow("needs-always", &workflow);
+            assert_ne!(severity(&report, "SAN101"), None, "{workflow}");
+        }
+    }
+    // The jobs of a called workflow wait for what their caller waits for.
+    let caller = workflow("", "").replace(
+        "    runs-on: ubuntu-latest\n    steps:\n      - run: claude -p hi\n",
+        "    uses: ./.github/workflows/called.yml\n",
+    );
+    let called = "on: workflow_call\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      \
+                  - run: claude -p hi\n";
+    for (caller, gated) in [
+        (caller.clone(), true),
+        (caller.replace("needs: [middle]", "name: x"), false),
+    ] {
+        let files = [
+            (".github/workflows/a.yml", caller.as_str()),
+            (".github/workflows/called.yml", called),
+        ];
+        let report = repository("needs-called", &files);
+        assert_eq!(severity(&report, "SAN101").is_none(), gated, "{caller}");
+    }
+}
+
+#[test]
+fn an_agent_that_a_maintainer_starts_is_a_note() {
+    let workflow = issue_action(
+        "anthropics/claude-code-action@v1",
+        "claude_args: --max-turns 5",
+    );
+    let report = with_workflow("maintainer", &workflow);
+    // Notes are no findings, so they do not change the exit status.
+    assert_eq!(report.worst(), None);
+    let rendered = text::render(&report);
+    assert!(rendered.contains("runs here when a maintainer asks for it"));
+    assert!(rendered.contains("text that outsiders wrote"));
+    // Nobody outside writes what this one reads from its event.
+    let workflow = workflow.replace("issues:\n    types: [opened]", "workflow_dispatch:");
+    let rendered = text::render(&with_workflow("maintainer-manual", &workflow));
+    assert!(!rendered.contains("runs here when a maintainer"));
+}

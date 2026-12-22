@@ -39,8 +39,16 @@ description: The scanner reads commands as a shell does and follows them into th
   - Everything else is read.
 - **Gates are parsed, and unknown ones do not count.** An `if:` is evaluated for one question: can an
   account without write access make it true? A condition that does not parse leaves the job exposed.
-  An action's own check counts only where its public documentation states it, which today is
-  `anthropics/claude-code-action`.
+  An action's own check counts only for the events where its documentation or its source shows it.
+  Today those actions are Anthropic's, Codex's and OpenCode's. A needed job's gate counts too, because
+  GitHub skips the jobs that need a skipped one.
+- **Text for a file may be a script.** Whether a later step runs it often cannot be told, so an agent
+  in it counts unless the file is a document or nothing comes after it.
+- **One limit for all the work.** Limits for each script and step do not bound a scan, because a
+  repository can have any number of both. Each script is read once per set of values. The work is
+  counted in units, not in time, so that the same repository gives the same report everywhere.
+- **Reading files is a power too.** Secrets that earlier steps leave on the runner count for an agent
+  that can send something out. Which actions leave one is assumed, not known.
 - **An agent's story matches what it can do.** Only an agent that can run any command is told as
   critical cache poisoning. One limited to some commands is high, and one that can only read or label
   is treated as having no shell.

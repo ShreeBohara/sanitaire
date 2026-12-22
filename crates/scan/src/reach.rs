@@ -11,7 +11,7 @@ use regex::Regex;
 static KEEPS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:login|config|configure|auth|clone|credentials?|ssh-add|npm set|tee)\b|--import\b",
-        r"|\bset-url\b|\bremote add\b|\bwrite|Set-Content|Add-Content|Out-File|GITHUB_ENV",
+        r"|\bset-url\b|\bremote add\b|\bwrite|\bappendFile|\bexportVariable\b|Set-Content|Add-Content|Out-File|GITHUB_ENV",
     ))
     .expect("valid pattern")
 });

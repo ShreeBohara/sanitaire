@@ -269,16 +269,12 @@ impl Step {
         if uses.starts_with("actions/checkout@") {
             return input("persist-credentials").is_none_or(|pair| pair.value != "false");
         }
-        ![
-            "app-token",
-            "slack",
-            "discord",
-            "notif",
-            "comment",
-            "-script",
-        ]
-        .iter()
-        .any(|word| uses.contains(word))
+        if uses.starts_with("actions/github-script@") {
+            return self.texts().any(|(text, _)| reach::keeps(text));
+        }
+        !["app-token", "slack", "discord", "notif", "comment"]
+            .iter()
+            .any(|word| uses.contains(word))
     }
 
     /// Whether the step makes something public, such as a comment.
@@ -1064,9 +1060,10 @@ impl Job {
                     let texts = step.texts().map(|(text, _)| text);
                     let texts = texts.chain(step.uses.as_deref()).collect::<Vec<_>>();
                     let text = texts.join("\n");
-                    repo.spend(files.len() * (64 + text.len()));
-                    !step.uses_action(&["actions/upload-artifact"])
-                        && follow::may_run(&files, &text)
+                    // Past the limit nobody can tell.
+                    !repo.spend(files.len() * (64 + text.len()))
+                        || (!step.uses_action(&["actions/upload-artifact"])
+                            && follow::may_run(&files, &text))
                 });
                 if started {
                     self.steps[at].runs.agents.push(agent);
@@ -1523,9 +1520,16 @@ impl Workflow {
         if agent.name == "GitHub Models" {
             return false;
         }
-        // Without a prompt, Anthropic's action answers in a comment.
+        // Without a prompt, or when it tracks its progress, Anthropic's action answers in a comment.
+        let input = |name| {
+            step.with
+                .iter()
+                .find(|pair| pair.key.eq_ignore_ascii_case(name))
+        };
+        let given =
+            |name| input(name).is_some_and(|pair| !["", "false"].contains(&pair.value.trim()));
         let answers = step.uses_action(&["anthropics/claude-code-action"])
-            && !step.with.iter().any(|pair| pair.key == "prompt");
+            && (!given("prompt") || given("track_progress"));
         answers
             || step.runs.posts
             || step

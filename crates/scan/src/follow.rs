@@ -33,7 +33,7 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How much work a scan does in all, in units of [`Repo::spend`]. Each limit above is for one
 /// script or one step, and a repository can have any number of those.
-const MAX_WORK: usize = 256 * 1024 * 1024;
+const MAX_WORK: usize = 512 * 1024 * 1024;
 
 /// The work of looking for a file.
 const LOOKUP: usize = 256;
@@ -1223,7 +1223,7 @@ impl<'a> Tracer<'a> {
     /// Searches a program for agents, and follows the repository's files that it names: what it
     /// imports, and the scripts it starts. `file` is where the program is.
     fn code(&mut self, text: &str, file: Option<&str>, depth: usize) {
-        if !self.repo.spend(LOOKUP + 4 * text.len()) {
+        if !self.repo.spend(LOOKUP + 8 * text.len()) {
             return;
         }
         self.out.agents.extend(agents::in_code(text, file));
@@ -1670,7 +1670,7 @@ static HERE_DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
 #[allow(clippy::expect_used)]
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:\benv\.|\$env:|\$\{?|%)([A-Za-z_][A-Za-z0-9_]*)|["']([A-Za-z_][A-Za-z0-9_]*)["']"#,
+        r#"(?:\$\{?env[.:]|\benv\.|\$\{?|%)([A-Za-z_][A-Za-z0-9_]*)|["']([A-Za-z_][A-Za-z0-9_]*)["']"#,
     )
     .expect("valid pattern")
 });
