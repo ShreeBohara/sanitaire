@@ -202,6 +202,30 @@ fn the_hook_binary_revokes_and_the_receipt_verifies_from_the_command_line() {
     .unwrap();
     assert_eq!(forged.status.code(), Some(1), "{}", text(&forged));
     assert!(text(&forged).contains("INVALID"));
+    assert!(
+        !text(&forged).contains("proven dead"),
+        "nothing it claims is repeated: {}",
+        text(&forged)
+    );
+
+    // Nor can one write to the terminal of whoever checks it.
+    bundle["receipt"]["incident"] = json!("\u{1b}[2Jvalid and complete");
+    std::fs::write(&copy, bundle.to_string()).unwrap();
+    let spoofing = command(
+        &fixture,
+        &[
+            "broker",
+            "receipt",
+            "verify",
+            copy.to_str().unwrap(),
+            "--key",
+            &key,
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(spoofing.status.code(), Some(1));
+    assert!(!text(&spoofing).contains('\u{1b}'), "{}", text(&spoofing));
 }
 
 #[test]

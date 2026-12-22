@@ -466,6 +466,76 @@ fn a_receipt_with_an_event_of_an_unknown_kind_is_refused() {
     assert!(error.contains("from_the_future"), "{error}");
 }
 
+/// A log written before the fix, in which an expiry stands as a probe that proved the credential
+/// dead, proves nothing in a new receipt either.
+#[test]
+fn an_expiry_an_earlier_version_logged_as_a_probe_is_not_proof() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, node) = issue(&fixture, "shop-push");
+    fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+    let none_ran = "none: it expired 2 min before this revocation and its secret was erased";
+    ops::record_probes(
+        &fixture.env,
+        SESSION,
+        &[ops::Probe {
+            credential: node,
+            probe: none_ran.to_owned(),
+            observed: "the backend stops honoring it at the expiry it set".to_owned(),
+            verified: true,
+            live: false,
+            expires_ms: None,
+        }],
+    )
+    .unwrap();
+    let revoked = receipt::revocations(&ops::log(&fixture.env, SESSION).unwrap());
+    assert_eq!(revoked[0].outcome, receipt::Outcome::Expired);
+    assert_eq!(revoked[0].verified_by, None);
+
+    let at = now_ms();
+    change(&fixture, &id, |grant| {
+        grant["revocation"] = json!({
+            "requested_ms": at, "order": 0, "verified_ms": at, "logged": true,
+            "probes": [{ "at_ms": at, "probe": none_ran, "observed": "-", "sight": "dead" }],
+        });
+    });
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    assert!(!stored.verified());
+    assert_eq!(stored.status(now_ms()), "expired, never proven dead");
+}
+
+#[test]
+fn a_receipt_relabelled_with_another_session_is_not_valid() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let mut other = receipts(&fixture).pop().unwrap();
+    assert!(verdict(&fixture, &other).0);
+    let name = "5a1f0e2d-7b3c-4d9e-8f60-2c4b6a8d0e1f";
+    let incident = other["receipt"]["incident"].as_str().unwrap();
+    other["receipt"]["incident"] = json!(incident.replace(SESSION, name));
+    other["session"] = json!(name);
+    let (valid, _, verification) = verdict(&fixture, &other);
+    assert!(!valid, "{verification}");
+}
+
+/// The queue cannot be read while another process holds the session. A secret whose revocation may
+/// be waiting in it must survive that.
+#[test]
+fn a_secret_is_kept_while_the_queue_cannot_be_read() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+    expire(&fixture, &id, 25 * HOUR);
+    let held = fixture.env.store().lock(SESSION).unwrap();
+    let report = broker(&fixture).cascade(SESSION, BUDGET);
+    drop(held);
+    assert!(!report.errors.is_empty());
+    assert!(grant(&fixture, &id)["sealed"].is_string());
+}
+
 /// Two agents, each holding a credential, exposed by two sources within one commit; then an
 /// operator's request. Each incident has its own cause, whatever its place in the log.
 #[test]
@@ -479,7 +549,7 @@ fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
     let node = |id: &str| NodeId(id.to_owned());
     let mut kernel = Kernel::new(KernelConfig {
         kernel: node("spiffe://example.org/sanitaire/test"),
-        episode: "together".to_owned(),
+        episode: "claude-code/together".to_owned(),
         clock: ClockConfig::Manual {
             start_ms: 1_795_000_000_000,
             step_ms: 1,

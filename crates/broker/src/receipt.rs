@@ -25,6 +25,9 @@ use sanitaire_schema::{
 };
 use serde::{Deserialize, Serialize};
 
+/// What the "probe" of a log or grant written before ADR-0024 starts with when none ran.
+pub(crate) const NO_PROBE: &str = "none:";
+
 /// The bundle format this build writes and reads.
 pub const FORMAT: &str = "sanitaire.receipt/v2";
 
@@ -356,6 +359,16 @@ impl Replay {
                         "entry {}: a probe says {} is both dead and working",
                         entry.seq, credential.0
                     ));
+                } else if *verified && probe.starts_with(NO_PROBE) {
+                    self.closed.insert(
+                        credential.0.clone(),
+                        (
+                            entry.seq,
+                            Unproven::Expired,
+                            "it expired; an earlier version logged that as a probe, but none ran"
+                                .to_owned(),
+                        ),
+                    );
                 } else if *verified {
                     self.proofs
                         .entry(credential.0.clone())
@@ -686,6 +699,13 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
         problems.push("the log must start at its first entry".to_owned());
     }
     problems.extend(evidence::verify_chain(entries));
+    let episode = crate::ledger::episode(&bundle.session);
+    if let Some(other) = entries.iter().find(|entry| entry.event.episode != episode) {
+        problems.push(format!(
+            "the receipt names session {}, but entry {} is from {}",
+            bundle.session, other.seq, other.event.episode
+        ));
+    }
     if entries.last().map(|last| last.seq) != Some(checkpoint.seq) {
         problems.push(format!(
             "the checkpoint covers entry {}, but the log ends at {}",

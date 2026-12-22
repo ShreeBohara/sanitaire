@@ -28,6 +28,16 @@ pub fn is_gateway(id: &str) -> bool {
     id.starts_with(GATEWAY_PREFIX)
 }
 
+/// The episode that events in the log of ledger `id` carry. Events are signed for, so this ties a
+/// receipt to the session it names.
+#[must_use]
+pub fn episode(id: &str) -> String {
+    id.strip_prefix(GATEWAY_PREFIX).map_or_else(
+        || format!("claude-code/{id}"),
+        |name| format!("gateway/{name}"),
+    )
+}
+
 /// A credential the broker is about to mint for an agent (§6.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {

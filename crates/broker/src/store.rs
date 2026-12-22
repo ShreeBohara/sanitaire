@@ -302,7 +302,7 @@ impl Store {
         };
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
+                .map(|grant| Some(without_false_proof(grant)))
                 .map_err(|error| format!("{}: {error}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", path.display())),
@@ -365,7 +365,7 @@ impl Store {
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
             {
-                Ok(grant) => grants.push(grant),
+                Ok(grant) => grants.push(without_false_proof(grant)),
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
             }
         }
@@ -450,6 +450,23 @@ impl Store {
             .join("receipts")
             .join(format!("{name}-{seq}.json"))
     }
+}
+
+/// Before ADR-0024 an expiry was kept as a probe that saw the credential dead. None ran, so it is
+/// read as what it was.
+fn without_false_proof(mut grant: Grant) -> Grant {
+    if let Some(revocation) = grant.revocation.as_mut()
+        && revocation
+            .probes
+            .iter()
+            .any(|probe| probe.probe.starts_with(crate::receipt::NO_PROBE))
+    {
+        revocation
+            .probes
+            .retain(|probe| !probe.probe.starts_with(crate::receipt::NO_PROBE));
+        revocation.expired_ms = revocation.verified_ms.take();
+    }
+    grant
 }
 
 /// Makes a path private to the user, where the platform has modes.

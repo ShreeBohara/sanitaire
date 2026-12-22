@@ -243,10 +243,18 @@ fn exchange(env: &Env, session: &str) -> Result<()> {
     }
 }
 
+/// Prints a line that may quote a backend, a log or someone else's receipt, with characters that
+/// could move the cursor or reorder text escaped.
+macro_rules! say {
+    ($($part:tt)*) => {
+        println!("{}", sanitaire_scan::text::escape(&format!($($part)*)))
+    };
+}
+
 fn print_report(report: &sanitaire_broker::CascadeReport) {
-    println!("session {}", report.session);
+    say!("session {}", report.session);
     for (credential, zombie) in &report.verified {
-        println!(
+        say!(
             "  revoked {credential}: a probe showed it dead {:.1} s after the request{}",
             *zombie as f64 / 1000.0,
             if report.late.contains(credential) {
@@ -258,30 +266,30 @@ fn print_report(report: &sanitaire_broker::CascadeReport) {
     }
     for (credential, why) in &report.pending {
         if report.overdue.contains(credential) {
-            println!("  STILL WORKING, after the expiry its issuer set: {credential} ({why})");
+            say!("  STILL WORKING, after the expiry its issuer set: {credential} ({why})");
         } else if report.working.contains(credential) {
-            println!("  STILL WORKING when last probed: {credential} ({why})");
+            say!("  STILL WORKING when last probed: {credential} ({why})");
         } else {
-            println!("  not verified yet: {credential} ({why})");
+            say!("  not verified yet: {credential} ({why})");
         }
     }
     for credential in &report.zombies {
-        println!("  still working after many probes: {credential}; rotate what minted it");
+        say!("  still working after many probes: {credential}; rotate what minted it");
     }
     for credential in &report.expired {
-        println!("  expired before any probe saw it dead, so not proven: {credential}");
+        say!("  expired before any probe saw it dead, so not proven: {credential}");
     }
     for credential in &report.rotate {
-        println!("  cannot be revoked, rotate it yourself: {credential}");
+        say!("  cannot be revoked, rotate it yourself: {credential}");
     }
     for error in &report.errors {
-        println!("  error: {error}");
+        say!("  error: {error}");
     }
     for path in &report.receipts {
-        println!("  receipt: {}", path.display());
+        say!("  receipt: {}", path.display());
     }
     if !report.receipts.is_empty() {
-        println!("  note: {}", receipt::SHARING);
+        say!("  note: {}", receipt::SHARING);
     }
 }
 
@@ -341,10 +349,10 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
         .filter(|revoked| revoked.outcome != receipt::Outcome::ProvenDead)
         .collect();
     if !unproven.is_empty() {
-        println!("not proven dead in session {session}:");
+        say!("not proven dead in session {session}:");
     }
     for revoked in &unproven {
-        println!("  {}", describe(revoked));
+        say!("  {}", describe(revoked));
     }
     Ok(unproven.len())
 }
@@ -387,7 +395,7 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
             print_report(&report);
         }
         finish(&broker, std::slice::from_ref(&report))?;
-        println!("nothing left to prove in session {session}");
+        say!("nothing left to prove in session {session}");
         return Ok(());
     }
     let reports = broker.cascade_all(budget);
@@ -397,10 +405,10 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     // What is recorded decides, not what this run did.
     let (open, unreadable) = broker.still_open();
     for (session, credential) in &open {
-        println!("still open: {credential} (session {session})");
+        say!("still open: {credential} (session {session})");
     }
     for error in &unreadable {
-        println!("cannot be read: {error}");
+        say!("cannot be read: {error}");
     }
     let unproven = broker
         .store()
@@ -410,7 +418,7 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
         .filter(|revocation| revocation.settled() && revocation.verified_ms.is_none())
         .count();
     if unproven > 0 {
-        println!("{unproven} closed without proof; `sanitaire broker status` lists them");
+        say!("{unproven} closed without proof; `sanitaire broker status` lists them");
     }
     if !open.is_empty() {
         bail!("{} revocation(s) still open", open.len());
@@ -418,7 +426,7 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     if !unreadable.is_empty() || reports.iter().any(|report| !report.errors.is_empty()) {
         bail!("something went wrong; see the errors above");
     }
-    println!("no revocation is open");
+    say!("no revocation is open");
     Ok(())
 }
 
@@ -439,49 +447,52 @@ fn verify_receipt(file: &PathBuf, key: &str, json: bool) -> Result<()> {
 }
 
 fn print_verification(bundle: &receipt::Bundle, verification: &receipt::Verification) {
-    println!(
+    say!(
         "receipt {}, signed by {}, over {} log entries",
         bundle.receipt.incident,
         verification.key_id,
         bundle.entries.len()
     );
+    // Nothing it says can be relied on, so none of it is repeated.
+    if !verification.valid() {
+        for problem in &verification.problems {
+            say!("PROBLEM: {problem}");
+        }
+        say!("INVALID");
+        return;
+    }
     match verification
         .incident
         .as_ref()
         .map(|incident| &incident.cause)
     {
         Some(Some(cause)) => {
-            println!("  cause: {} {}", cause.node, cause.reason);
+            say!("  cause: {} {}", cause.node, cause.reason);
             if let Some(source) = &cause.source {
-                println!("  source: {source}");
+                say!("  source: {source}");
             }
             if let Some(patient_zero) = &cause.patient_zero {
-                println!("  first exposed: {patient_zero}");
+                say!("  first exposed: {patient_zero}");
             }
         }
-        Some(None) => println!("  cause: asked for by an operator or the broker, not by a fence"),
+        Some(None) => say!("  cause: asked for by an operator or the broker, not by a fence"),
         None => {}
     }
     for revoked in &verification.revocations {
-        println!("  {}", describe(revoked));
+        say!("  {}", describe(revoked));
     }
     if !verification.elsewhere.is_empty() {
-        println!("not part of this incident, and not proven either:");
+        say!("not part of this incident, and not proven either:");
     }
     for revoked in &verification.elsewhere {
-        println!("  {}", describe(revoked));
+        say!("  {}", describe(revoked));
     }
-    for problem in &verification.problems {
-        println!("PROBLEM: {problem}");
-    }
-    println!(
+    say!(
         "{}",
         if verification.complete() {
             "valid and complete: every credential of this incident was proven dead"
-        } else if verification.valid() {
-            "valid, but not complete: some credentials were not proven dead"
         } else {
-            "INVALID"
+            "valid, but not complete: some credentials were not proven dead"
         }
     );
 }

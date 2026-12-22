@@ -675,11 +675,11 @@ impl Broker {
             session: session.to_owned(),
             ..CascadeReport::default()
         };
-        let queued = match ledger.queued_revocations() {
-            Ok(queued) => queued,
+        let (queued, queue_read) = match ledger.queued_revocations() {
+            Ok(queued) => (queued, true),
             Err(error) => {
                 report.errors.push(error);
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         let mut grants = self.store.session_grants(session);
@@ -718,7 +718,11 @@ impl Broker {
                 self.persist(grant, &mut report);
             }
         }
-        self.erase_expired_secrets(session, &mut report);
+        // What this ledger still has queued is unknown if the queue could not be read, or if the
+        // request could not be saved with the grant.
+        if queue_read && report.errors.is_empty() {
+            self.erase_expired_secrets(session, &mut report);
+        }
         // Grants whose revocation is requested and not yet settled in the log.
         let mut work: Vec<usize> = (0..grants.len())
             .filter(|&index| {
