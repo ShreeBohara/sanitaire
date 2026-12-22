@@ -1352,6 +1352,17 @@ fn secrets_that_earlier_steps_leave_count_when_the_agent_can_send_them() {
             assert_eq!(severity(&report, "SAN103"), None, "{left} {tools}");
         }
     }
+    // Also when the script that stores it is a file of the repository.
+    let script = "uses: actions/github-script@v7\nenv:\n  T: ${{ secrets.REGISTRY }}\nwith:\n  \
+                  script: await require('./ci/store.js')()";
+    let workflow = issue_steps(&[script, &agent(sends)]);
+    let store = "module.exports = () => require('fs').createWriteStream('t').end(process.env.T)";
+    let files = [
+        (".github/workflows/a.yml", workflow.as_str()),
+        ("ci/store.js", store),
+    ];
+    let report = repository("left-by-file", &files);
+    assert!(severity(&report, "SAN103") >= Some(Severity::High));
     // Steps that only use a secret.
     for used in [
         "run: curl https://example.com -H \"A: $T\"\nenv:\n  T: ${{ secrets.REGISTRY }}",

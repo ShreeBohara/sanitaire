@@ -232,7 +232,7 @@ pub fn follow(
 fn size(vars: &Vars) -> usize {
     vars.iter()
         .map(|(name, values)| {
-            name.len() + values.iter().map(|value| value.len() + 8).sum::<usize>()
+            name.len() + values.iter().map(|value| value.len() + 64).sum::<usize>()
         })
         .sum()
 }

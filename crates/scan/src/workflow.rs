@@ -270,7 +270,7 @@ impl Step {
             return input("persist-credentials").is_none_or(|pair| pair.value != "false");
         }
         if uses.starts_with("actions/github-script@") {
-            return self.texts().any(|(text, _)| reach::keeps(text));
+            return self.runs.keeps || self.texts().any(|(text, _)| reach::keeps(text));
         }
         !["app-token", "slack", "discord", "notif", "comment"]
             .iter()
