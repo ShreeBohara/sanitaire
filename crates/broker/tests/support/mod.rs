@@ -461,6 +461,8 @@ pub struct BaoState {
     pub blind_lookup: bool,
     /// The namespace its tokens are in: a request for another one knows none of them.
     pub namespace: Option<String>,
+    /// The lease to state for new tokens, whatever was asked for.
+    pub lease: Option<u64>,
     /// Answer every request with this, as something in front of OpenBao could.
     pub intercepted: Option<(u16, Value)>,
 }
@@ -558,7 +560,7 @@ fn bao(state: &mut BaoState, request: &Request) -> (u16, Value) {
                 200,
                 json!({ "auth": {
                     "client_token": token, "accessor": accessor, "policies": all,
-                    "token_policies": all, "lease_duration": ttl, "renewable": true, "orphan": false,
+                    "token_policies": all, "lease_duration": state.lease.unwrap_or(ttl), "renewable": true, "orphan": false,
                 }}),
             )
         }

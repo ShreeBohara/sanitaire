@@ -210,7 +210,7 @@ fn issue(
         issued.grant.id,
         issued.grant.holder,
         if issued.grant.expires_ms == u64::MAX {
-            "never: a static secret".to_owned()
+            "never".to_owned()
         } else {
             format!(
                 "in {} min",

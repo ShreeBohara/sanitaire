@@ -300,11 +300,12 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let time = time.split('.').next()?;
     let mut time = time.splitn(3, ':').map(str::parse::<i64>);
     let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
-    if !(1..=12).contains(&month)
+    if !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
     {
         return None;
     }
@@ -337,5 +338,11 @@ mod tests {
         );
         assert_eq!(parse_rfc3339_ms("2026-11-20T04:00:00+01:00"), None);
         assert_eq!(parse_rfc3339_ms("2026-13-01T00:00:00Z"), None);
+        for absurd in [
+            "9223372036854775807-01-01T00:00:00Z",
+            "2026-01-01T-9223372036854775807:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_ms(absurd), None);
+        }
     }
 }

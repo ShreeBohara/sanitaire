@@ -1006,3 +1006,25 @@ fn an_unknown_accessor_of_another_namespace_does_not_end_a_revocation() {
         "asked again, in the right one"
     );
 }
+
+// ----- Whatever an issuer says about its credential, it is recorded ----------------------------
+
+#[test]
+fn a_token_with_an_absurd_lease_is_recorded_and_revoked() {
+    let longest = u64::MAX / 1000;
+    for lease in [0, 1 << 44, longest, longest + 1, 1 << 63, u64::MAX] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        fixture.bao.state.lock().unwrap().lease = Some(lease);
+        let (id, _) = issue(&fixture, "reports");
+        let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+        assert_eq!(stored.expiry(), None, "{lease} s: it never expires");
+        assert_eq!(stored.status(now_ms()), "live");
+
+        fixture.read_web(SESSION);
+        assert_eq!(fixture.bao.live_tokens(), 0, "{lease} s");
+        let (_, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+        assert!(complete, "{lease} s: {verification}");
+        assert_eq!(verification["revocations"][0]["dead_after_expiry"], false);
+    }
+}

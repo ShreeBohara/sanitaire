@@ -15,7 +15,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::{Backend, Held, Minted, Probe, Scope, Sight};
+use super::{Backend, Held, Minted, Probe, Scope, Sight, expiry_ms};
 use crate::http::{Http, Response};
 
 /// The OpenBao backend.
@@ -215,11 +215,16 @@ impl Backend for OpenBao {
                 "OpenBao granted policy {extra}, which was not asked for"
             ));
         }
-        let lease = auth["lease_duration"].as_u64().unwrap_or(scope.ttl_secs);
+        let expires_ms = match auth["lease_duration"].as_u64() {
+            // OpenBao's way to say that it does not expire.
+            Some(0) => u64::MAX,
+            Some(lease) => expiry_ms(now_ms, lease),
+            None => expiry_ms(now_ms, scope.ttl_secs),
+        };
         Ok(Minted {
             secret: Zeroizing::new(token.to_owned()),
             handle,
-            expires_ms: now_ms + lease * 1000,
+            expires_ms,
         })
     }
 

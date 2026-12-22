@@ -92,6 +92,9 @@ bao token create -policy=sanitaire-broker -period=24h -field=token > ~/.sanitair
 chmod 600 ~/.sanitaire/broker/openbao.token
 ```
 
+The grant records the expiry OpenBao states, not the one asked for. A lease of `0`, or one longer than
+a date can say, is recorded as never expiring.
+
 Tokens get an explicit maximum TTL equal to their TTL, so the holder, which may renew itself,
 cannot stretch one. The broker keeps only each token's accessor, never the token: it revokes with
 `revoke-accessor` and probes with `lookup-accessor`.

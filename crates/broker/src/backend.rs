@@ -141,6 +141,20 @@ pub trait Backend {
     fn check(&self) -> Result<String, String>;
 }
 
+/// The latest time a log can hold exactly: canonical JSON (RFC 8785) writes numbers as doubles.
+const LATEST_MS: u64 = (1 << 53) - 1;
+
+/// When a credential that lasts `secs` from `now_ms` expires, or `u64::MAX` for never: also for one
+/// that lasts longer than any date can say. Its issuer chooses the number, and by then the
+/// credential works, so no number may keep it from being recorded.
+#[must_use]
+pub fn expiry_ms(now_ms: u64, secs: u64) -> u64 {
+    secs.checked_mul(1000)
+        .and_then(|ms| ms.checked_add(now_ms))
+        .filter(|at| *at <= LATEST_MS)
+        .unwrap_or(u64::MAX)
+}
+
 /// Probes a credential, and takes a refusal for what it says only if the server also grants
 /// [`Backend::control`].
 #[must_use]
