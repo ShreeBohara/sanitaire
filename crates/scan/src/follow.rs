@@ -114,6 +114,7 @@ impl Repo {
         if let Some(known) = self.texts.borrow().get(path) {
             return known.clone();
         }
+        self.spend(2 * LOOKUP);
         let text = self.load(path).map(Rc::from);
         self.spend(text.as_ref().map_or(0, |text: &Rc<str>| text.len()));
         self.texts
@@ -1010,6 +1011,11 @@ impl<'a> Tracer<'a> {
         words: &[String],
         context: &Context<'_>,
     ) {
+        // Any of its words may be an agent, or text with a command in it.
+        let size = words.iter().map(|word| word.len() + 16).sum::<usize>();
+        if !self.repo.spend(6 * size) {
+            return;
+        }
         if let Some((cli, at)) = agents::started_within(words) {
             self.start(cli, &words[at + 1..], context);
             return;

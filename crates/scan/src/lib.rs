@@ -228,6 +228,10 @@ impl Walk {
 fn read(root: &Path, path: &Path) -> (String, Option<String>) {
     let bytes = path.canonicalize().and_then(|file| {
         if file.starts_with(root.canonicalize()?) {
+            // Opening a named pipe waits for whoever writes to it.
+            if !file.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
             fs::read(file)
         } else {
             Err(std::io::Error::other(

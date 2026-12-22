@@ -413,11 +413,14 @@ pub fn started_by(words: &[String]) -> Option<&'static Cli> {
 /// scanner does not know. It takes an unattended flag as evidence. Returns where its name is.
 #[must_use]
 pub fn started_within(words: &[String]) -> Option<(&'static Cli, usize)> {
-    words.iter().enumerate().skip(1).find_map(|(at, word)| {
-        let (cli, _) = named(word)?;
+    let agents = words.iter().enumerate().skip(1);
+    let mut agents = agents.filter_map(|(at, word)| Some((named(word)?.0, at)));
+    // Each looks through all the words after it, so a hostile command gets no more.
+    let first = agents.by_ref().take(100).find(|(cli, at)| {
         let args = &words[at + 1..];
-        (!cli.manages(args) && cli.is_headless(args)).then_some((cli, at))
-    })
+        !cli.manages(args) && cli.is_headless(args)
+    });
+    first.or_else(|| agents.next())
 }
 
 /// Lines that start an unattended agent wherever they stand, by the agent's name. They know

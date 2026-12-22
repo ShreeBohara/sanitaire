@@ -1410,6 +1410,10 @@ fn a_repository_that_takes_too_much_work_is_not_a_pass() {
     );
     assert_eq!(rules(&report), ["SAN301"]);
     assert_eq!(report.worst(), Some(Severity::Critical));
+    // One command can hold any number of agents, and the flag of the last one.
+    let many = format!("foo {}-p", "claude ".repeat(100_000));
+    let report = with_workflow("many-names", &issue_steps(&[&format!("run: {many}")]));
+    assert!(rules(&report).contains(&"SAN101"));
     // The same script over and over is no such work.
     let script = "true\n".repeat(20_000);
     let workflow = issue_steps(&vec!["run: bash ci/a.sh"; 2000]);
@@ -1484,4 +1488,19 @@ fn an_agent_that_a_maintainer_starts_is_a_note() {
     let workflow = workflow.replace("issues:\n    types: [opened]", "workflow_dispatch:");
     let rendered = text::render(&with_workflow("maintainer-manual", &workflow));
     assert!(!rendered.contains("runs here when a maintainer"));
+}
+
+/// Opening a named pipe waits for a writer, so a repository could stop the scan for good.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_reported_and_not_opened() {
+    repository("named-pipe", &[]);
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("clean_results/named-pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join(".mcp.json"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let report = scan(&root, &Options::default()).unwrap();
+    assert_eq!(rules(&report), ["SAN301"]);
 }
