@@ -1169,3 +1169,76 @@ fn probes_logged_together_are_all_measured() {
         assert!(one.seen_live && one.seen_live_ms.is_some(), "{one:?}");
     }
 }
+
+/// Whatever the last probe needs may be gone for good. The revocation still ends, without proof, and
+/// the secret goes. Until then it stays open, so putting it back in time settles it.
+#[test]
+fn a_revocation_no_probe_can_settle_ends_a_day_after_the_expiry() {
+    type Lose = fn(&Fixture, &str);
+    let ways: [(&str, &str, Lose); 6] = [
+        ("shop-push", "the guard's key is deleted", |fixture, _| {
+            std::fs::remove_file(fixture.env.state.join("guard/key")).unwrap();
+        }),
+        ("shop-push", "the backend is renamed", |fixture, _| {
+            repoint(fixture, "[backends.github]", "[backends.gh]");
+            repoint(fixture, "backend = \"github\"", "backend = \"gh\"");
+        }),
+        ("shop-push", "the App's key file is gone", |fixture, _| {
+            repoint(
+                fixture,
+                "private_key_file = \"",
+                "private_key_file = \"/nonexistent",
+            );
+        }),
+        (
+            "shop-push",
+            "the sealed secret is damaged",
+            |fixture, id| {
+                change(fixture, id, |grant| grant["sealed"] = json!("AAAA"));
+            },
+        ),
+        ("reports", "the backend is renamed", |fixture, _| {
+            repoint(fixture, "[backends.bao]", "[backends.vault]");
+            repoint(fixture, "backend = \"bao\"", "backend = \"vault\"");
+        }),
+        (
+            "reports",
+            "the broker's token file is gone",
+            |fixture, _| {
+                repoint(fixture, "token_file = \"", "token_file = \"/nonexistent");
+            },
+        ),
+    ];
+    for (credential, what, lose) in ways {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let (id, _) = issue(&fixture, credential);
+        fixture.github.state.lock().unwrap().intercepted = Some((503, json!({})));
+        fixture.bao.state.lock().unwrap().intercepted = Some((503, json!({})));
+        fixture.read_web(SESSION);
+        lose(&fixture, &id);
+
+        expire(&fixture, &id, 23 * HOUR);
+        broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+        assert_open(&fixture, &id);
+
+        expire(&fixture, &id, 25 * HOUR);
+        broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+        let closed = grant(&fixture, &id);
+        assert!(closed.get("sealed").is_none(), "{what}: {closed}");
+        assert!(
+            !broker(&fixture).store().has_pending(SESSION),
+            "{what}: {closed}"
+        );
+        assert!(
+            closed["revocation"].get("verified_ms").is_none(),
+            "{what}: {closed}"
+        );
+        let (valid, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+        assert!(valid && !complete, "{what}: {verification}");
+        assert_eq!(verification["revocations"][0]["outcome"], "expired");
+        let why = &events(&fixture, "revocation_closed")[0]["detail"];
+        let error = closed["revocation"]["error"].as_str().unwrap();
+        assert!(why.as_str().unwrap().contains(error), "{what}: {why}");
+    }
+}

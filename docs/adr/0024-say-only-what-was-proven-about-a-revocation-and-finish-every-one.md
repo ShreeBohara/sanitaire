@@ -34,7 +34,8 @@ against that rule, we found places where it does not hold:
   it dead, or 24 hours after it expires, whichever is first. So a real probe can still settle it after
   expiry. The secret of an expired token is worth nothing to a thief.
 - **One last probe before erasing, however late.** If it does not see the credential live, the
-  revocation closes as expired. A live probe from before the expiry does not prevent that; the receipt
+  revocation closes as expired. The same happens if that probe cannot run, because the backend, its key
+  or the secret is gone. A live probe from before the expiry does not prevent that; the receipt
   reports it. If any probe sees the credential live after its expiry, the broker keeps the secret,
   keeps probing and warns the user.
 - **A late probe proves less, and says so.** A credential first seen dead after its expiry may have

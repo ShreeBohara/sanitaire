@@ -855,24 +855,16 @@ impl Broker {
                 let backend = match load_backend(self, &mut backends, &grant.backend) {
                     Ok(backend) => backend,
                     Err(error) => {
-                        postpone(grant, &error);
+                        put_off_probe(grant, &error);
                         report.errors.push(error);
                         self.persist(grant, &mut report);
                         continue;
                     }
                 };
                 if let Some(error) = issued_elsewhere(grant, backend) {
-                    postpone(grant, &error);
+                    put_off_probe(grant, &error);
                     if !report.errors.contains(&error) {
                         report.errors.push(error);
-                    }
-                    // Open while it may work. Its last probe would have run now, and cannot.
-                    if now_ms() >= grant.expires_ms.saturating_add(EXPIRED_GRACE_MS)
-                        && let Some(revocation) = grant.revocation.as_mut()
-                        && revocation.live_after_expiry_ms.is_none()
-                    {
-                        revocation.expired_ms = Some(now_ms());
-                        grant.sealed = None;
                     }
                     self.persist(grant, &mut report);
                     continue;
@@ -881,7 +873,7 @@ impl Broker {
                 let secret = match open_secret(self, &mut sealer, grant, backend.needs_secret()) {
                     Ok(secret) => secret,
                     Err(error) => {
-                        postpone(grant, &error);
+                        put_off_probe(grant, &error);
                         report.errors.push(error);
                         self.persist(grant, &mut report);
                         continue;
@@ -1238,12 +1230,15 @@ fn closing(grant: &Grant, revocation: &Revocation) -> Option<ops::Closing> {
             (None, None) => {
                 "it expired, and its secret was no longer kept, so no probe ran".to_owned()
             }
-            (Some(probe), _) => format!(
-                "it expired, and none of {} probe{} saw it dead; the last: {} -> {}",
+            (Some(probe), error) => format!(
+                "it expired, and none of {} probe{} saw it dead; the last: {} -> {}{}",
                 revocation.attempts,
                 if revocation.attempts == 1 { "" } else { "s" },
                 probe.probe,
-                probe.observed
+                probe.observed,
+                error
+                    .as_ref()
+                    .map_or_else(String::new, |error| format!("; then: {error}"))
             ),
         };
         (Unproven::Expired, detail)
@@ -1258,11 +1253,20 @@ fn closing(grant: &Grant, revocation: &Revocation) -> Option<ops::Closing> {
     })
 }
 
-/// Notes an error that kept a probe from running, and tries again in a minute.
-fn postpone(grant: &mut Grant, error: &str) {
+/// Puts off a probe that cannot run. If it was the last one, a day after the expiry, there is
+/// nothing to wait for: the revocation ends without proof, and the secret goes. One seen working
+/// after its expiry stays open.
+fn put_off_probe(grant: &mut Grant, error: &str) {
     note_error(grant, error);
+    let now = now_ms();
     if let Some(revocation) = grant.revocation.as_mut() {
-        revocation.next_ms = now_ms() + 60_000;
+        revocation.next_ms = now + 60_000;
+        if now >= grant.expires_ms.saturating_add(EXPIRED_GRACE_MS)
+            && revocation.live_after_expiry_ms.is_none()
+        {
+            revocation.expired_ms = Some(now);
+            grant.sealed = None;
+        }
     }
 }
 

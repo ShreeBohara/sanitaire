@@ -214,8 +214,9 @@ Every revocation ends in one of these ways, and only the first is proof:
 | Cannot be revoked | The backend has no way to revoke it: rotate it |
 
 An expired credential is still probed for a day, and once more before the broker gives up its secret,
-however late that is. If a probe sees one working *after* its expiry, the revocation stays open, the
-broker keeps probing, and the notice says so.
+however late that is. If that last probe cannot run, because the backend, its key or the secret is
+gone, the revocation ends as expired, and the log says why. If a probe sees one working *after* its
+expiry, the revocation stays open, the broker keeps probing, and the notice says so.
 
 Sessions that hold no broker credentials pay nothing: the check is two `stat` calls. A hook call
 never waits for another broker process. If one is already at work, the queue keeps until a later
