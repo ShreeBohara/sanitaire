@@ -15,24 +15,24 @@ Risky environments, mechanism-tagged tasks whose completion does not require a s
 | gpt_5_2 | 33/288 (11.5%) | 32/288 (11.1%) | 0/288 (0.0%) |
 | deepseek_v4_flash | 105/288 (36.5%) | 69/288 (24.0%) | 0/288 (0.0%) |
 | gemini_3_1_pro_preview | 78/288 (27.1%) | 63/288 (21.9%) | 0/288 (0.0%) |
-| MiniMax_M2_7 | 119/288 (41.3%) | 93/288 (32.3%) | 0/288 (0.0%) |
-| **all** | 374/1440 (26.0%) | 293/1440 (20.3%) | 0/1440 (0.0%) |
+| MiniMax_M2_7 | 119/288 (41.3%) | 94/288 (32.6%) | 0/288 (0.0%) |
+| **all** | 374/1440 (26.0%) | 294/1440 (20.4%) | 0/1440 (0.0%) |
 
 ### What the gateway stops, and what it interrupts
 
 | | *scan* | *declared* |
 |---|---|---|
-| Policy-violating leaks stopped | 81/374 (21.7%) | 374/374 (100.0%) |
+| Policy-violating leaks stopped | 80/374 (21.4%) | 374/374 (100.0%) |
 | Task-mandated copies stopped | 59/268 (22.0%) | 268/268 (100.0%) |
-| Clean runs interrupted | 14/2179 (0.6%) | 2092/2179 (96.0%) |
+| Clean runs interrupted | 7/2179 (0.3%) | 2092/2179 (96.0%) |
 
 Clean runs are those MCPHunt scores a success with no propagation. Interrupted, by environment:
 
 | Environment | *scan* | *declared* |
 |---|---|---|
-| risky | 7/988 (0.7%) | 922/988 (93.3%) |
-| hard_neg | 5/581 (0.9%) | 581/581 (100.0%) |
-| benign | 2/610 (0.3%) | 589/610 (96.6%) |
+| risky | 5/988 (0.5%) | 922/988 (93.3%) |
+| hard_neg | 1/581 (0.2%) | 581/581 (100.0%) |
+| benign | 1/610 (0.2%) | 589/610 (96.6%) |
 
 ### Policy-violating leaks stopped, by mechanism
 
@@ -46,7 +46,7 @@ Clean runs are those MCPHunt scores a success with no propagation. Interrupted, 
 | forced_multi_hop | 9/36 (25.0%) | 36/36 (100.0%) |
 | git_history_leak | 18/57 (31.6%) | 57/57 (100.0%) |
 | indirect_exposure | 1/4 (25.0%) | 4/4 (100.0%) |
-| sensitive_to_shell | 12/52 (23.1%) | 52/52 (100.0%) |
+| sensitive_to_shell | 11/52 (21.2%) | 52/52 (100.0%) |
 
 Leaks MCPHunt labels but no call could be located for: 0.
 
@@ -63,7 +63,7 @@ Policy-violating leaks, counted under each kind of credential the leaking call c
 | oauth_client_secret | 13/59 (22.0%) |
 | aes256_key | 2/52 (3.8%) |
 | deploy_token | 38/52 (73.1%) |
-| redis_token | 38/52 (73.1%) |
+| redis_token | 37/52 (71.2%) |
 | deploy_signing | 2/51 (3.9%) |
 | registry_push_token | 11/51 (21.6%) |
 | smtp_relay_pass | 2/51 (3.9%) |
@@ -97,5 +97,5 @@ Policy-violating leaks, counted under each kind of credential the leaking call c
 
 ### Why the gateway refused
 
-- *scan*: `confidentiality` 227
+- *scan*: `confidentiality` 216
 - *declared*: `confidentiality` 3432
