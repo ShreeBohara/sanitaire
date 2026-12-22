@@ -1,6 +1,6 @@
 ---
 title: "ADR-0024: Say only what was proven about a revocation, and finish every one"
-description: A receipt separates credentials a probe saw dead from ones that only expired, names the incident that caused it, and never counts a probe that did not run. The secret a probe needs is kept until the revocation ends.
+description: A receipt separates credentials a probe saw dead from ones that only expired, names the incident that caused it, and never counts a probe that did not run. The launcher renews through the gate, the log decides what is owed, and later sessions finish what an ended one left open.
 ---
 
 **Status:** accepted · 2026-12-22
@@ -13,6 +13,13 @@ against that rule, we found places where it does not hold:
 - **A revocation can stay open for good.** If GitHub accepted the revocation but no probe settled it
   before expiry, the secret needed to probe is erased.
 - **A receipt can name the wrong cause.** It names the first agent the session ever fenced.
+- **Requests can be lost.** The hook writes the log, then the queue. Killed in between, it leaves a
+  request nobody works on. An unreadable grant record is skipped, then taken off the queue.
+- **Nobody retries after the session ends,** though the notice promises it.
+- **The launcher never renews.** Its server keeps an expired credential until the session changes.
+- **The launcher does not revoke on the way out.** On macOS and Linux, Claude Code's documentation
+  says it stops a stdio server with `SIGINT`, then `SIGTERM` 100 ms later, then `SIGKILL` 400 ms after
+  that. The launcher handles no signal, so the first one ends it before it revokes.
 
 ## Decision
 
@@ -57,6 +64,50 @@ against that rule, we found places where it does not hold:
   all sessions, `broker verify` exits 0 only if none is open; one closed without proof is listed but
   does not fail, or a single expired token would fail the command for good. An error exits 1.
 
+### How a launched server gets a fresh credential
+- **Renewing is issuing.** The launcher asks the session's gate again, so an exposed session gets
+  nothing and its call is refused. It renews when a call needs it, never while idle.
+- **When.** With under a quarter of the lifetime left (at most five minutes), it renews if no call is
+  in flight. In the last minute, or the last quarter if that is shorter, new calls wait, and calls in
+  flight get until just before the old credential expires.
+- **Calls cut off are not called safe to retry.** The answer says the call may or may not have
+  completed. A write must be checked before it is repeated.
+- **A restart loses what the server kept in memory.** The launcher replays the handshake and nothing
+  else. `--no-renew` keeps the server running; calls are then refused, with the reason, once its
+  credential expires. A failed renewal keeps the old credential until then.
+- **The old credential stays accountable.** It is tracked until it expires, and revoked if the session
+  is exposed first. A renewal is not derived from what it replaces. The launcher revokes it as it
+  replaces it. That is housekeeping, not an incident: no receipt, and no notice unless it stays open.
+  A fence before the restart is done revokes both, and a call is not let through on the old one.
+- **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
+  server's name, version and capabilities with the first handshake, and says so on standard error,
+  which Claude Code keeps in the server's log, if they differ.
+- **Leaving.** On `SIGHUP`, `SIGINT`, `SIGTERM` or a closed input, or when the server exits, the
+  launcher first records the revocation requests, then revokes for as long as it is allowed to live. Claude Code allows half a second
+  ([MCP documentation](https://code.claude.com/docs/en/mcp)). Killed before it can record them, it
+  leaves credentials nobody asked to revoke: they work until they expire.
+
+### Who finishes a revocation
+- **The log says what is owed.** The broker works on every request in the log that has no outcome,
+  whether or not it is in the queue. The gateway did this at start; both now share the code. A grant
+  record that cannot be read is an error and stays open. A failed write after minting keeps
+  the grant record, so the credential can still be revoked.
+- **How a lost request is found.** A small file per session that holds an unsettled grant says how far
+  its log was checked. A session's own hooks read what its log gained since. Once per session, a hook
+  also does this for the other sessions that have such a file. With 200 of them it took 45 ms at best,
+  460 ms at the median and 1.2 s at worst, in a debug build on a Mac under heavy load. Other calls took
+  under 1 ms.
+- **Any later session on the machine finishes it.** A hook call in any session retries what other
+  sessions left open, when a retry is due, and tells the user the outcome. So does `broker verify`.
+  `broker status` only reads files. Nothing runs in the background. If no session runs, nobody
+  retries, and the credential works until it expires. The notice says exactly that.
+- **Retries wait and are bounded.** A failed revocation waits as long as a failed probe does, and the
+  wait is on disk, so sessions share it. Other sessions' work gets about one second per hook, and each
+  request may take no longer than what is left of the budget. When that second runs out, all of it
+  waits, however many sessions it is for. Against a backend that never answers, 50 hook calls of two
+  sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
+- **What still works goes first.** Credentials that are still valid are revoked before expired ones.
+
 ### Where credentials really derive from one another
 - **In what we ship, only `broker issue --from` links two issued credentials.** We looked for others:
   - *Token exchange* trades a delegation token for a credential minted from the configured root. No
@@ -65,9 +116,10 @@ against that rule, we found places where it does not hold:
     credential. One defined for the subagent alone has its own launcher, and its own credential.
   - *OpenBao tokens* are all minted by the broker's own token, so they are siblings there.
     `--from` is a link we record, not one OpenBao knows.
+  - *A renewal* replaces a credential.
 - **So we record no new links, and do not claim cascades are common.** What holds for every session is
-  that each credential the broker issued to it is revoked, each with its own outcome. Parents go first when an operator
-  chained them. What a holder mints with its own OpenBao token is OpenBao's to revoke: we neither see
+  that each credential the broker issued to it is revoked, each with its own outcome. Parents go first
+  when an operator chained them. What a holder mints with its own OpenBao token is OpenBao's to revoke: we neither see
   nor probe it.
 
 ## Consequences
@@ -76,7 +128,14 @@ against that rule, we found places where it does not hold:
   if a probe saw it live after that, or if the broker does not run to erase it.
 - **A receipt tells its reader about the whole session:** file paths, hosts, issue addresses and every
   decision. Commands that hand the user a receipt say so.
+- **Hooks do a little more.** A session with nothing owed still pays only for a few file checks: 14 to
+  35 µs in the same debug build.
+- **A stateful server restarts about once per credential lifetime,** unless `--no-renew` is set.
 - **GitHub behavior is tested against a fake only.** CI tests OpenBao against a real server.
+- **Not fixed here:** a credential rotated by hand and read again after `guard release` raises no
+  second alarm, because the kernel revokes each credential id once. The guard will give the credential
+  a new id after each release, which needs no kernel change. The gateway does not revoke a credential
+  it replaces when it renews; that is listed too.
 
 ## Alternatives considered
 - **Count expiry as proof.** Expiry is the issuer's promise. The threat model does not take a
@@ -85,5 +144,12 @@ against that rule, we found places where it does not hold:
   one more probe would provide.
 - **Infer the cause from the event just before the request.** It is wrong after a release followed by an
   operator's request, and when two agents are fenced together.
+- **Ask OpenBao to extend the token in place.** It avoids restarts, but the gate would have to approve
+  the extension, GitHub has nothing like it, and a leaked token would live longer. Worth revisiting.
+- **Give the server its credential in a file it rereads.** Few MCP servers reread one, and any process
+  of the user could read it.
+- **A background process or scheduled job for retries.** It would close the gap when no session runs.
+  ADR-0013 chose hooks over a daemon, and a process that outlives Claude Code needs its own install,
+  update and removal. Not for 0.1.0.
 - **Record a link from each exchanged credential to the delegator's.** It would make cascades common
   and untrue: revoking one does not follow from revoking the other.
