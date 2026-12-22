@@ -74,9 +74,8 @@ Paused on 2026-11-29. The owner approved all three.
 ## Short-term plan
 
 A suggested order; decide again with fresh information.
-- **CI green on all three operating systems.** The first GitHub run passed everywhere except Rust on
-  Windows. Its cause, paths in TOML double-quoted strings, is fixed in the commit that adds this
-  file. Suites after the failing one never ran on Windows, so check the next run.
+- **CI green on all three operating systems.** GitHub leaves about one macOS job in five without a
+  machine. `CI OK` fails when it does (`.github/scripts/ci_ok.py`): re-run the failed jobs.
 - **Triage Dependabot's first ten pull requests.** Don't merge `prost` 0.10 → 0.14 (#7, #8): 0.10
   matches `biscuit-auth`'s. Most of the others are routine.
 - **Finish the paused work** above.
