@@ -1,9 +1,9 @@
 """Decides `CI OK`, the one status to require before merging: every CI job ran, and succeeded.
 
-The `needs` context cannot decide it alone. When GitHub finds no machine for a job, it closes the
-job as cancelled with no steps run, but `needs` then says neither `failure` nor `cancelled`, not
-even if another job of the same matrix failed. The jobs API shows every job as it is. So this reads
-both, and passes only what both call a success.
+The `needs` context is easy to misread. When GitHub finds no machine for a job, `needs` calls it
+`abandoned`, a result GitHub's documentation does not list, even if another job of the same matrix
+failed. A rule that looks for `failure` and `cancelled` then passes. The jobs API shows every job as
+it is. So this reads both, and passes only what both call a success.
 
 It runs in ci.yml's last job, with `needs` as JSON in NEEDS and a token that can read Actions in
 GH_TOKEN. The tests are in test_ci_ok.py.

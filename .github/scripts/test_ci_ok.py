@@ -36,6 +36,7 @@ class CiOk(unittest.TestCase):
         self.assertEqual(names, ["Python (macos-latest)", "Rust (macos-latest)"])
 
     def test_only_success_in_needs_passes(self) -> None:
+        # `abandoned` is what run 51148027782 had for three jobs that never got a machine.
         for result in ("failure", "cancelled", "skipped", "abandoned", "", None):
             with self.subTest(result=result):
                 needs = {**NEEDS, "docs": {"result": result}}
