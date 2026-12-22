@@ -485,6 +485,26 @@ fn workflows_that_call_each_other_stay_bounded() {
     assert!(text::render(&report).contains("too deeply or too often"));
 }
 
+#[test]
+fn inputs_that_grow_too_large_are_noted() {
+    // Each of 200 steps repeats a long input 100 times.
+    let value = "x".repeat(20_000);
+    let run = "${{ inputs.a }} ".repeat(100);
+    let steps = format!("    - {{ shell: bash, run: \"{run}\" }}\n").repeat(200);
+    let action = format!("inputs: {{ a: {{}} }}\nruns:\n  using: composite\n  steps:\n{steps}");
+    let workflow = format!(
+        "on: issues\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./act\n        with: {{ a: {value} }}\n"
+    );
+    let report = repository(
+        "large-inputs",
+        &[
+            (".github/workflows/a.yml", &workflow),
+            ("act/action.yml", &action),
+        ],
+    );
+    assert!(text::render(&report).contains("too large to read all of it"));
+}
+
 // Defect 5: following the advice did not clear the finding, and nothing else did either.
 
 #[test]

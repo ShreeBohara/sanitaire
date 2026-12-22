@@ -21,6 +21,9 @@ const MAX_COMMANDS: usize = 20_000;
 /// The most text that variables may add to one script in all. Past it they stay as written.
 const MAX_EXPANDED: usize = 4 * 1024 * 1024;
 
+/// The most text copied for subshells in one script, each of which has its own variables.
+const MAX_COPIED: usize = 256 * 1024 * 1024;
+
 /// Variables with known values. A plain variable has one item; an array has any number.
 pub type Vars = BTreeMap<String, Vec<String>>;
 
@@ -49,6 +52,24 @@ pub struct Script {
     pub cut_short: bool,
     /// How much text variables have added so far.
     expanded: usize,
+    /// How much was copied for subshells so far.
+    copied: usize,
+}
+
+/// Adds `size` to `used` if it stays within `limit`. Once something did not fit, nothing does, so
+/// that a script cannot make the check itself expensive.
+fn charge(used: &mut usize, size: impl FnOnce() -> usize, limit: usize) -> bool {
+    if *used >= limit {
+        return false;
+    }
+    let sum = used.saturating_add(size());
+    *used = sum.min(limit);
+    sum <= limit
+}
+
+/// About how much memory the values take. Each also costs a word.
+fn weight(items: &[String]) -> usize {
+    items.iter().map(|item| item.len() + 32).sum()
 }
 
 /// Reads `source`. `vars` holds the variables known at its start, and is updated with those the
@@ -317,13 +338,7 @@ impl<'a> Reader<'a> {
                         .strip_prefix(':')
                         .and_then(|from| from.trim().parse::<usize>().ok())
                         .unwrap_or(1);
-                    let items = self.vars.get(name).cloned().unwrap_or_default();
-                    let items = items.get(from.max(1) - 1..).unwrap_or_default();
-                    if self.may_expand(items) {
-                        self.insert_items(items, quoted);
-                    } else {
-                        self.push(&raw);
-                    }
+                    self.insert_from(name, from.max(1) - 1, &raw, quoted);
                 }
                 _ => self.insert(name, &raw, quoted),
             }
@@ -385,23 +400,39 @@ impl<'a> Reader<'a> {
 
     /// Inserts a variable's value, or `raw` if it is not known.
     fn insert(&mut self, name: &str, raw: &str, quoted: bool) {
-        match self.vars.get(name).cloned() {
-            Some(items) if self.may_expand(&items) => self.insert_items(&items, quoted),
-            _ => self.push(raw),
+        self.insert_from(name, 0, raw, quoted);
+    }
+
+    /// The same without its first `skip` items.
+    fn insert_from(&mut self, name: &str, skip: usize, raw: &str, quoted: bool) {
+        let Some(items) = self.vars.get(name) else {
+            self.push(raw);
+            return;
+        };
+        let items = items.get(skip..).unwrap_or_default();
+        if charge(&mut self.out.expanded, || weight(items), MAX_EXPANDED) {
+            let items = items.to_vec();
+            self.insert_items(&items, quoted);
+        } else {
+            self.out.cut_short = true;
+            self.push(raw);
         }
     }
 
-    /// Counts what `items` would add, and says whether the script may still grow that much.
-    fn may_expand(&mut self, items: &[String]) -> bool {
-        // Each item also costs a word.
-        let size = items.iter().map(|item| item.len() + 32).sum::<usize>();
-        let fits = self.out.expanded + size <= MAX_EXPANDED;
-        if fits {
-            self.out.expanded += size;
-        } else {
-            self.out.cut_short = true;
+    /// The variables for a subshell, whose assignments do not reach its parent. None if it is
+    /// nested too deeply, or too much was copied already.
+    fn subshell(&mut self) -> Option<Vars> {
+        let vars = &*self.vars;
+        let size = || {
+            vars.iter()
+                .map(|(name, items)| name.len() + weight(items))
+                .sum()
+        };
+        if self.depth < MAX_NESTING && charge(&mut self.out.copied, size, MAX_COPIED) {
+            return Some(self.vars.clone());
         }
-        fits
+        self.out.cut_short = true;
+        None
     }
 
     fn insert_items(&mut self, items: &[String], quoted: bool) {
@@ -509,9 +540,7 @@ impl<'a> Reader<'a> {
 
     /// Reads the commands of a substitution.
     fn nested(&mut self, inner: &str) {
-        if self.depth < MAX_NESTING {
-            // Assignments in a subshell do not reach its parent.
-            let mut vars = self.vars.clone();
+        if let Some(mut vars) = self.subshell() {
             Reader::new(inner, &mut vars, self.out, self.depth + 1).run();
         }
     }
@@ -561,10 +590,10 @@ impl<'a> Reader<'a> {
         let name = self.word.take().unwrap_or_default();
         let inner = self.balanced(1);
         let mut items = Vec::new();
-        if self.depth < MAX_NESTING {
-            let mut vars = self.vars.clone();
+        if let Some(mut vars) = self.subshell() {
             let mut inside = Script {
                 expanded: self.out.expanded,
+                copied: self.out.copied,
                 ..Script::default()
             };
             // Line breaks separate an array's items, not commands.
@@ -576,6 +605,7 @@ impl<'a> Reader<'a> {
             )
             .run();
             self.out.expanded = inside.expanded;
+            self.out.copied = inside.copied;
             self.out.cut_short |= inside.cut_short;
             let last = inside.commands.pop();
             // Substitutions inside the array are commands; its own items come last.
@@ -590,6 +620,8 @@ impl<'a> Reader<'a> {
         if appends || self.branches > 0 {
             if entry.len() + items.len() < MAX_COMMANDS {
                 entry.extend(items);
+            } else {
+                self.out.cut_short = true;
             }
         } else {
             *entry = items;
@@ -673,6 +705,8 @@ impl<'a> Reader<'a> {
                         let joined = entry.join(" ") + value;
                         if joined.len() <= MAX_WORD {
                             *entry = vec![joined];
+                        } else {
+                            self.out.cut_short = true;
                         }
                     } else if self.branches == 0 {
                         *entry = vec![value.to_owned()];
@@ -681,6 +715,8 @@ impl<'a> Reader<'a> {
                         let joined = format!("{} {value}", entry.join(" "));
                         if joined.len() <= MAX_WORD {
                             *entry = vec![joined.trim_start().to_owned()];
+                        } else {
+                            self.out.cut_short = true;
                         }
                     }
                 }
@@ -694,8 +730,9 @@ impl<'a> Reader<'a> {
     fn here_document(&mut self, delimiter: &str, strip_tabs: bool) -> String {
         let body = self.document_lines(delimiter, strip_tabs);
         // Substitutions in the body run too, whatever reads it.
-        if self.depth < MAX_NESTING && (body.contains("$(") || body.contains('`')) {
-            let mut vars = self.vars.clone();
+        if (body.contains("$(") || body.contains('`'))
+            && let Some(mut vars) = self.subshell()
+        {
             Reader::new(&body, &mut vars, self.out, self.depth + 1).double_quoted(None);
         }
         body
@@ -874,5 +911,21 @@ mod tests {
         }
         assert!(read(&":\n".repeat(MAX_COMMANDS + 1), &mut Vars::new()).cut_short);
         assert!(!read("A=x\necho $A", &mut Vars::new()).cut_short);
+        // What lies below a limit is not read, so each has to say so.
+        for deep in [
+            format!("{}claude -p x{}", "echo $(".repeat(20), ")".repeat(20)),
+            format!("{}claude -p x{}", "echo \"$(".repeat(20), ")\"".repeat(20)),
+            format!("x=({}claude -p x{})", "$(echo ".repeat(20), ")".repeat(20)),
+            format!(
+                "cat <<E\n{}claude -p x{}\nE",
+                "$(echo ".repeat(20),
+                ")".repeat(20)
+            ),
+        ] {
+            assert!(read(&deep, &mut Vars::new()).cut_short, "{deep}");
+        }
+        // Many subshells, each with a copy of a large variable.
+        let large = format!("A={}\n{}", "x".repeat(60_000), "$(b) ".repeat(20_000));
+        assert!(read(&large, &mut Vars::new()).cut_short);
     }
 }

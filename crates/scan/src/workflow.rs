@@ -1,6 +1,7 @@
 //! A model of a GitHub Actions workflow: triggers, permissions, jobs and steps, with positions.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
 };
@@ -42,8 +43,8 @@ const MAX_STEPS: usize = 5_000;
 /// How many jobs a workflow may grow to, for the same reason.
 const MAX_JOBS: usize = 1_000;
 
-/// How much text a caller's values may add to one text.
-const MAX_FILLED: usize = 256 * 1024;
+/// How much text including actions and workflows may add to one workflow in all.
+const MAX_INCLUDED: usize = 8 * 1024 * 1024;
 
 /// How many combinations of `matrix` values are tried.
 const MAX_MATRIX: usize = 16;
@@ -338,6 +339,8 @@ pub struct Workflow {
     pub directory: Option<String>,
     /// `defaults.run.shell`.
     pub shell: Option<String>,
+    /// How long the file is.
+    pub size: usize,
     /// What it calls that is not in the repository or was not followed: where, and what.
     pub not_followed: Vec<(Position, String)>,
 }
@@ -443,12 +446,32 @@ fn steps(node: &Node) -> Vec<Step> {
         .collect()
 }
 
+/// What is left of `MAX_INCLUDED`, shared by everything one workflow includes.
+struct Budget(Cell<usize>);
+
+impl Budget {
+    /// Takes `size` from what is left. Once something did not fit, nothing does.
+    fn take(&self, size: usize) -> bool {
+        let left = self.0.get().checked_sub(size);
+        self.0.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
+    fn is_spent(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
+fn size(pairs: &[Pair], conditions: &[String]) -> usize {
+    let pairs = pairs.iter().map(|pair| pair.key.len() + pair.value.len());
+    pairs.chain(conditions.iter().map(String::len)).sum()
+}
+
 /// `text` with every `<context>.NAME` in its expressions replaced by the caller's value.
-fn fill(text: &str, context: &str, values: &BTreeMap<String, String>) -> String {
+fn fill(text: &str, context: &str, values: &BTreeMap<String, String>, budget: &Budget) -> String {
     if !text.contains(context) || values.is_empty() {
         return text.to_owned();
     }
-    let mut added = 0;
     EXPRESSION
         .replace_all(text, |captures: &regex::Captures<'_>| {
             let inner = captures[1].trim();
@@ -457,30 +480,31 @@ fn fill(text: &str, context: &str, values: &BTreeMap<String, String>) -> String 
                 .and_then(|rest| rest.strip_prefix('.'))
                 .and_then(|name| values.get(name))
             {
-                added += value.len();
-                return if added <= MAX_FILLED {
+                return if budget.take(value.len()) {
                     value.clone()
                 } else {
                     captures[0].to_owned()
                 };
             }
-            format!("${{{{ {} }}}}", fill_bare(inner, context, values))
+            format!("${{{{ {} }}}}", fill_bare(inner, context, values, budget))
         })
         .into_owned()
 }
 
 /// The same inside an expression, where the value has to be an expression too.
-fn fill_bare(inner: &str, context: &str, values: &BTreeMap<String, String>) -> String {
-    let mut added = 0;
+fn fill_bare(
+    inner: &str,
+    context: &str,
+    values: &BTreeMap<String, String>,
+    budget: &Budget,
+) -> String {
     REFERENCE
         .replace_all(inner, |captures: &regex::Captures<'_>| {
             let value = values
                 .get(&captures[2])
                 .filter(|_| &captures[1] == context)
-                .filter(|value| {
-                    added += value.len();
-                    added <= MAX_FILLED
-                });
+                // Quoting can double it.
+                .filter(|value| budget.take(2 * value.len()));
             match value {
                 Some(value) => {
                     let trimmed = value.trim();
@@ -501,11 +525,11 @@ fn fill_bare(inner: &str, context: &str, values: &BTreeMap<String, String>) -> S
 }
 
 /// An `if:` with the caller's inputs in place. It is an expression with or without `${{ }}`.
-fn fill_condition(text: &str, inputs: &BTreeMap<String, String>) -> String {
+fn fill_condition(text: &str, inputs: &BTreeMap<String, String>, budget: &Budget) -> String {
     if text.contains("${{") {
-        fill(text, "inputs", inputs)
+        fill(text, "inputs", inputs, budget)
     } else {
-        fill_bare(text, "inputs", inputs)
+        fill_bare(text, "inputs", inputs, budget)
     }
 }
 
@@ -525,6 +549,7 @@ impl Step {
         &mut self,
         fill: &impl Fn(&str) -> String,
         inputs: &BTreeMap<String, String>,
+        budget: &Budget,
         at: Position,
     ) {
         for pair in self.with.iter_mut().chain(&mut self.env) {
@@ -534,7 +559,7 @@ impl Step {
             *text = fill(text);
         }
         for condition in &mut self.conditions {
-            *condition = fill_condition(condition, inputs);
+            *condition = fill_condition(condition, inputs, budget);
         }
         self.at = at;
     }
@@ -625,6 +650,7 @@ fn include_step(
     repo: &Repo,
     depth: usize,
     total: &mut usize,
+    budget: &Budget,
     out: &mut Vec<Step>,
     not_followed: &mut Vec<(Position, String)>,
 ) {
@@ -642,14 +668,19 @@ fn include_step(
     let uses = format!("`./{path}`");
     let at = step.at;
     let mut skip = |why: &str| not_followed.push((at, format!("{uses}: {why}")));
-    if depth >= MAX_CALLS || *total > MAX_STEPS {
-        skip("local actions use each other too deeply");
+    if depth >= MAX_CALLS || *total > MAX_STEPS || budget.is_spent() {
+        skip("local actions use each other too deeply or too often");
         out.push(step);
         return;
     }
     let source = ["action.yml", "action.yaml"]
         .iter()
         .find_map(|name| repo.read(&format!("{path}/{name}")).ok());
+    if !budget.take(source.as_ref().map_or(0, String::len)) {
+        skip("it includes too much to read all of it");
+        out.push(step);
+        return;
+    }
     let action = match source.as_deref().map(yaml::parse) {
         Some(Ok(action)) => action,
         Some(Err(_)) => {
@@ -689,13 +720,22 @@ fn include_step(
         return;
     }
     let outer = step.clone();
+    let inherited = size(&outer.env, &outer.conditions);
     out.push(step);
     for mut inner in runs
         .and_then(|runs| runs.get("steps"))
         .map(steps)
         .unwrap_or_default()
     {
-        inner.fill(&|text| fill(text, "inputs", &inputs), &inputs, outer.at);
+        if !budget.take(inherited) {
+            not_followed.push((
+                at,
+                format!("{uses}: it includes too much to read all of it"),
+            ));
+            return;
+        }
+        let fill = |text: &str| fill(text, "inputs", &inputs, budget);
+        inner.fill(&fill, &inputs, budget, outer.at);
         inner.name = Some(format!("{} › {}", outer.label(), inner.label()));
         inner.index = outer.index;
         inner.action = Some(path.clone());
@@ -706,7 +746,7 @@ fn include_step(
             .chain(&inner.conditions)
             .cloned()
             .collect();
-        include_step(inner, repo, depth + 1, total, out, not_followed);
+        include_step(inner, repo, depth + 1, total, budget, out, not_followed);
     }
 }
 
@@ -795,6 +835,7 @@ impl Workflow {
             ),
             directory: run_default(&root, "working-directory"),
             shell: run_default(&root, "shell"),
+            size: source.len(),
             not_followed: Vec::new(),
         };
         workflow.follow_steps(&Repo::default());
@@ -805,9 +846,10 @@ impl Workflow {
     /// (from `workflows`, by path), the steps of its local actions, and the scripts its steps run.
     pub fn follow(&mut self, repo: &Repo, workflows: &BTreeMap<String, Self>) {
         self.not_followed.clear();
+        let budget = Budget(Cell::new(MAX_INCLUDED));
         let mut jobs = Vec::new();
         for job in std::mem::take(&mut self.jobs) {
-            self.include_job(job, workflows, 0, &mut jobs);
+            self.include_job(job, workflows, 0, &budget, &mut jobs);
         }
         let mut total = 0;
         for job in &mut jobs {
@@ -818,6 +860,7 @@ impl Workflow {
                     repo,
                     0,
                     &mut total,
+                    &budget,
                     &mut included,
                     &mut self.not_followed,
                 );
@@ -825,6 +868,12 @@ impl Workflow {
             job.steps = included;
         }
         self.jobs = jobs;
+        if budget.is_spent() {
+            // Values that no longer fit stay as `${{ inputs.NAME }}`, which may hide a command.
+            let start = Position { line: 1, column: 1 };
+            let what = "what this workflow includes is too large to read all of it";
+            self.not_followed.push((start, what.to_owned()));
+        }
         self.follow_steps(repo);
     }
 
@@ -834,18 +883,23 @@ impl Workflow {
         job: Job,
         workflows: &BTreeMap<String, Self>,
         depth: usize,
+        budget: &Budget,
         out: &mut Vec<Job>,
     ) {
         let Some(uses) = job.uses.clone() else {
             out.push(job);
             return;
         };
-        let called = uses.strip_prefix("./").and_then(|path| workflows.get(path));
+        let local = uses.strip_prefix("./").and_then(|path| workflows.get(path));
         let steps = out.iter().map(|job| job.steps.len()).sum::<usize>();
-        let Some(called) =
-            called.filter(|_| depth < MAX_CALLS && steps < MAX_STEPS && out.len() < MAX_JOBS)
+        let Some(called) = local
+            .filter(|_| depth < MAX_CALLS && steps < MAX_STEPS && out.len() < MAX_JOBS)
+            .filter(|called| {
+                let inherited = size(&called.env, &job.conditions);
+                budget.take(called.size + called.jobs.len() * inherited)
+            })
         else {
-            let why = if called.is_some() {
+            let why = if local.is_some() {
                 "reusable workflows call each other too deeply or too often"
             } else if uses.starts_with("./") {
                 "that reusable workflow is not in this repository"
@@ -867,7 +921,10 @@ impl Workflow {
             .iter()
             .map(|pair| (pair.key.clone(), pair.value.clone()))
             .collect::<BTreeMap<_, _>>();
-        let fill = |text: &str| fill(&fill(text, "inputs", &inputs), "secrets", &secrets);
+        let fill = |text: &str| {
+            let text = fill(text, "inputs", &inputs, budget);
+            fill(&text, "secrets", &secrets, budget)
+        };
         let filled = called
             .jobs
             .iter()
@@ -903,20 +960,20 @@ impl Workflow {
                         inner
                             .conditions
                             .iter()
-                            .map(|text| fill_condition(text, &inputs)),
+                            .map(|text| fill_condition(text, &inputs, budget)),
                     )
                     .collect();
                 inner.directory = inner.directory.or_else(|| called.directory.clone());
                 inner.shell = inner.shell.or_else(|| called.shell.clone());
                 for step in &mut inner.steps {
-                    step.fill(&fill, &inputs, job.at);
+                    step.fill(&fill, &inputs, budget, job.at);
                 }
                 inner
             })
             .collect::<Vec<_>>();
         out.push(job);
         for inner in filled {
-            self.include_job(inner, workflows, depth + 1, out);
+            self.include_job(inner, workflows, depth + 1, budget, out);
         }
     }
 
