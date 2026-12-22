@@ -67,6 +67,10 @@ pub struct Grant {
     pub backend: String,
     /// The backend's kind.
     pub kind: String,
+    /// The server that issued it, as configured then. `None` for a static secret, and in a grant
+    /// written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     /// Its node in the holder's contact graph: `credential://broker/<credential>/<id>`.
     pub node: String,
     /// The grant it was derived from, if any.
@@ -233,6 +237,25 @@ impl Grant {
             .is_some_and(|revocation| !revocation.closed())
     }
 
+    /// Whether `server` issued it, as far as the grant tells. One that does not record its issuer is
+    /// matched by the address its first probe asked: enough to revoke it there, but no proof, as
+    /// that says nothing about a namespace.
+    #[must_use]
+    pub fn issued_by(&self, server: &str) -> bool {
+        match (&self.issuer, &self.baseline) {
+            (Some(issuer), _) => issuer == server,
+            (None, Some(baseline)) => {
+                let address = server.split(' ').next().unwrap_or(server);
+                baseline
+                    .probe
+                    .split_once(' ')
+                    .and_then(|(_, url)| url.strip_prefix(address))
+                    .is_some_and(|path| path.starts_with('/'))
+            }
+            (None, None) => false,
+        }
+    }
+
     /// When it expires, if it does.
     #[must_use]
     pub fn expiry(&self) -> Option<u64> {
@@ -265,15 +288,12 @@ impl Grant {
         }
     }
 
-    /// The zombie window: from the request to the probe that saw it dead.
+    /// The zombie window: from the request to the probe that saw it dead. `None` without such a
+    /// probe, or if the clock was set back in between, so that nothing measured it.
     #[must_use]
     pub fn zombie_ms(&self) -> Option<u64> {
         let revocation = self.revocation.as_ref()?;
-        Some(
-            revocation
-                .verified_ms?
-                .saturating_sub(revocation.requested_ms),
-        )
+        revocation.verified_ms?.checked_sub(revocation.requested_ms)
     }
 }
 

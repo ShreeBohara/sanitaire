@@ -154,9 +154,12 @@ Never committed; ask the owner before any new download or paid API call.
 - **2026-12-22, revocation (ADR-0024):**
   - An expiry no longer counts as proof. A revocation ends as proven dead, expired or cannot be
     revoked, and only the first makes a receipt complete.
+  - A probe counts only if the server that issued the credential answered it, and that server also
+    grants a control request made with the broker's own authority.
   - A GitHub token's secret is kept for a day after its expiry, so a real probe can still run.
   - Each fence or operator's request gets its own receipt, naming its own cause. The format is
-    `sanitaire.receipt/v2`; older receipts are refused.
+    `sanitaire.receipt/v2`; older receipts are refused. The whole receipt is signed, so an edit to any
+    part of it is refused.
   - `broker revoke` and `broker verify` exit by what is recorded.
   - Tested against fakes for GitHub. CI tests OpenBao against a real server.
   - The log decides which revocations are owed. Later hook calls of any session finish what a killed

@@ -212,6 +212,10 @@ pub struct GitHubState {
     pub grant_extra: bool,
     /// Answer every probe with this status, whatever the token.
     pub probe_status: Option<u16>,
+    /// Answer every request with this, as a proxy in front of GitHub does.
+    pub intercepted: Option<(u16, Value)>,
+    /// Refuse the App a look at its own installation.
+    pub hide_installation: bool,
     /// JWTs that failed verification.
     pub bad_jwts: usize,
 }
@@ -306,6 +310,9 @@ fn bad_credentials() -> (u16, Value) {
 }
 
 fn github(state: &mut GitHubState, public: &[u8], request: &Request) -> (u16, Value) {
+    if let Some(answer) = &state.intercepted {
+        return answer.clone();
+    }
     let path = request.path.split('?').next().unwrap_or_default();
     match (request.method.as_str(), path) {
         ("POST", p) if p == format!("/app/installations/{INSTALLATION}/access_tokens") => {
@@ -375,6 +382,9 @@ fn github(state: &mut GitHubState, public: &[u8], request: &Request) -> (u16, Va
             )
         }
         ("GET", p) if p == format!("/app/installations/{INSTALLATION}") => {
+            if state.hide_installation {
+                return (404, json!({ "message": "Not Found" }));
+            }
             if request
                 .bearer()
                 .ok_or("no bearer".to_owned())
@@ -449,6 +459,12 @@ pub struct BaoState {
     pub lag: usize,
     /// Refuse lookups (a broker token without `lookup-accessor`).
     pub blind_lookup: bool,
+    /// The namespace its tokens are in: a request for another one knows none of them.
+    pub namespace: Option<String>,
+    /// The lease to state for new tokens, whatever was asked for.
+    pub lease: Option<u64>,
+    /// Answer every request with this, as something in front of OpenBao could.
+    pub intercepted: Option<(u16, Value)>,
 }
 
 pub struct MockBao {
@@ -489,10 +505,18 @@ fn invalid_accessor() -> (u16, Value) {
 }
 
 fn bao(state: &mut BaoState, request: &Request) -> (u16, Value) {
+    if let Some(answer) = &state.intercepted {
+        return answer.clone();
+    }
     if request.headers.get("x-vault-token").map(String::as_str) != Some(BROKER_TOKEN) {
         return (403, json!({ "errors": ["permission denied"] }));
     }
     let body = request.json();
+    if request.path.ends_with("-accessor")
+        && request.headers.get("x-vault-namespace") != state.namespace.as_ref()
+    {
+        return invalid_accessor();
+    }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/v1/auth/token/lookup-self") => (
             200,
@@ -536,7 +560,7 @@ fn bao(state: &mut BaoState, request: &Request) -> (u16, Value) {
                 200,
                 json!({ "auth": {
                     "client_token": token, "accessor": accessor, "policies": all,
-                    "token_policies": all, "lease_duration": ttl, "renewable": true, "orphan": false,
+                    "token_policies": all, "lease_duration": state.lease.unwrap_or(ttl), "renewable": true, "orphan": false,
                 }}),
             )
         }

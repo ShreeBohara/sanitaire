@@ -164,11 +164,8 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         if let Some(parent) = &grant.parent {
             println!("    derived from {parent}");
         }
-        if let Some(zombie) = grant.zombie_ms() {
-            println!(
-                "    a probe showed it dead {:.1} s after the request",
-                zombie as f64 / 1000.0
-            );
+        if grant.verified() {
+            println!("    a probe showed it dead{}", after(grant.zombie_ms()));
         } else if let Some(probe) = grant
             .revocation
             .as_ref()
@@ -210,7 +207,7 @@ fn issue(
         issued.grant.id,
         issued.grant.holder,
         if issued.grant.expires_ms == u64::MAX {
-            "never: a static secret".to_owned()
+            "never".to_owned()
         } else {
             format!(
                 "in {} min",
@@ -251,12 +248,20 @@ macro_rules! say {
     };
 }
 
+/// ` 1.2 s after the request`, or that the clock did not measure it.
+fn after(window_ms: Option<u64>) -> String {
+    window_ms.map_or_else(
+        || format!("; how long after the request {}", receipt::UNMEASURED),
+        |ms| format!(" {:.1} s after the request", ms as f64 / 1000.0),
+    )
+}
+
 fn print_report(report: &sanitaire_broker::CascadeReport) {
     say!("session {}", report.session);
     for (credential, zombie) in &report.verified {
         say!(
-            "  revoked {credential}: a probe showed it dead {:.1} s after the request{}",
-            *zombie as f64 / 1000.0,
+            "  revoked {credential}: a probe showed it dead{}{}",
+            after(*zombie),
             if report.late.contains(credential) {
                 ", but only after it had expired, so nothing shows the revocation itself worked"
             } else {
@@ -296,19 +301,26 @@ fn print_report(report: &sanitaire_broker::CascadeReport) {
 /// How a revocation came out, for a person.
 fn describe(revoked: &receipt::Revoked) -> String {
     let seconds = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
-    let seen_live = revoked.seen_live_ms.map_or_else(String::new, |ms| {
-        format!(
+    let seen_live = match (revoked.seen_live, revoked.seen_live_ms) {
+        (true, Some(ms)) => format!(
             "; a probe recorded {} after the request saw it still working",
             seconds(ms)
-        )
-    });
+        ),
+        (true, None) => "; a probe after the request saw it still working".to_owned(),
+        (false, _) => String::new(),
+    };
     let how = match revoked.outcome {
         receipt::Outcome::ProvenDead => {
             let (probe, observed) = revoked.verified_by.clone().unwrap_or_default();
-            let window = revoked
-                .window_ms
-                .map(|ms| format!("; it may have worked for {} after the request", seconds(ms)))
-                .unwrap_or_default();
+            let window = revoked.window_ms.map_or_else(
+                || {
+                    format!(
+                        "; how long it may have worked after the request {}",
+                        receipt::UNMEASURED
+                    )
+                },
+                |ms| format!("; it may have worked for {} after the request", seconds(ms)),
+            );
             let late = if revoked.dead_after_expiry {
                 "; first seen dead after it had expired, so nothing shows the revocation itself worked"
             } else {

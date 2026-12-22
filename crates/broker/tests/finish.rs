@@ -329,6 +329,18 @@ fn github_goes_silent(fixture: &Fixture) -> Arc<AtomicUsize> {
     let path = fixture.env.state.join("broker.toml");
     let config = std::fs::read_to_string(&path).unwrap();
     std::fs::write(path, config.replace(&fixture.github.server.url, &address)).unwrap();
+    // It is still the server that issued them, or the broker would not ask it at all.
+    let grants = grant_path(fixture, "any").parent().unwrap().to_owned();
+    for file in std::fs::read_dir(grants).unwrap() {
+        let path = file.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace(&fixture.github.server.url, &address)).unwrap();
+        }
+    }
     taken
 }
 

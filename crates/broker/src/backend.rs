@@ -107,6 +107,18 @@ pub trait Backend {
     /// Whether revoking or probing needs the secret itself, so the broker must keep it.
     fn needs_secret(&self) -> bool;
 
+    /// The server that issues its credentials, or `None` if none does. Only an answer from there
+    /// shows anything about them.
+    fn issuer(&self) -> Option<String>;
+
+    /// Asks the server something it must grant: a request with the broker's own authority, sent the
+    /// way probes are. A refusal counts as a dead credential only if this is granted too, or
+    /// something that refuses everything, such as a proxy, would prove every revocation.
+    ///
+    /// # Errors
+    /// Fails with what came back instead.
+    fn control(&self, deadline: Option<Instant>) -> Result<(), String>;
+
     /// Mints a credential.
     ///
     /// # Errors
@@ -114,13 +126,14 @@ pub trait Backend {
     fn mint(&self, scope: &Scope<'_>, now_ms: u64) -> Result<Minted, String>;
 
     /// Revokes a credential with the broker's own authority. Revoking one that is already
-    /// revoked or expired succeeds. Returns what was done.
+    /// revoked or expired succeeds, if its issuer says so. Returns what was done.
     ///
     /// # Errors
     /// Fails if the backend could not be reached or refused for another reason.
     fn revoke(&self, held: Held<'_>) -> Result<String, String>;
 
-    /// Checks whether a credential still works.
+    /// Checks whether a credential still works. [`Sight::Dead`] is what the answer says; see
+    /// [`confirmed_probe`] for whether it counts.
     fn probe(&self, held: Held<'_>) -> Probe;
 
     /// Checks the broker's own access to the backend, and says what it found.
@@ -128,6 +141,35 @@ pub trait Backend {
     /// # Errors
     /// Fails with what is wrong.
     fn check(&self) -> Result<String, String>;
+}
+
+/// The latest time a log can hold exactly: canonical JSON (RFC 8785) writes numbers as doubles.
+const LATEST_MS: u64 = (1 << 53) - 1;
+
+/// When a credential that lasts `secs` from `now_ms` expires, or `u64::MAX` for never: also for one
+/// that lasts longer than any date can say. Its issuer chooses the number, and by then the
+/// credential works, so no number may keep it from being recorded.
+#[must_use]
+pub fn expiry_ms(now_ms: u64, secs: u64) -> u64 {
+    secs.checked_mul(1000)
+        .and_then(|ms| ms.checked_add(now_ms))
+        .filter(|at| *at <= LATEST_MS)
+        .unwrap_or(u64::MAX)
+}
+
+/// Probes a credential, and takes a refusal for what it says only if the server also grants
+/// [`Backend::control`].
+#[must_use]
+pub fn confirmed_probe(backend: &dyn Backend, held: Held<'_>) -> Probe {
+    let deadline = held.deadline;
+    let mut probe = backend.probe(held);
+    if probe.sight == Sight::Dead
+        && let Err(error) = backend.control(deadline)
+    {
+        probe.sight = Sight::Unclear;
+        probe.observed = format!("{}, but {error}", probe.observed);
+    }
+    probe
 }
 
 /// Builds the backend a configuration names.

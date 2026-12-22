@@ -78,8 +78,8 @@ checks the file and that each backend accepts the broker's token or key.
 Each credential is a token minted through a **token role**. OpenBao lets a token create children
 only with a subset of its own policies (`child policies must be subset of parent`), so a
 least-privilege broker token needs the role to hand out anything. The role's `allowed_policies`
-also bound what a leaked broker token could mint. The broker token needs three paths and nothing
-else:
+also bound what a leaked broker token could mint. The broker token needs three paths, and OpenBao's
+`default` policy, which it gets unless you say otherwise and which lets it look itself up:
 
 ```bash
 bao policy write sanitaire-broker - <<'EOF'
@@ -91,6 +91,9 @@ bao write auth/token/roles/sanitaire allowed_policies="reports-read" renewable=t
 bao token create -policy=sanitaire-broker -period=24h -field=token > ~/.sanitaire/broker/openbao.token
 chmod 600 ~/.sanitaire/broker/openbao.token
 ```
+
+The grant records the expiry OpenBao states, not the one asked for. A lease of `0`, or one longer than
+a date can say, is recorded as never expiring.
 
 Tokens get an explicit maximum TTL equal to their TTL, so the holder, which may renew itself,
 cannot stretch one. The broker keeps only each token's accessor, never the token: it revokes with
@@ -150,7 +153,8 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    live. A probe that cannot tell live from dead would later "prove" every revocation, so if it
    cannot see a fresh credential live, the broker revokes the credential and refuses. We met this
    case on a real server: an OpenBao token created without the `default` policy gets `403` from
-   `lookup-self` while it works.
+   `lookup-self` while it works. The control request described [below](#how-revocation-works) must be
+   granted too.
 4. The grant is recorded in the holder's evidence log as its own `credential` node, linked by a
    `derives` edge from the configured credential (or the parent grant), and the gate's decision makes
    the holder hold it. The session stays locked from step 1 to here, so it cannot become exposed in
@@ -179,16 +183,28 @@ outside the session's lock, within the configured budget:
    | Backend | Probe | Live | Dead | Neither |
    |---|---|---|---|---|
    | OpenBao | `lookup-accessor` with the broker's token | `200` | `400 invalid accessor` | anything else |
-   | GitHub | `GET /installation/repositories` with the token itself | `200` | `401` | `403` (rate limits, IP allow lists, SSO), errors |
+   | GitHub | `GET /installation/repositories` with the token itself | `200` | `401 Bad credentials` | any other `401`, `403` (rate limits, IP allow lists, SSO), errors |
    | Env | none | | | always: rotate it |
+
+   A dead answer counts only if it came from the server that issued the credential:
+   - **The address must be the one recorded at issue.** If `broker.toml` names another server by then,
+     the broker sends it nothing. The revocation stays open, and the notice names both addresses.
+     Point the backend back, or revoke the credential by hand where it was issued. Changing the
+     address of a server that moved has the same effect on credentials it issued before.
+   - **A control request must be granted.** Right after a dead answer, the broker asks the same server
+     for something it must grant: the App's own installation with the App's JWT, or `lookup-self` with
+     the broker's own OpenBao token. A proxy that refuses everything fails this, and the log says what
+     came back.
 
 3. **Record and report.** The probes go into the holder's evidence log, and the hook's notice says
    what was revoked and how long it took. A revocation leaves the queue only once the probe that
    proved it is in the log, so a failed write is retried rather than lost.
    The **zombie window** is the time from the request, as the log has it, to the probe that saw the
-   credential dead. As soon as one probe
-   sees the credential live, the notice and `status` say it is still working. After twelve such
-   probes they add the advice to rotate whatever minted it.
+   credential dead. If the machine's clock was set back in between, the notice and the receipt say
+   that the window cannot be measured. A smaller correction, by less than the time that passed, only
+   makes the window look shorter, and nothing shows it. As soon as one probe sees the credential
+   live, the notice and `status` say it is still working. After twelve such probes they add the
+   advice to rotate whatever minted it.
 
 Every revocation ends in one of these ways, and only the first is proof:
 
@@ -375,7 +391,8 @@ prove a SPIFFE identity, issuing in its own contact graph.
 Each **incident** gets its own receipt: one fence, or one request by an operator. Once every
 revocation of the incident has ended, the broker signs a checkpoint over the session's log and writes
 `~/.sanitaire/broker/receipts/<session>-<seq>.json`. The receipt holds the whole log up to that
-checkpoint and a `Receipt` naming the incident and the probes. To check one:
+checkpoint and a `Receipt` naming the incident and the probes. The broker then signs the receipt
+itself with the same key. To check one:
 
 ```bash
 sanitaire guard key                                  # on the machine that wrote it: the key and its id
@@ -388,6 +405,8 @@ recognition but refused as a pin.
 
 Verification needs nothing but the file and the key. It checks that:
 - the hash chain links from the first entry, and the checkpoint signature is valid;
+- the receipt's own signature is valid, so nothing in it was changed, left out or taken from another
+  receipt;
 - the revoked set is closed under `derives` (INV-4), and within each batch of requests every parent
   was requested before its children (§8.2);
 - no agent left exposed, infected or quarantined still holds a high-sensitivity credential whose
@@ -459,7 +478,8 @@ broker's mock GitHub, covering restarts, refusals, `/clear`, an exposed subagent
 session id. A test in `crates/cli/tests/mcp_cli.rs` runs the real binary in front of a shell MCP
 server. `cargo test -p sanitaire-broker` runs the broker against mock GitHub and OpenBao servers
 that keep real state. The mock GitHub checks the App JWT's RS256 signature, and the mocks can misbehave on
-purpose: revoke slowly, never revoke, fail every probe, grant more than asked, refuse lookups. Nothing
+purpose: revoke slowly, never revoke, fail every probe, grant more than asked, refuse lookups, or have
+every request answered by something in front of them. Nothing
 here has run against GitHub itself. CI also runs it
 against a real OpenBao dev server (`crates/broker/tests/openbao_live.rs`). That run sets up the
 role and least-privilege broker token above and requires every revocation to be proven, OpenBao

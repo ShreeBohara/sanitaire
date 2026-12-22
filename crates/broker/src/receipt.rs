@@ -1,10 +1,11 @@
 //! Revocation receipts, and checking them offline.
 //!
 //! A receipt is about one incident: one fence, or one operator's request, and the credentials it
-//! asked to revoke. It carries the ledger's evidence log up to a signed checkpoint. Everything it
-//! claims can be recomputed from the entries, and the entries are bound to the signature through
-//! the hash chain, so a verifier needs only the guard's checkpoint public key:
-//! - the chain links from the first entry, and the checkpoint signature is valid;
+//! asked to revoke. It carries the ledger's evidence log up to a signed checkpoint, which binds the
+//! entries through the hash chain. The rest of the receipt has a signature of its own, by the same
+//! key, so no part of it can be changed or taken from another receipt. A verifier needs only the
+//! guard's checkpoint public key:
+//! - the chain links from the first entry, and both signatures are valid;
 //! - the revoked set is closed under `derives` (INV-4), and within each batch of requests each
 //!   parent was requested before its children (§8.2);
 //! - no agent left exposed, infected or quarantined still holds a high-sensitivity credential
@@ -38,6 +39,9 @@ const FORMAT_V1: &str = "sanitaire.receipt/v1";
 pub const SHARING: &str = "a receipt holds the session's whole evidence log: file paths, hosts, \
 issue addresses and every decision. Check that before you share it";
 
+/// What to say of a time the clock did not measure.
+pub const UNMEASURED: &str = "cannot be measured: the clock was set back";
+
 /// A receipt with the log it rests on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,12 +56,35 @@ pub struct Bundle {
     pub checkpoint_key: String,
     /// The log, from its first entry to the checkpoint's.
     pub entries: Vec<LogEntry>,
+    /// The checkpoint key's signature over everything above but the entries, in hex. The
+    /// checkpoint among it covers those.
+    pub signature: String,
+}
+
+/// What a receipt's signature covers.
+#[derive(Serialize)]
+struct Claims<'a> {
+    format: &'a str,
+    session: &'a str,
+    receipt: &'a Receipt,
+    checkpoint_key: &'a str,
+}
+
+impl Bundle {
+    fn claims(&self) -> Claims<'_> {
+        Claims {
+            format: &self.format,
+            session: &self.session,
+            receipt: &self.receipt,
+            checkpoint_key: &self.checkpoint_key,
+        }
+    }
 }
 
 /// Reads a receipt, refusing any format but [`FORMAT`].
 ///
 /// # Errors
-/// Fails if the text is not a receipt of this format, or its log holds an event of a kind this
+/// Fails if the text is not a receipt of this format as this build writes it, or its log holds an event of a kind this
 /// build does not know.
 pub fn read(text: &[u8]) -> Result<Bundle, String> {
     let value: serde_json::Value =
@@ -66,7 +93,17 @@ pub fn read(text: &[u8]) -> Result<Bundle, String> {
     if let Some(problem) = format_problem(format) {
         return Err(problem);
     }
-    serde_json::from_value(value).map_err(|error| format!("not a {FORMAT} receipt: {error}"))
+    // From the text again: a name given twice in one object is refused there, not dropped.
+    let bundle: Bundle =
+        serde_json::from_slice(text).map_err(|error| format!("not a {FORMAT} receipt: {error}"))?;
+    // The signatures cover what was read. The text may say no more than that, such as a member of
+    // a set given twice.
+    if serde_json::to_value(&bundle).ok() != Some(value) {
+        return Err(format!(
+            "not a {FORMAT} receipt as it was written: part of it was added or rewritten"
+        ));
+    }
+    Ok(bundle)
 }
 
 fn format_problem(format: &str) -> Option<String> {
@@ -111,12 +148,16 @@ pub struct Revoked {
     pub requested_ms: u64,
     /// The probe that saw it dead, and what it saw, if any did.
     pub verified_by: Option<(String, String)>,
-    /// Milliseconds from the request to that probe.
+    /// Milliseconds from the request to that probe. `None` also if the log's clock did not measure
+    /// it, because the machine's was set back.
     pub zombie_ms: Option<u64>,
     /// How long after the request it may have worked, in milliseconds: until the first probe that
-    /// saw it dead or, if it only expired, until its expiry. `None` when nothing bounds it.
+    /// saw it dead or, if it only expired, until its expiry. `None` when nothing bounds or measures
+    /// it.
     pub window_ms: Option<u64>,
-    /// How long after the request a probe last saw it still working, in milliseconds.
+    /// Whether a probe after the request saw it still working.
+    pub seen_live: bool,
+    /// How long after the request the last such probe was, in milliseconds, if measured.
     pub seen_live_ms: Option<u64>,
     /// When its issuer said it expires, if the log says so.
     pub expires_ms: Option<u64>,
@@ -168,7 +209,8 @@ impl Incident {
 /// The verdict on a receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Verification {
-    /// What makes the receipt invalid: no pinned key or another one, a broken chain or signature,
+    /// What makes the receipt invalid: no pinned key or another one, a broken chain, a signature
+    /// that does not cover what it says,
     /// a revoked set not closed under `derives`, children before parents, a fenced holder keeping a
     /// credential, or a claim of the receipt that its log does not bear out.
     pub problems: Vec<String>,
@@ -212,6 +254,7 @@ struct Requested {
 
 struct Proof {
     wall_ms: u64,
+    measured: bool,
     probe: String,
     observed: String,
     event: EventId,
@@ -256,9 +299,13 @@ struct Replay {
     requested: BTreeMap<String, Requested>,
     batches: Vec<Batch>,
     proofs: BTreeMap<String, Proof>,
-    seen_live: BTreeMap<String, (u64, u64)>,
+    /// The entry of the last probe that saw each working, its time, and whether that was measured.
+    seen_live: BTreeMap<String, (u64, u64, bool)>,
     expires: BTreeMap<String, u64>,
-    closed: BTreeMap<String, (u64, Unproven, String)>,
+    /// The entry that closed each without proof, how, why, and whether its time was measured.
+    closed: BTreeMap<String, (u64, Unproven, String, bool)>,
+    /// The time of the entry before.
+    clock_ms: u64,
     /// Probes by event: whether each verified, and of what.
     probes: BTreeMap<String, (bool, String)>,
 }
@@ -275,6 +322,11 @@ impl Replay {
     fn read(&mut self, entry: &LogEntry) {
         let event = &entry.event;
         let wall_ms = event.hlc.wall_ms;
+        // The log's clock never goes back. While the machine's is behind it, it stands still, and
+        // the times it gives say nothing. So a probe's time was measured only if the clock moved
+        // on for its record. The writers leave time for that (`ops::RECORDS_APART`).
+        let measured = wall_ms != self.clock_ms;
+        self.clock_ms = wall_ms;
         match &event.body {
             EventBody::NodeRegistered {
                 node,
@@ -352,7 +404,7 @@ impl Replay {
                 }
                 if *live {
                     self.seen_live
-                        .insert(credential.0.clone(), (entry.seq, wall_ms));
+                        .insert(credential.0.clone(), (entry.seq, wall_ms, measured));
                 }
                 if *verified && *live {
                     self.problems.push(format!(
@@ -367,6 +419,7 @@ impl Replay {
                             Unproven::Expired,
                             "it expired; an earlier version logged that as a probe, but none ran"
                                 .to_owned(),
+                            measured,
                         ),
                     );
                 } else if *verified {
@@ -374,6 +427,7 @@ impl Replay {
                         .entry(credential.0.clone())
                         .or_insert_with(|| Proof {
                             wall_ms,
+                            measured,
                             probe: probe.clone(),
                             observed: observed.clone(),
                             event: event.id.clone(),
@@ -399,8 +453,10 @@ impl Replay {
                     ));
                     return;
                 }
-                self.closed
-                    .insert(credential.0.clone(), (entry.seq, *outcome, detail.clone()));
+                self.closed.insert(
+                    credential.0.clone(),
+                    (entry.seq, *outcome, detail.clone(), measured),
+                );
             }
             _ => {}
         }
@@ -480,15 +536,17 @@ impl Replay {
         let closed = self
             .closed
             .get(credential)
-            .filter(|(seq, ..)| seen_live.is_none_or(|(live, _)| live < seq));
+            .filter(|(seq, ..)| seen_live.is_none_or(|(live, ..)| live < seq));
         let outcome = match (proof, closed) {
             (Some(_), _) => Outcome::ProvenDead,
-            (None, Some((_, Unproven::Expired, _))) => Outcome::Expired,
-            (None, Some((_, Unproven::CannotRevoke, _))) => Outcome::CannotRevoke,
+            (None, Some((_, Unproven::Expired, ..))) => Outcome::Expired,
+            (None, Some((_, Unproven::CannotRevoke, ..))) => Outcome::CannotRevoke,
             (None, None) if brokered => Outcome::Open,
             (None, None) => Outcome::NotIssued,
         };
-        let zombie_ms = proof.map(|proof| proof.wall_ms.saturating_sub(request.wall_ms));
+        let zombie_ms = proof
+            .filter(|proof| proof.measured)
+            .map(|proof| proof.wall_ms.saturating_sub(request.wall_ms));
         Some(Revoked {
             credential: credential.to_owned(),
             derived_from: request.derived_from.clone(),
@@ -499,19 +557,22 @@ impl Replay {
             zombie_ms,
             window_ms: match outcome {
                 Outcome::ProvenDead => zombie_ms,
-                Outcome::Expired => {
-                    expires_ms.map(|expires_ms| expires_ms.saturating_sub(request.wall_ms))
-                }
+                Outcome::Expired => expires_ms
+                    .filter(|_| closed.is_some_and(|(.., measured)| *measured))
+                    .map(|expires_ms| expires_ms.saturating_sub(request.wall_ms)),
                 _ => None,
             },
-            seen_live_ms: seen_live.map(|(_, wall_ms)| wall_ms.saturating_sub(request.wall_ms)),
+            seen_live: seen_live.is_some(),
+            seen_live_ms: seen_live
+                .filter(|(.., measured)| *measured)
+                .map(|(_, wall_ms, _)| wall_ms.saturating_sub(request.wall_ms)),
             expires_ms,
             dead_after_expiry: proof
                 .zip(expires_ms)
                 .is_some_and(|(proof, expires_ms)| proof.wall_ms >= expires_ms),
             closed: closed
                 .filter(|_| proof.is_none())
-                .map(|(_, _, detail)| detail.clone()),
+                .map(|(_, _, detail, _)| detail.clone()),
         })
     }
 
@@ -715,6 +776,12 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
     }
     if let Ok(key) = &key {
         problems.extend(evidence::verify_checkpoint(checkpoint, entries, key));
+        if !evidence::verify_receipt(&bundle.claims(), &bundle.signature, key) {
+            problems.push(
+                "the receipt's own signature is invalid: it was changed after it was signed"
+                    .to_owned(),
+            );
+        }
     }
 
     let mut replay = Replay::of(entries);
@@ -804,15 +871,29 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
     }
 }
 
-/// The receipt for one incident in a ledger's sealed log.
-#[must_use]
+/// The receipt for one incident in a ledger's sealed log, signed with the key from `key_seed`: the
+/// master seed, in hex, of the kernel that sealed the log.
+///
+/// # Errors
+/// Fails if the seed is not the one whose key sealed the log.
 pub fn build(
     session: &str,
     sealed: sanitaire_guard::ops::SealedLog,
     incident: &Incident,
-) -> Bundle {
+    key_seed: &str,
+) -> Result<Bundle, String> {
+    let seed: [u8; 32] = hex::decode(key_seed.trim())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "the key seed is not 32 bytes of hex".to_owned())?;
+    let key = evidence::checkpoint_key(&seed);
+    if hex::encode(key.verifying_key().as_bytes()) != sealed.checkpoint_key {
+        return Err(
+            "the log was sealed with another key than the one receipts are signed with".to_owned(),
+        );
+    }
     let replay = Replay::of(&sealed.entries);
-    Bundle {
+    let mut bundle = Bundle {
         format: FORMAT.to_owned(),
         session: session.to_owned(),
         receipt: Receipt {
@@ -831,5 +912,9 @@ pub fn build(
         },
         checkpoint_key: sealed.checkpoint_key,
         entries: sealed.entries,
-    }
+        signature: String::new(),
+    };
+    bundle.signature =
+        evidence::sign_receipt(&key, &bundle.claims()).map_err(|error| error.to_string())?;
+    Ok(bundle)
 }

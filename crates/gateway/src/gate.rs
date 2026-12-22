@@ -12,7 +12,7 @@ use std::{
 };
 
 use sanitaire_broker::ledger::{self as broker_ledger, Issue, Issuing};
-use sanitaire_guard::ops::{Closing, Probe, SealedLog};
+use sanitaire_guard::ops::{Closing, Probe, RECORDS_APART, SealedLog};
 use sanitaire_kernel::label;
 use sanitaire_schema::{
     Argument, Confidentiality, DelegationFacts, EdgeKind, EventBody, GateAction, GateRequest,
@@ -910,6 +910,7 @@ impl broker_ledger::Ledger for Gate {
             ));
         }
         for probe in probes {
+            std::thread::sleep(RECORDS_APART);
             inner.ledger.apply(|kernel| {
                 kernel.record_probe(
                     &NodeId(probe.credential.clone()),
@@ -927,6 +928,7 @@ impl broker_ledger::Ledger for Gate {
     fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
         let mut inner = self.lock()?;
         for closing in closings {
+            std::thread::sleep(RECORDS_APART);
             inner.ledger.apply(|kernel| {
                 kernel.close_revocation(
                     &NodeId(closing.credential.clone()),

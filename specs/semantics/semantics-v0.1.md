@@ -472,6 +472,13 @@ needing a permission the credential lacks, and a call the backend answers regard
 such as AWS `sts:GetCallerIdentity`, which succeeds even under an explicit deny. An issuer whose
 probe cannot see a fresh credential live must not issue it.
 
+It counts only if the **issuer** answered it:
+- the server asked is the one that issued the credential, as recorded at issue. Another server's
+  answer proves nothing, and a kept secret MUST NOT be sent there;
+- the same server, asked the same way, grants a **control request** made with the broker's own
+  authority. Something that refuses every request, such as a proxy, would otherwise verify every
+  revocation. An issuer whose control request is not granted at issue must not issue the credential.
+
 A probe event says whether the credential was seen dead (`verified`), seen working (`live`), or
 neither. A probe that did not run MUST NOT be recorded. An expiry is not a probe: it is the issuer's
 promise.
@@ -488,7 +495,8 @@ probe recorded later still does.
 - A revocation still unverified after `N` attempts escalates: rotate the parent and alert.
 - **Containment is complete only when every revocation has a `revocation_probed` event with
   `verified: true`.**
-- The **zombie window**, the time from revocation request to verification, is reported.
+- The **zombie window**, the time from revocation request to verification, is reported. If the clock
+  did not move on in between, the window is reported as not measured, never as zero.
 
 ### 8.4 Delegation revocation
 
@@ -554,7 +562,10 @@ A verifier checks that:
 - every revocation has a verified probe.
 
 A **revocation receipt** (Phase 4) carries the holder's whole log up to the checkpoint, so it can
-be checked offline with nothing but the signing key. Its cut and actions are empty, because the
+be checked offline with nothing but the signing key. The checkpoint covers the log. The rest of the
+receipt has a signature of its own, by the same key, over `"sanitaire/v0.1/receipt\n" ‖
+JCS({checkpoint_key, format, receipt, session})`. A verifier MUST refuse a receipt whose signature
+does not cover what it says, so a receipt cannot take claims from another one of the same log. Its cut and actions are empty, because the
 fence revokes without containing anything. The verifier also checks INV-4 and the batch order of
 §8.2 from the log's `derives` edges, and INV-1 for every agent left in E, I or Q.
 

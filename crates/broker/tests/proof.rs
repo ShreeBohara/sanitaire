@@ -12,7 +12,7 @@ use std::time::Duration;
 use sanitaire_broker::{Broker, IssueRequest, receipt};
 use sanitaire_guard::{engine::now_ms, ops};
 use serde_json::{Value, json};
-use support::Fixture;
+use support::{Fixture, MockBao, MockGitHub};
 
 const SESSION: &str = "0d6b2f7e-3a51-4c94-8e07-5b9c1f2d3a48";
 const MINUTE: u64 = 60_000;
@@ -520,6 +520,132 @@ fn a_receipt_relabelled_with_another_session_is_not_valid() {
     assert!(!valid, "{verification}");
 }
 
+/// Every way to change one place of a JSON value: each number, text, flag or null altered, and in each
+/// list or object one member dropped, repeated or added.
+fn edits(value: &Value) -> Vec<Value> {
+    let mut changed = Vec::new();
+    match value {
+        Value::Null => changed.push(json!("x")),
+        Value::Bool(flag) => changed.push(json!(!flag)),
+        Value::Number(number) => changed.push(json!(number.as_u64().unwrap() + 1)),
+        Value::String(text) => {
+            changed.push(json!(format!("{text}0")));
+            changed.push(json!(""));
+            changed.push(json!(text.to_uppercase()));
+        }
+        Value::Array(items) => {
+            let mut longer = items.clone();
+            longer.push(items.first().cloned().unwrap_or_else(|| json!("x")));
+            changed.push(Value::Array(longer));
+            for at in 0..items.len() {
+                let mut shorter = items.clone();
+                shorter.remove(at);
+                changed.push(Value::Array(shorter));
+                changed.extend(edits(&items[at]).into_iter().map(|edited| {
+                    let mut items = items.clone();
+                    items[at] = edited;
+                    Value::Array(items)
+                }));
+            }
+        }
+        Value::Object(members) => {
+            let mut more = members.clone();
+            more.insert("extra".to_owned(), json!("x"));
+            changed.push(Value::Object(more));
+            for name in members.keys() {
+                let mut fewer = members.clone();
+                fewer.remove(name);
+                changed.push(Value::Object(fewer));
+                changed.extend(edits(&members[name]).into_iter().map(|edited| {
+                    let mut members = members.clone();
+                    members.insert(name.clone(), edited);
+                    Value::Object(members)
+                }));
+            }
+        }
+    }
+    changed.retain(|edited| edited != value);
+    changed
+}
+
+/// Where two values first differ, for a message.
+fn difference(one: &Value, other: &Value) -> String {
+    let path = |at: &str, one: &Value, other: &Value| format!("/{at}{}", difference(one, other));
+    match (one, other) {
+        (Value::Object(a), Value::Object(b)) if a.keys().eq(b.keys()) => a
+            .iter()
+            .find(|(name, value)| b[*name] != **value)
+            .map(|(name, value)| path(name, value, &b[name]))
+            .unwrap_or_default(),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => (0..a.len())
+            .find(|&at| a[at] != b[at])
+            .map(|at| path(&at.to_string(), &a[at], &b[at]))
+            .unwrap_or_default(),
+        _ => format!(": {one} became {other}"),
+    }
+}
+
+#[test]
+fn a_receipt_with_any_part_changed_is_refused() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let whole = receipts(&fixture).pop().unwrap();
+    let key = fixture.checkpoint_key(SESSION);
+    let accepted = |receipt: &Value| {
+        receipt::read(receipt.to_string().as_bytes())
+            .is_ok_and(|bundle| receipt::verify(&bundle, Some(&key)).valid())
+    };
+    assert!(accepted(&whole));
+
+    let edits = edits(&whole);
+    assert!(edits.len() > 500, "{}", edits.len());
+    let missed: Vec<String> = edits
+        .iter()
+        .filter(|edited| accepted(edited))
+        .map(|edited| difference(&whole, edited))
+        .collect();
+    assert_eq!(missed, Vec::<String>::new(), "accepted, though changed");
+
+    // Another reader could take the first of two, and this one the last.
+    let text = whole.to_string();
+    let twice = text.replacen(
+        "\"receipt\":{",
+        "\"receipt\":{\"incident\":\"revocation:elsewhere:1\",",
+        1,
+    );
+    assert_ne!(twice, text);
+    assert!(receipt::read(twice.as_bytes()).is_err());
+}
+
+/// An incomplete receipt cannot borrow the claims of a complete one, although both are signed, are
+/// of the same session, and the longer log bears out what the shorter one's receipt says.
+#[test]
+fn a_receipt_cannot_take_another_incidents_place() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    ops::release(&fixture.env, SESSION).unwrap();
+    issue(&fixture, "manifest");
+    fixture.read_web(SESSION);
+    let receipts = receipts(&fixture);
+    assert_eq!(receipts.len(), 2);
+    assert!(verdict(&fixture, &receipts[0]).1, "the first is complete");
+    assert!(!verdict(&fixture, &receipts[1]).1, "the second is not");
+
+    let mut spliced = receipts[1].clone();
+    for field in ["incident", "patient_zero", "exposed", "probes"] {
+        spliced["receipt"][field] = receipts[0]["receipt"][field].clone();
+    }
+    for signature in [&receipts[0]["signature"], &receipts[1]["signature"]] {
+        spliced["signature"] = signature.clone();
+        let (valid, complete, verification) = verdict(&fixture, &spliced);
+        assert!(!valid && !complete, "{verification}");
+    }
+}
+
 /// The queue cannot be read while another process holds the session. A secret whose revocation may
 /// be waiting in it must survive that.
 #[test]
@@ -634,7 +760,9 @@ fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
             policy_hash: info.policy_hash,
         },
         &incidents[1],
-    );
+        &"07".repeat(32),
+    )
+    .unwrap();
     let verification = receipt::verify(&bundle, Some(&info.checkpoint_key));
     assert!(verification.valid(), "{verification:?}");
     assert_eq!(verification.unverified, [pairs[1].2]);
@@ -647,8 +775,397 @@ fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
         [pairs[0].2, third],
         "the others are listed apart"
     );
-    // Naming the other agent is caught.
+    // Naming the other agent is caught by the log as well as by the signature.
     let mut wrong = bundle;
     wrong.receipt.patient_zero = Some(node("agent://a"));
-    assert!(!receipt::verify(&wrong, Some(&info.checkpoint_key)).valid());
+    let problems = receipt::verify(&wrong, Some(&info.checkpoint_key)).problems;
+    assert_eq!(problems.len(), 2, "{problems:?}");
+}
+
+// ----- Only the server that issued a credential can show it dead -------------------------------
+
+/// Points `broker.toml` at another server.
+fn repoint(fixture: &Fixture, from: &str, to: &str) {
+    let path = fixture.env.state.join("broker.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    assert!(config.contains(from));
+    std::fs::write(path, config.replace(from, to)).unwrap();
+}
+
+/// Makes a grant's next probe due now.
+fn due(fixture: &Fixture, id: &str) {
+    change(fixture, id, |grant| {
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+}
+
+/// Nothing may say that this revocation worked, or that it is over.
+fn assert_open(fixture: &Fixture, id: &str) {
+    let grant = grant(fixture, id);
+    assert!(grant["revocation"].is_object(), "{grant}");
+    assert!(grant["revocation"].get("verified_ms").is_none(), "{grant}");
+    assert!(broker(fixture).store().has_pending(SESSION));
+    assert!(
+        events(fixture, "revocation_probed")
+            .iter()
+            .all(|probe| probe["verified"] == false)
+    );
+    assert!(receipts(fixture).is_empty());
+}
+
+#[test]
+fn a_proxy_that_refuses_everything_proves_nothing() {
+    let answers = [
+        json!({ "error": "sign in to the network first" }),
+        // Even in GitHub's own words: it refuses the App's own request as well.
+        json!({ "message": "Bad credentials", "documentation_url": "https://docs.github.com/rest" }),
+    ];
+    for answer in answers {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let (id, _) = issue(&fixture, "shop-push");
+        fixture.github.state.lock().unwrap().intercepted = Some((401, answer.clone()));
+        fixture.read_web(SESSION);
+        assert_eq!(fixture.github.live_tokens(), 1, "GitHub was never asked");
+        assert_open(&fixture, &id);
+        let stored = grant(&fixture, &id);
+        assert!(
+            stored["revocation"].get("revoked").is_none(),
+            "and the revocation itself is still to be done: {stored}"
+        );
+
+        // Once GitHub answers again, the token is revoked there and proven dead.
+        fixture.github.state.lock().unwrap().intercepted = None;
+        due(&fixture, &id);
+        broker(&fixture).cascade(SESSION, BUDGET);
+        assert_eq!(fixture.github.live_tokens(), 0);
+        assert!(verdict(&fixture, &receipts(&fixture)[0]).1, "{answer}");
+    }
+}
+
+/// The revocation went through, and then only the probes met the proxy.
+#[test]
+fn a_probe_is_no_proof_if_the_apps_own_request_is_refused_too() {
+    let (fixture, id) = accepted_but_never_probed();
+    fixture.github.state.lock().unwrap().probe_status = None;
+    fixture.github.state.lock().unwrap().hide_installation = true;
+    due(&fixture, &id);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    assert_open(&fixture, &id);
+    let probes = events(&fixture, "revocation_probed");
+    let observed = probes.last().unwrap()["observed"].as_str().unwrap();
+    assert!(
+        observed.contains("401 Bad credentials") && observed.contains("404 Not Found"),
+        "the log says why it does not count: {observed}"
+    );
+}
+
+#[test]
+fn an_openbao_answer_is_no_proof_if_the_brokers_own_token_is_refused_too() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    fixture.bao.state.lock().unwrap().intercepted =
+        Some((400, json!({ "errors": ["invalid accessor"] })));
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    assert_open(&fixture, &id);
+}
+
+#[test]
+fn a_credential_is_refused_if_no_probe_of_it_could_ever_count() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.github.state.lock().unwrap().hide_installation = true;
+    let error = broker(&fixture)
+        .issue(&IssueRequest {
+            credential: "shop-push".to_owned(),
+            session: SESSION.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        })
+        .unwrap_err();
+    assert!(
+        error.contains("404 Not Found") && error.contains("it was revoked again"),
+        "{error}"
+    );
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn another_github_server_can_neither_revoke_nor_show_a_token_dead() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    let other = MockGitHub::start();
+    let (ours, theirs) = (&fixture.github.server.url, &other.server.url);
+    repoint(&fixture, ours, theirs);
+    let rendered = fixture.read_web(SESSION);
+
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_open(&fixture, &id);
+    assert!(
+        rendered.stdout.contains(ours.as_str()) && rendered.stdout.contains(theirs.as_str()),
+        "the user is told both addresses: {rendered:?}"
+    );
+    assert_eq!(
+        other.server.requests().len(),
+        0,
+        "the kept token is not sent to a server that did not issue it"
+    );
+
+    repoint(&fixture, theirs, ours);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(fixture.github.live_tokens(), 0);
+    assert!(verdict(&fixture, &receipts(&fixture)[0]).1);
+}
+
+/// The new server accepts the broker's token, as when its token file was changed too.
+#[test]
+fn another_openbao_can_neither_revoke_nor_show_a_token_dead() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    let other = MockBao::start();
+    repoint(&fixture, &fixture.bao.server.url, &other.server.url);
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    assert_open(&fixture, &id);
+    assert_eq!(other.server.requests().len(), 0);
+
+    // It ends a day after its expiry, without proof, and says why no probe ran.
+    expire(&fixture, &id, 25 * HOUR);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert!(!broker(&fixture).store().has_pending(SESSION));
+    let closed = events(&fixture, "revocation_closed");
+    assert_eq!(closed[0]["outcome"], "expired");
+    let detail = closed[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("no probe ran") && detail.contains(other.server.url.as_str()),
+        "{detail}"
+    );
+    let (valid, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+    assert!(valid && !complete, "{verification}");
+}
+
+/// A grant written before the issuer was recorded.
+#[test]
+fn a_grant_that_does_not_name_its_server_is_revoked_but_never_proven() {
+    for credential in ["shop-push", "reports"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let (id, _) = issue(&fixture, credential);
+        change(&fixture, &id, |grant| {
+            assert!(grant.as_object_mut().unwrap().remove("issuer").is_some());
+        });
+        fixture.read_web(SESSION);
+        let live = fixture.github.live_tokens() + fixture.bao.live_tokens();
+        assert_eq!(live, 0, "revoked");
+        assert_open(&fixture, &id);
+    }
+
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("issuer");
+    });
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    let url = &fixture.github.server.url;
+    assert!(stored.issued_by(url));
+    assert!(!stored.issued_by(&url[..url.len() - 1]), "a whole address");
+}
+
+/// The same, and `broker.toml` lost the namespace the token is in. There its accessor is unknown,
+/// which reads as already revoked.
+#[test]
+fn an_unknown_accessor_of_another_namespace_does_not_end_a_revocation() {
+    let fixture = Fixture::new();
+    let (kind, namespaced) = (
+        "kind = \"openbao\"",
+        "kind = \"openbao\"\nnamespace = \"team-a\"",
+    );
+    repoint(&fixture, kind, namespaced);
+    fixture.bao.state.lock().unwrap().namespace = Some("team-a".to_owned());
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("issuer");
+    });
+    repoint(&fixture, namespaced, kind);
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    assert_open(&fixture, &id);
+
+    repoint(&fixture, kind, namespaced);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    assert_eq!(
+        fixture.bao.live_tokens(),
+        0,
+        "asked again, in the right one"
+    );
+}
+
+// ----- Whatever an issuer says about its credential, it is recorded ----------------------------
+
+#[test]
+fn a_token_with_an_absurd_lease_is_recorded_and_revoked() {
+    let longest = u64::MAX / 1000;
+    for lease in [0, 1 << 44, longest, longest + 1, 1 << 63, u64::MAX] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        fixture.bao.state.lock().unwrap().lease = Some(lease);
+        let (id, _) = issue(&fixture, "reports");
+        let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+        assert_eq!(stored.expiry(), None, "{lease} s: it never expires");
+        assert_eq!(stored.status(now_ms()), "live");
+
+        fixture.read_web(SESSION);
+        assert_eq!(fixture.bao.live_tokens(), 0, "{lease} s");
+        let (_, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+        assert!(complete, "{lease} s: {verification}");
+        assert_eq!(verification["revocations"][0]["dead_after_expiry"], false);
+    }
+}
+
+// ----- A clock that was set back measures nothing ----------------------------------------------
+
+/// The log of one revocation: a fence at 10:00:00, then the broker's records at the given times by
+/// the machine's clock. `verified` says what each probe saw.
+fn log_with_clock(at_ms: &[(i64, bool)]) -> Vec<sanitaire_schema::LogEntry> {
+    use sanitaire_kernel::evidence;
+    use sanitaire_schema::{Event, EventBody, EventId, Hlc, LogEntry, NodeId, SpecVersion};
+
+    const START: u64 = 1_795_000_000_000;
+    let credential = NodeId("credential://broker/reports/g-1".to_owned());
+    let mut bodies = vec![
+        (
+            START,
+            EventBody::RevocationRequested {
+                credential: credential.clone(),
+                derived_from: None,
+                backend: "reports".to_owned(),
+                order: 0,
+                cause: None,
+            },
+        ),
+        // Written in the same commit, a little later.
+        (
+            START + 2,
+            EventBody::Released {
+                node: NodeId("agent://a".to_owned()),
+                criteria: Vec::new(),
+                approved_by: None,
+            },
+        ),
+    ];
+    for (offset, verified) in at_ms {
+        bodies.push((
+            START.checked_add_signed(*offset).unwrap(),
+            EventBody::RevocationProbed {
+                credential: credential.clone(),
+                probe: "GET https://api.example.test/token".to_owned(),
+                observed: "-".to_owned(),
+                verified: *verified,
+                live: !verified,
+                expires_ms: None,
+            },
+        ));
+    }
+    let (mut wall_ms, mut logical) = (0, 0);
+    let mut prev_hash = evidence::GENESIS_HASH.to_owned();
+    let mut entries = Vec::new();
+    for (seq, (now, body)) in (1..).zip(bodies) {
+        // As the kernel's clock does: never back.
+        (wall_ms, logical) = if now > wall_ms {
+            (now, 0)
+        } else {
+            (wall_ms, logical + 1)
+        };
+        let node = NodeId("spiffe://example.org/test".to_owned());
+        let event = Event {
+            spec: SpecVersion::V0_1,
+            id: EventId(format!("{seq}@test")),
+            episode: "claude-code/clock".to_owned(),
+            hlc: Hlc {
+                wall_ms,
+                logical,
+                node: node.0.clone(),
+            },
+            actor: node,
+            body,
+        };
+        let entry_hash = evidence::entry_hash(&prev_hash, &event).unwrap();
+        entries.push(LogEntry {
+            seq,
+            prev_hash,
+            entry_hash: entry_hash.clone(),
+            event,
+        });
+        prev_hash = entry_hash;
+    }
+    entries
+}
+
+#[test]
+fn a_window_the_log_did_not_measure_is_not_zero() {
+    let revoked = |at_ms: &[(i64, bool)]| receipt::revocations(&log_with_clock(at_ms)).remove(0);
+
+    let ordinary = revoked(&[(900, false), (1500, true)]);
+    assert_eq!(ordinary.zombie_ms, Some(1500));
+    assert_eq!(ordinary.window_ms, Some(1500));
+    assert_eq!(ordinary.seen_live_ms, Some(900));
+    // The clock moved on for the first probe, and was set back before the second.
+    let between = revoked(&[(900, false), (-3_600_000, true)]);
+    assert_eq!(between.zombie_ms, None);
+    assert_eq!(between.window_ms, None);
+    assert_eq!(between.seen_live_ms, Some(900));
+
+    let set_back = revoked(&[(-3_600_000, false), (-3_599_000, true)]);
+    assert_eq!(set_back.outcome, receipt::Outcome::ProvenDead);
+    assert_eq!(set_back.zombie_ms, None);
+    assert_eq!(set_back.window_ms, None);
+    assert!(set_back.seen_live, "what the probe saw still counts");
+    assert_eq!(set_back.seen_live_ms, None);
+}
+
+/// The request's time came from a clock that ran an hour ahead and was then corrected.
+#[test]
+fn a_notice_does_not_give_a_window_that_was_not_measured() {
+    let (fixture, id) = accepted_but_never_probed();
+    change(&fixture, &id, |grant| {
+        grant["revocation"]["requested_ms"] = json!(now_ms() + HOUR);
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+    fixture.github.state.lock().unwrap().probe_status = None;
+    let report = broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(report.verified.len(), 1, "{report:?}");
+    let notice = report.notice().unwrap();
+    assert!(
+        notice.contains(receipt::UNMEASURED) && !notice.contains("0.0 s"),
+        "{notice}"
+    );
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    assert!(stored.verified() && stored.zombie_ms().is_none());
+}
+
+/// Probes of several credentials are logged in one go, and each still gets its own time.
+#[test]
+fn probes_logged_together_are_all_measured() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.github.state.lock().unwrap().lag = 1;
+    fixture.bao.state.lock().unwrap().lag = 1;
+    issue(&fixture, "shop-push");
+    issue(&fixture, "reports");
+    fixture.read_web(SESSION);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    let revoked = receipt::revocations(&ops::log(&fixture.env, SESSION).unwrap());
+    assert_eq!(revoked.len(), 2);
+    for one in revoked {
+        assert_eq!(one.outcome, receipt::Outcome::ProvenDead);
+        assert!(one.window_ms.is_some(), "{one:?}");
+        assert!(one.seen_live && one.seen_live_ms.is_some(), "{one:?}");
+    }
 }
