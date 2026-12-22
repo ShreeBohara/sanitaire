@@ -257,6 +257,8 @@ jobs:
           online-audits: false
           advanced-security: false
           annotations: true
+      - name: Test the rule behind CI OK
+        run: python3 -m unittest discover -s .github/scripts
 
   scan:
     name: Scan this repository
@@ -330,15 +332,25 @@ jobs:
           SANITAIRE_TEST_OPENBAO_ROOT_TOKEN: ci-root
         run: cargo test --locked -p sanitaire-broker --test openbao_live -- --nocapture
 
-  # Single status to require in branch protection instead of every matrix leg.
+  # Single status to require in branch protection instead of every matrix leg. A job that never got
+  # a machine is neither a `failure` nor `cancelled` in `needs`, so the rule asks the jobs API too.
+  # It is in .github/scripts/ci_ok.py, with the jobs that may be skipped (none) and why.
   ci-ok:
     name: CI OK
     if: always()
     needs: [rust, python, typescript, codegen, tla, docs, actions-lint, scan, openbao]
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read # check out the rule
+      actions: read # list this run's jobs
     steps:
-      - name: Fail unless every job succeeded
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fail unless every job ran and succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/ci_ok.py

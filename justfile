@@ -134,10 +134,11 @@ fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
     cd fuzz && cargo +nightly fuzz run {{target}} -O corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}}
 
-# Lint the GitHub Actions workflows
+# Lint the GitHub Actions workflows, and test the rule behind CI's one required status
 lint-actions:
     actionlint
     zizmor --offline .
+    python3 -m unittest discover -s .github/scripts
 
 # Download the pinned TLA+ tools and verify their checksum
 tla-setup:
