@@ -67,7 +67,7 @@ fn broker_toml(home: &Path, bao: &str) {
 [backends.bao]
 kind = "openbao"
 address = "{bao}"
-token_file = "{token}"
+token_file = '{token}'
 
 [credentials.reports]
 backend = "bao"

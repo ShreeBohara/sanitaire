@@ -137,17 +137,29 @@ fn flow(
     lines
 }
 
-/// Text with the home directory written as `~`.
+/// Text with the home directory written as `~`. On Windows a path can reach the view with either
+/// separator, so the home is matched in both forms there.
 fn tidy(app: &App, text: &str) -> String {
-    match app
-        .env
-        .home
-        .as_deref()
-        .map(|home| home.trim_end_matches('/'))
-    {
-        Some(home) if home.len() > 1 => text.replace(&format!("{home}/"), "~/"),
-        _ => text.to_owned(),
+    let Some(home) = app.env.home.as_deref() else {
+        return text.to_owned();
+    };
+    let homes = if cfg!(windows) {
+        vec![home.to_owned(), home.replace('\\', "/")]
+    } else {
+        vec![home.to_owned()]
+    };
+    let mut text = text.to_owned();
+    for home in &homes {
+        let home = home.trim_end_matches(['/', '\\']);
+        // Never a bare root or drive, which would shorten every path on it.
+        if home.len() > 1 && !home.ends_with(':') {
+            text = text.replace(&format!("{home}/"), "~/");
+            if cfg!(windows) {
+                text = text.replace(&format!("{home}\\"), "~/");
+            }
+        }
     }
+    text
 }
 
 fn header_line(app: &App, theme: Theme) -> Paragraph<'static> {
