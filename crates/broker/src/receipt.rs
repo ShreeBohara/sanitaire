@@ -1,10 +1,11 @@
 //! Revocation receipts, and checking them offline.
 //!
 //! A receipt is about one incident: one fence, or one operator's request, and the credentials it
-//! asked to revoke. It carries the ledger's evidence log up to a signed checkpoint. Everything it
-//! claims can be recomputed from the entries, and the entries are bound to the signature through
-//! the hash chain, so a verifier needs only the guard's checkpoint public key:
-//! - the chain links from the first entry, and the checkpoint signature is valid;
+//! asked to revoke. It carries the ledger's evidence log up to a signed checkpoint, which binds the
+//! entries through the hash chain. The rest of the receipt has a signature of its own, by the same
+//! key, so no part of it can be changed or taken from another receipt. A verifier needs only the
+//! guard's checkpoint public key:
+//! - the chain links from the first entry, and both signatures are valid;
 //! - the revoked set is closed under `derives` (INV-4), and within each batch of requests each
 //!   parent was requested before its children (§8.2);
 //! - no agent left exposed, infected or quarantined still holds a high-sensitivity credential
@@ -52,12 +53,35 @@ pub struct Bundle {
     pub checkpoint_key: String,
     /// The log, from its first entry to the checkpoint's.
     pub entries: Vec<LogEntry>,
+    /// The checkpoint key's signature over everything above but the entries, in hex. The
+    /// checkpoint among it covers those.
+    pub signature: String,
+}
+
+/// What a receipt's signature covers.
+#[derive(Serialize)]
+struct Claims<'a> {
+    format: &'a str,
+    session: &'a str,
+    receipt: &'a Receipt,
+    checkpoint_key: &'a str,
+}
+
+impl Bundle {
+    fn claims(&self) -> Claims<'_> {
+        Claims {
+            format: &self.format,
+            session: &self.session,
+            receipt: &self.receipt,
+            checkpoint_key: &self.checkpoint_key,
+        }
+    }
 }
 
 /// Reads a receipt, refusing any format but [`FORMAT`].
 ///
 /// # Errors
-/// Fails if the text is not a receipt of this format, or its log holds an event of a kind this
+/// Fails if the text is not a receipt of this format as this build writes it, or its log holds an event of a kind this
 /// build does not know.
 pub fn read(text: &[u8]) -> Result<Bundle, String> {
     let value: serde_json::Value =
@@ -66,7 +90,17 @@ pub fn read(text: &[u8]) -> Result<Bundle, String> {
     if let Some(problem) = format_problem(format) {
         return Err(problem);
     }
-    serde_json::from_value(value).map_err(|error| format!("not a {FORMAT} receipt: {error}"))
+    // From the text again: a name given twice in one object is refused there, not dropped.
+    let bundle: Bundle =
+        serde_json::from_slice(text).map_err(|error| format!("not a {FORMAT} receipt: {error}"))?;
+    // The signatures cover what was read. The text may say no more than that, such as a member of
+    // a set given twice.
+    if serde_json::to_value(&bundle).ok() != Some(value) {
+        return Err(format!(
+            "not a {FORMAT} receipt as it was written: part of it was added or rewritten"
+        ));
+    }
+    Ok(bundle)
 }
 
 fn format_problem(format: &str) -> Option<String> {
@@ -168,7 +202,8 @@ impl Incident {
 /// The verdict on a receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Verification {
-    /// What makes the receipt invalid: no pinned key or another one, a broken chain or signature,
+    /// What makes the receipt invalid: no pinned key or another one, a broken chain, a signature
+    /// that does not cover what it says,
     /// a revoked set not closed under `derives`, children before parents, a fenced holder keeping a
     /// credential, or a claim of the receipt that its log does not bear out.
     pub problems: Vec<String>,
@@ -715,6 +750,12 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
     }
     if let Ok(key) = &key {
         problems.extend(evidence::verify_checkpoint(checkpoint, entries, key));
+        if !evidence::verify_receipt(&bundle.claims(), &bundle.signature, key) {
+            problems.push(
+                "the receipt's own signature is invalid: it was changed after it was signed"
+                    .to_owned(),
+            );
+        }
     }
 
     let mut replay = Replay::of(entries);
@@ -804,15 +845,29 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
     }
 }
 
-/// The receipt for one incident in a ledger's sealed log.
-#[must_use]
+/// The receipt for one incident in a ledger's sealed log, signed with the key from `key_seed`: the
+/// master seed, in hex, of the kernel that sealed the log.
+///
+/// # Errors
+/// Fails if the seed is not the one whose key sealed the log.
 pub fn build(
     session: &str,
     sealed: sanitaire_guard::ops::SealedLog,
     incident: &Incident,
-) -> Bundle {
+    key_seed: &str,
+) -> Result<Bundle, String> {
+    let seed: [u8; 32] = hex::decode(key_seed.trim())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "the key seed is not 32 bytes of hex".to_owned())?;
+    let key = evidence::checkpoint_key(&seed);
+    if hex::encode(key.verifying_key().as_bytes()) != sealed.checkpoint_key {
+        return Err(
+            "the log was sealed with another key than the one receipts are signed with".to_owned(),
+        );
+    }
     let replay = Replay::of(&sealed.entries);
-    Bundle {
+    let mut bundle = Bundle {
         format: FORMAT.to_owned(),
         session: session.to_owned(),
         receipt: Receipt {
@@ -831,5 +886,9 @@ pub fn build(
         },
         checkpoint_key: sealed.checkpoint_key,
         entries: sealed.entries,
-    }
+        signature: String::new(),
+    };
+    bundle.signature =
+        evidence::sign_receipt(&key, &bundle.claims()).map_err(|error| error.to_string())?;
+    Ok(bundle)
 }

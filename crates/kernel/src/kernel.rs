@@ -187,7 +187,7 @@ impl Kernel {
         };
         Ok(Self {
             clock: HybridClock::new(config.kernel.0.clone(), &config.clock),
-            checkpoint_key: SigningKey::from_bytes(&evidence::derive_seed(&master, "checkpoint")),
+            checkpoint_key: evidence::checkpoint_key(&master),
             snapshot_key: evidence::derive_seed(&master, "snapshot"),
             token_key: token::keypair_from_seed(&evidence::derive_seed(&master, "token"))?,
             trusted_kernels,

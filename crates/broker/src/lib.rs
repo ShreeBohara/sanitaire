@@ -1103,6 +1103,7 @@ impl Broker {
         settled: &[String],
     ) -> Result<Vec<PathBuf>, String> {
         let sealed = ledger.seal_log()?;
+        let key_seed = self.env.store().key_seed()?;
         let open: Vec<String> = receipt::revocations(&sealed.entries)
             .into_iter()
             .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
@@ -1114,7 +1115,7 @@ impl Broker {
             if !has(settled) || has(&open) {
                 continue;
             }
-            let bundle = receipt::build(ledger.id(), sealed.clone(), &incident);
+            let bundle = receipt::build(ledger.id(), sealed.clone(), &incident, &key_seed)?;
             let path = self.store.receipt_path(ledger.id(), incident.seq);
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;

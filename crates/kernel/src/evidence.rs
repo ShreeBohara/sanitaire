@@ -5,6 +5,7 @@
 //!   is 64 zeros.
 //! - A checkpoint signs `"sanitaire/v0.1/checkpoint\n" ‖ JCS({entry_hash, hlc, key_id, seq})`, so a
 //!   signature cannot be replayed for another position, time or key, or for any other protocol.
+//! - A receipt is signed with the same key, over `"sanitaire/v0.1/receipt\n"` and its canonical JSON.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sanitaire_schema::{Checkpoint, Event, Hlc, LogEntry};
@@ -18,6 +19,9 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 
 /// Domain-separation prefix of the checkpoint signing input.
 pub const CHECKPOINT_CONTEXT: &[u8] = b"sanitaire/v0.1/checkpoint\n";
+
+/// Domain-separation prefix of the receipt signing input.
+pub const RECEIPT_CONTEXT: &[u8] = b"sanitaire/v0.1/receipt\n";
 
 /// RFC 8785 canonical JSON.
 ///
@@ -249,6 +253,32 @@ pub fn verify_checkpoint(
     problems
 }
 
+fn receipt_message<T: Serialize>(claims: &T) -> Result<Vec<u8>, KernelError> {
+    Ok([RECEIPT_CONTEXT, canonical_json(claims)?.as_bytes()].concat())
+}
+
+/// Signs everything a receipt says, and returns the signature in hex.
+///
+/// # Errors
+/// Fails if the claims cannot be serialized.
+pub fn sign_receipt<T: Serialize>(key: &SigningKey, claims: &T) -> Result<String, KernelError> {
+    Ok(hex::encode(key.sign(&receipt_message(claims)?).to_bytes()))
+}
+
+/// Whether `signature`, in hex as [`sign_receipt`] writes it, is `public`'s over exactly these
+/// claims of a receipt.
+#[must_use]
+pub fn verify_receipt<T: Serialize>(claims: &T, signature: &str, public: &VerifyingKey) -> bool {
+    let signature = hex::decode(signature)
+        .ok()
+        .filter(|bytes| hex::encode(bytes) == signature)
+        .and_then(|bytes| Signature::from_slice(&bytes).ok());
+    match (signature, receipt_message(claims)) {
+        (Some(signature), Ok(message)) => public.verify(&message, &signature).is_ok(),
+        _ => false,
+    }
+}
+
 /// HMAC-SHA256 (RFC 2104) of `message` under a 32-byte `key`.
 #[must_use]
 pub fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
@@ -279,6 +309,12 @@ pub fn derive_seed(master: &[u8; 32], purpose: &str) -> [u8; 32] {
     hasher.update(b"\n");
     hasher.update(master);
     hasher.finalize().into()
+}
+
+/// The key that signs a kernel's checkpoints and receipts, from its master seed.
+#[must_use]
+pub fn checkpoint_key(master: &[u8; 32]) -> SigningKey {
+    SigningKey::from_bytes(&derive_seed(master, "checkpoint"))
 }
 
 /// Parses a public key from hex.

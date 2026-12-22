@@ -561,7 +561,10 @@ A verifier checks that:
 - every revocation has a verified probe.
 
 A **revocation receipt** (Phase 4) carries the holder's whole log up to the checkpoint, so it can
-be checked offline with nothing but the signing key. Its cut and actions are empty, because the
+be checked offline with nothing but the signing key. The checkpoint covers the log. The rest of the
+receipt has a signature of its own, by the same key, over `"sanitaire/v0.1/receipt\n" ‖
+JCS({checkpoint_key, format, receipt, session})`. A verifier MUST refuse a receipt whose signature
+does not cover what it says, so a receipt cannot take claims from another one of the same log. Its cut and actions are empty, because the
 fence revokes without containing anything. The verifier also checks INV-4 and the batch order of
 §8.2 from the log's `derives` edges, and INV-1 for every agent left in E, I or Q.
 

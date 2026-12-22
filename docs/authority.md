@@ -351,7 +351,8 @@ prove a SPIFFE identity, issuing in its own contact graph.
 Each **incident** gets its own receipt: one fence, or one request by an operator. Once every
 revocation of the incident has ended, the broker signs a checkpoint over the session's log and writes
 `~/.sanitaire/broker/receipts/<session>-<seq>.json`. The receipt holds the whole log up to that
-checkpoint and a `Receipt` naming the incident and the probes. To check one:
+checkpoint and a `Receipt` naming the incident and the probes. The broker then signs the receipt
+itself with the same key. To check one:
 
 ```bash
 sanitaire guard key                                  # on the machine that wrote it: the key and its id
@@ -364,6 +365,8 @@ recognition but refused as a pin.
 
 Verification needs nothing but the file and the key. It checks that:
 - the hash chain links from the first entry, and the checkpoint signature is valid;
+- the receipt's own signature is valid, so nothing in it was changed, left out or taken from another
+  receipt;
 - the revoked set is closed under `derives` (INV-4), and within each batch of requests every parent
   was requested before its children (§8.2);
 - no agent left exposed, infected or quarantined still holds a high-sensitivity credential whose

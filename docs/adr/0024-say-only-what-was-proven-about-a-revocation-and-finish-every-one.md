@@ -55,6 +55,9 @@ against that rule, we found places where it does not hold:
   no cause and no patient zero, so both fields are optional. Completeness covers that incident, and
   other open revocations are listed apart. The bundle still carries the whole log, because a cut log
   cannot show that nothing relevant was left out.
+- **The whole receipt is signed,** with the key that signs the log's checkpoints. The checkpoint covers
+  only the log, so an incomplete receipt could take the claims of a complete one from the same session
+  and pass. The broker can read that key wherever it writes receipts, for the guard and the gateway.
 - **Old receipts are refused.** The format becomes `sanitaire.receipt/v2`. The verifier refuses v1 and
   says why: its probes may not have run. Nothing was released, so there is no second reader.
 - **Say it is still working as soon as a probe sees it.** Notices and `status` say so after the first
@@ -94,6 +97,8 @@ against that rule, we found places where it does not hold:
   backend's word, so a receipt should not either.
 - **Erase the secret at expiry, as today,** and close as expired. Simpler, but it gives up proof that
   one more probe would provide.
+- **Recompute every field of a receipt instead of signing it.** The log does not hold the policy's hash,
+  and a genuine claim about another incident would still pass.
 - **Infer the cause from the event just before the request.** It is wrong after a release followed by an
   operator's request, and when two agents are fenced together.
 - **Record a link from each exchanged credential to the delegator's.** It would make cascades common

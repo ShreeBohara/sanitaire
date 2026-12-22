@@ -158,7 +158,8 @@ Never committed; ask the owner before any new download or paid API call.
     grants a control request made with the broker's own authority.
   - A GitHub token's secret is kept for a day after its expiry, so a real probe can still run.
   - Each fence or operator's request gets its own receipt, naming its own cause. The format is
-    `sanitaire.receipt/v2`; older receipts are refused.
+    `sanitaire.receipt/v2`; older receipts are refused. The whole receipt is signed, so an edit to any
+    part of it is refused.
   - `broker revoke` and `broker verify` exit by what is recorded.
   - Tested against fakes for GitHub. CI tests OpenBao against a real server.
   - Next: the second half of this work, on renewing credentials and finishing revocations.

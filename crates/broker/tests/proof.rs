@@ -520,6 +520,132 @@ fn a_receipt_relabelled_with_another_session_is_not_valid() {
     assert!(!valid, "{verification}");
 }
 
+/// Every way to change one place of a JSON value: each number, text, flag or null altered, and in each
+/// list or object one member dropped, repeated or added.
+fn edits(value: &Value) -> Vec<Value> {
+    let mut changed = Vec::new();
+    match value {
+        Value::Null => changed.push(json!("x")),
+        Value::Bool(flag) => changed.push(json!(!flag)),
+        Value::Number(number) => changed.push(json!(number.as_u64().unwrap() + 1)),
+        Value::String(text) => {
+            changed.push(json!(format!("{text}0")));
+            changed.push(json!(""));
+            changed.push(json!(text.to_uppercase()));
+        }
+        Value::Array(items) => {
+            let mut longer = items.clone();
+            longer.push(items.first().cloned().unwrap_or_else(|| json!("x")));
+            changed.push(Value::Array(longer));
+            for at in 0..items.len() {
+                let mut shorter = items.clone();
+                shorter.remove(at);
+                changed.push(Value::Array(shorter));
+                changed.extend(edits(&items[at]).into_iter().map(|edited| {
+                    let mut items = items.clone();
+                    items[at] = edited;
+                    Value::Array(items)
+                }));
+            }
+        }
+        Value::Object(members) => {
+            let mut more = members.clone();
+            more.insert("extra".to_owned(), json!("x"));
+            changed.push(Value::Object(more));
+            for name in members.keys() {
+                let mut fewer = members.clone();
+                fewer.remove(name);
+                changed.push(Value::Object(fewer));
+                changed.extend(edits(&members[name]).into_iter().map(|edited| {
+                    let mut members = members.clone();
+                    members.insert(name.clone(), edited);
+                    Value::Object(members)
+                }));
+            }
+        }
+    }
+    changed.retain(|edited| edited != value);
+    changed
+}
+
+/// Where two values first differ, for a message.
+fn difference(one: &Value, other: &Value) -> String {
+    let path = |at: &str, one: &Value, other: &Value| format!("/{at}{}", difference(one, other));
+    match (one, other) {
+        (Value::Object(a), Value::Object(b)) if a.keys().eq(b.keys()) => a
+            .iter()
+            .find(|(name, value)| b[*name] != **value)
+            .map(|(name, value)| path(name, value, &b[name]))
+            .unwrap_or_default(),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => (0..a.len())
+            .find(|&at| a[at] != b[at])
+            .map(|at| path(&at.to_string(), &a[at], &b[at]))
+            .unwrap_or_default(),
+        _ => format!(": {one} became {other}"),
+    }
+}
+
+#[test]
+fn a_receipt_with_any_part_changed_is_refused() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let whole = receipts(&fixture).pop().unwrap();
+    let key = fixture.checkpoint_key(SESSION);
+    let accepted = |receipt: &Value| {
+        receipt::read(receipt.to_string().as_bytes())
+            .is_ok_and(|bundle| receipt::verify(&bundle, Some(&key)).valid())
+    };
+    assert!(accepted(&whole));
+
+    let edits = edits(&whole);
+    assert!(edits.len() > 500, "{}", edits.len());
+    let missed: Vec<String> = edits
+        .iter()
+        .filter(|edited| accepted(edited))
+        .map(|edited| difference(&whole, edited))
+        .collect();
+    assert_eq!(missed, Vec::<String>::new(), "accepted, though changed");
+
+    // Another reader could take the first of two, and this one the last.
+    let text = whole.to_string();
+    let twice = text.replacen(
+        "\"receipt\":{",
+        "\"receipt\":{\"incident\":\"revocation:elsewhere:1\",",
+        1,
+    );
+    assert_ne!(twice, text);
+    assert!(receipt::read(twice.as_bytes()).is_err());
+}
+
+/// An incomplete receipt cannot borrow the claims of a complete one, although both are signed, are
+/// of the same session, and the longer log bears out what the shorter one's receipt says.
+#[test]
+fn a_receipt_cannot_take_another_incidents_place() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    ops::release(&fixture.env, SESSION).unwrap();
+    issue(&fixture, "manifest");
+    fixture.read_web(SESSION);
+    let receipts = receipts(&fixture);
+    assert_eq!(receipts.len(), 2);
+    assert!(verdict(&fixture, &receipts[0]).1, "the first is complete");
+    assert!(!verdict(&fixture, &receipts[1]).1, "the second is not");
+
+    let mut spliced = receipts[1].clone();
+    for field in ["incident", "patient_zero", "exposed", "probes"] {
+        spliced["receipt"][field] = receipts[0]["receipt"][field].clone();
+    }
+    for signature in [&receipts[0]["signature"], &receipts[1]["signature"]] {
+        spliced["signature"] = signature.clone();
+        let (valid, complete, verification) = verdict(&fixture, &spliced);
+        assert!(!valid && !complete, "{verification}");
+    }
+}
+
 /// The queue cannot be read while another process holds the session. A secret whose revocation may
 /// be waiting in it must survive that.
 #[test]
@@ -634,7 +760,9 @@ fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
             policy_hash: info.policy_hash,
         },
         &incidents[1],
-    );
+        &"07".repeat(32),
+    )
+    .unwrap();
     let verification = receipt::verify(&bundle, Some(&info.checkpoint_key));
     assert!(verification.valid(), "{verification:?}");
     assert_eq!(verification.unverified, [pairs[1].2]);
@@ -647,10 +775,11 @@ fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
         [pairs[0].2, third],
         "the others are listed apart"
     );
-    // Naming the other agent is caught.
+    // Naming the other agent is caught by the log as well as by the signature.
     let mut wrong = bundle;
     wrong.receipt.patient_zero = Some(node("agent://a"));
-    assert!(!receipt::verify(&wrong, Some(&info.checkpoint_key)).valid());
+    let problems = receipt::verify(&wrong, Some(&info.checkpoint_key)).problems;
+    assert_eq!(problems.len(), 2, "{problems:?}");
 }
 
 // ----- Only the server that issued a credential can show it dead -------------------------------
