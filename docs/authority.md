@@ -121,7 +121,7 @@ rotate, and the session's revocations do not count as complete.
 | `sanitaire broker revoke GRANT…` | Revoke grants and everything derived from them, and probe each one. People only |
 | `sanitaire broker verify [--session ID]` | Retry revocations not yet verified |
 | `sanitaire broker receipt verify FILE --key KEY` | Check a receipt offline; exits 1 unless it is valid and complete |
-| `sanitaire mcp run [--credential NAME=VAR]… [--env VAR[=VALUE]]… -- COMMAND…` | Run an MCP server behind the launcher: put this in the MCP configuration instead of the server |
+| `sanitaire mcp run [--credential NAME=VAR]… [--env VAR[=VALUE]]… [--no-renew] -- COMMAND…` | Run an MCP server behind the launcher: put this in the MCP configuration instead of the server |
 | `sanitaire guard key` | Print the checkpoint public key that logs and receipts are signed with |
 
 Exit codes follow what is recorded, not what one run did:
@@ -154,7 +154,8 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
 4. The grant is recorded in the holder's evidence log as its own `credential` node, linked by a
    `derives` edge from the configured credential (or the parent grant), and the gate's decision makes
    the holder hold it. The session stays locked from step 1 to here, so it cannot become exposed in
-   between. If recording fails, the credential is revoked again.
+   between. If recording fails, the credential is revoked again. The broker keeps its record of the
+   grant, which `status` shows as never handed out, so a request in the log can still be carried out.
 
 Because each grant is its own node, fencing a holder revokes that holder's grants and what was
 derived from them, not every grant minted under the same configuration.
@@ -162,8 +163,9 @@ derived from them, not every grant minted under the same configuration.
 ## How revocation works
 
 When the fence requests revocation (semantics §4.3, §8), the guard appends the broker's credentials
-to a queue in the session's directory, right after the log entries and under the same lock. A hook
-killed at that point loses nothing. After the hook call commits, the broker carries the queue out,
+to a queue in the session's directory, right after the log entries and under the same lock. The log
+decides what is owed: a hook killed between the two leaves the request in the log, and the next hook
+call finds it there. After the hook call commits, the broker carries the queue out,
 outside the session's lock, within the configured budget:
 
 1. **Revoke the closure, parents first, with the broker's own authority.** The kernel lists the
@@ -184,8 +186,7 @@ outside the session's lock, within the configured budget:
    what was revoked and how long it took. A revocation leaves the queue only once the probe that
    proved it is in the log, so a failed write is retried rather than lost.
    The **zombie window** is the time from the request, as the log has it, to the probe that saw the
-   credential dead. Revocations still unverified when the budget runs out stay queued. They are
-   retried on the session's later hook calls and by `sanitaire broker verify`. As soon as one probe
+   credential dead. As soon as one probe
    sees the credential live, the notice and `status` say it is still working. After twelve such
    probes they add the advice to rotate whatever minted it.
 
@@ -201,9 +202,24 @@ An expired credential is still probed for a day, and once more before the broker
 however late that is. If a probe sees one working *after* its expiry, the revocation stays open, the
 broker keeps probing, and the notice says so.
 
-Sessions that hold no broker credentials pay nothing: the check is two `stat` calls. A hook call
-never waits for another broker process. If one is already at work, the queue keeps until a later
-call.
+### Who finishes what is left open
+
+Nothing runs in the background. What a call could not finish within its budget is retried by:
+- **any later hook call of any session on the machine.** A session's own work comes first. If it has
+  none, a call spends at most about a second on what other sessions left open, and says how it came
+  out. This is how a session that has ended still gets its credentials revoked;
+- **`sanitaire broker verify`,** which retries everything at once.
+
+If neither runs, nobody retries, and the credential works until it expires.
+
+Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
+has expired. The waits are on disk, so sessions share them. Credentials that are still valid go before
+expired ones. A grant record that cannot be read is reported, and stays open until it can.
+
+A call with nothing to do pays for a few file checks. Once per session, a call also looks through the
+logs of other sessions that still hold credentials, for requests that a killed hook never queued. A
+hook call never waits for another broker process. If one is already at work, the rest keeps until a
+later call.
 
 Revocation normally happens the moment a session is first exposed. Releasing a session
 (`sanitaire guard release`, `/clear`) passes it through quarantine, whose fence catches any
@@ -258,7 +274,18 @@ The launcher starts the real server as its child and relays MCP between them:
   what the server still holds, issues credentials for the session now running, and restarts the
   server with them, replaying the MCP handshake. A credential an operator revoked while the session
   stayed clean is not reissued.
-- **It revokes on the way out.** When Claude Code closes the server, its credentials are revoked.
+- **It renews credentials before they expire.** Renewing is issuing: the session's gate is asked
+  again, and the server is restarted with the new credential. This happens when a call arrives with
+  less than five minutes left, or a quarter of the credential's life, and no other call is running. In
+  the last minute, new calls wait for the running ones, which get until just before the expiry. One cut
+  off then is told that it may or may not have completed: check before repeating it. The old credential
+  is revoked right after the restart, without a receipt. If renewing fails, the server keeps the old one
+  until it expires; then calls are refused with the reason.
+- **It revokes on the way out.** When Claude Code closes the server, or the server exits, the launcher
+  puts the revocations on record and then carries them out. Claude Code gives it half a second:
+  `SIGINT`, `SIGTERM` 100 ms later, `SIGKILL` 400 ms after that, says
+  [its documentation](https://code.claude.com/docs/en/mcp). If that is too short, a later hook call of
+  any session finishes the work.
 
 List a credentialed server in `sources.trusted_mcp_servers` only if nobody else can steer its
 results. A GitHub server returns issues anyone can write, and the guard rightly treats its results
@@ -274,6 +301,14 @@ verified, and OpenBao itself refused the token afterwards.
 Limits:
 - **A server can still leak what it is given.** A server whose tools run commands can print its own
   environment. Give credentials only to servers that do not.
+- **A restart loses what the server kept in memory.** The launcher replays the handshake, nothing else.
+  For a server that keeps state, `--no-renew` leaves it running, and its calls are refused once its
+  credential has expired.
+- **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
+  server's name, version and capabilities with what the first one said, and reports a difference on
+  standard error, which Claude Code keeps in the server's log.
+- **Killed before it can put a revocation on record, the launcher leaves credentials nobody asked to
+  revoke.** They work until they expire.
 - **Calls are refused; tools are not hidden.** In our probe, Claude Code did not read the tool list
   again after `notifications/tools/list_changed`.
 - **Run `sanitaire` directly as the server's command.** The launcher confirms the session through
