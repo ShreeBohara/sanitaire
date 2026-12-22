@@ -1386,6 +1386,30 @@ fn a_repository_that_takes_too_much_work_is_not_a_pass() {
     let rendered = text::render(&report);
     assert!(rendered.contains("more work than one scan does"));
     assert!(rendered.contains("INCOMPLETE"));
+    // Neither is one that only has long conditions, for agents that nobody outside can start.
+    let long = "github.event.action == 'opened' || ".repeat(15_000);
+    let workflow = |agents: usize| {
+        format!(
+            "on: [issues, issue_comment]\npermissions: {{}}\njobs:\n  check:\n    \
+             if: {long}true\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n  \
+             agent:\n    needs: check\n    if: github.actor == 'octocat'\n    \
+             runs-on: ubuntu-latest\n    steps:\n{}",
+            format!("      - {agent}\n").repeat(agents)
+        )
+    };
+    let few = with_workflow("conditions-few", &workflow(10));
+    assert_eq!(rules(&few), Vec::<&str>::new());
+    let text = workflow(4000);
+    let report = repository(
+        "conditions",
+        &[
+            (".github/workflows/a.yml", text.as_str()),
+            (".github/workflows/b.yml", text.as_str()),
+            (".github/workflows/c.yml", text.as_str()),
+        ],
+    );
+    assert_eq!(rules(&report), ["SAN301"]);
+    assert_eq!(report.worst(), Some(Severity::Critical));
     // The same script over and over is no such work.
     let script = "true\n".repeat(20_000);
     let workflow = issue_steps(&vec!["run: bash ci/a.sh"; 2000]);

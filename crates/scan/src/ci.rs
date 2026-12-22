@@ -178,13 +178,18 @@ pub fn analyze(
                     .all(|trigger| trigger.event == "workflow_call"))
         })
         .collect::<Vec<_>>();
-    for workflow in &workflows {
+    'all: for workflow in &workflows {
         let untrusted = workflow.untrusted_triggers();
         for job in &workflow.jobs {
             for step in &job.steps {
                 let Some(agent) = step.agent() else {
                     continue;
                 };
+                // Each trigger evaluates every condition, here and for SAN106.
+                let size = conditions(job, step).map(|condition| condition.len() + 64);
+                if !repo.spend(untrusted.len() * size.sum::<usize>() / 8) {
+                    break 'all;
+                }
                 // A job that only runs for trusted accounts is not directly exposed; whether a
                 // trusted account can be steered is what SAN106 looks for.
                 let open = untrusted

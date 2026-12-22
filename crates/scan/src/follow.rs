@@ -33,7 +33,7 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How much work a scan does in all, in units of [`Repo::spend`]. Each limit above is for one
 /// script or one step, and a repository can have any number of those.
-const MAX_WORK: usize = 512 * 1024 * 1024;
+const MAX_WORK: usize = 1024 * 1024 * 1024;
 
 /// The work of looking for a file.
 const LOOKUP: usize = 256;
