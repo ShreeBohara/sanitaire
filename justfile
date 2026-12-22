@@ -134,10 +134,11 @@ replays:
 
 # --target: cargo-fuzz builds for the target it was itself built for unless told otherwise. The
 # prebuilt one for Linux is a static musl binary, and the address sanitizer cannot link statically.
+# -timeout: an input that takes two minutes is a finding too. By default libFuzzer waits twenty.
 # Fuzz one target with a nightly toolchain, seeded from fuzz/seeds (needs cargo-fuzz)
 fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
-    cd fuzz && cargo +nightly fuzz run {{target}} -O --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}}
+    cd fuzz && cargo +nightly fuzz run {{target}} -O --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}} -timeout=120
 
 # Lint the GitHub Actions workflows, and test the rule behind CI's one required status
 lint-actions:
