@@ -24,6 +24,10 @@ const MAX_COMMANDS: usize = 20_000;
 /// The most text that variables may add to one script in all. Past it they stay as written.
 const MAX_EXPANDED: usize = 4 * 1024 * 1024;
 
+/// How far to look ahead in one script, in all, for where arithmetic ends. Each `((` that is never
+/// closed looks through the rest of the script.
+const MAX_LOOKED: usize = 16 * 1024 * 1024;
+
 /// The most text copied for subshells in one script, each of which has its own variables.
 const MAX_COPIED: usize = 256 * 1024 * 1024;
 
@@ -60,6 +64,8 @@ pub struct Script {
     expanded: usize,
     /// How much was copied for subshells so far.
     copied: usize,
+    /// How far was looked ahead so far.
+    looked: usize,
 }
 
 /// Adds `size` to `used` if it stays within `limit`. Once something did not fit, nothing does, so
@@ -469,19 +475,21 @@ impl<'a> Reader<'a> {
         let start = self.at + skip;
         let mut depth = 2;
         let mut at = start;
-        while let Some(c) = self.chars.get(at) {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
+        let look = || {
+            while let Some(c) = self.chars.get(at) {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 1 {
+                    break;
+                }
+                at += 1;
             }
-            if depth == 1 {
-                break;
-            }
-            at += 1;
-        }
-        // A hostile script could make every one of its parentheses look through all of it.
-        if !charge(&mut self.out.copied, || at - start, MAX_COPIED) {
+            at - start
+        };
+        if !charge(&mut self.out.looked, look, MAX_LOOKED) {
             self.out.cut_short = true;
             return None;
         }
@@ -490,6 +498,28 @@ impl<'a> Reader<'a> {
         }
         self.at = at + 2;
         Some(self.chars[start..at].iter().collect())
+    }
+
+    /// How far ahead the `]` of a `$[ … ]` is, if it is on this line.
+    fn bracket(&mut self) -> Option<usize> {
+        let mut found = None;
+        let look = || {
+            let mut line = self.chars[self.at.min(self.chars.len())..]
+                .iter()
+                .take(MAX_WORD)
+                .take_while(|c| **c != '\n');
+            let mut length = 0;
+            found = line
+                .by_ref()
+                .inspect(|_| length += 1)
+                .position(|c| *c == ']');
+            length
+        };
+        if !charge(&mut self.out.looked, look, MAX_LOOKED) {
+            self.out.cut_short = true;
+            return None;
+        }
+        found
     }
 
     /// Reads up to `end` (or the end of the text), expanding as inside double quotes.
@@ -568,11 +598,7 @@ impl<'a> Reader<'a> {
             self.push(&format!("$(({inner}))"));
         } else if self.starts_with("$[")
             && !self.power
-            && let Some(length) = self.chars[self.at..]
-                .iter()
-                .take(MAX_WORD)
-                .take_while(|c| **c != '\n')
-                .position(|c| *c == ']')
+            && let Some(length) = self.bracket()
         {
             // The old way to write `$((…))`.
             let end = self.at + length + 1;
@@ -947,6 +973,7 @@ impl<'a> Reader<'a> {
             let mut inside = Script {
                 expanded: self.out.expanded,
                 copied: self.out.copied,
+                looked: self.out.looked,
                 ..Script::default()
             };
             let mut reader = Reader::new(&inner, &mut vars, &mut inside, self.depth + 1);
@@ -955,6 +982,7 @@ impl<'a> Reader<'a> {
             reader.run();
             self.out.expanded = inside.expanded;
             self.out.copied = inside.copied;
+            self.out.looked = inside.looked;
             self.out.cut_short |= inside.cut_short;
             self.out.open = self.out.open.or(inside.open);
             let last = inside.commands.pop();
@@ -1267,6 +1295,11 @@ mod tests {
             assert!(size <= MAX_EXPANDED, "{size}");
             assert!(script.expanded <= MAX_EXPANDED);
             assert!(script.cut_short);
+        }
+        // None of these is ever closed. Looking for the end from each of them has a limit, too.
+        for open in ["((", "$((", "$[ "] {
+            let script = read(&open.repeat(10_000), &mut Vars::new());
+            assert!(script.cut_short && script.looked <= MAX_LOOKED, "{open}");
         }
         assert!(read(&":\n".repeat(MAX_COMMANDS + 1), &mut Vars::new()).cut_short);
         assert!(!read("A=x\necho $A", &mut Vars::new()).cut_short);
