@@ -12,7 +12,7 @@ use std::time::Duration;
 use sanitaire_broker::{Broker, IssueRequest, receipt};
 use sanitaire_guard::{engine::now_ms, ops};
 use serde_json::{Value, json};
-use support::Fixture;
+use support::{Fixture, MockBao, MockGitHub};
 
 const SESSION: &str = "0d6b2f7e-3a51-4c94-8e07-5b9c1f2d3a48";
 const MINUTE: u64 = 60_000;
@@ -651,4 +651,229 @@ fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
     let mut wrong = bundle;
     wrong.receipt.patient_zero = Some(node("agent://a"));
     assert!(!receipt::verify(&wrong, Some(&info.checkpoint_key)).valid());
+}
+
+// ----- Only the server that issued a credential can show it dead -------------------------------
+
+/// Points `broker.toml` at another server.
+fn repoint(fixture: &Fixture, from: &str, to: &str) {
+    let path = fixture.env.state.join("broker.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    assert!(config.contains(from));
+    std::fs::write(path, config.replace(from, to)).unwrap();
+}
+
+/// Makes a grant's next probe due now.
+fn due(fixture: &Fixture, id: &str) {
+    change(fixture, id, |grant| {
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+}
+
+/// Nothing may say that this revocation worked, or that it is over.
+fn assert_open(fixture: &Fixture, id: &str) {
+    let grant = grant(fixture, id);
+    assert!(grant["revocation"].is_object(), "{grant}");
+    assert!(grant["revocation"].get("verified_ms").is_none(), "{grant}");
+    assert!(broker(fixture).store().has_pending(SESSION));
+    assert!(
+        events(fixture, "revocation_probed")
+            .iter()
+            .all(|probe| probe["verified"] == false)
+    );
+    assert!(receipts(fixture).is_empty());
+}
+
+#[test]
+fn a_proxy_that_refuses_everything_proves_nothing() {
+    let answers = [
+        json!({ "error": "sign in to the network first" }),
+        // Even in GitHub's own words: it refuses the App's own request as well.
+        json!({ "message": "Bad credentials", "documentation_url": "https://docs.github.com/rest" }),
+    ];
+    for answer in answers {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let (id, _) = issue(&fixture, "shop-push");
+        fixture.github.state.lock().unwrap().intercepted = Some((401, answer.clone()));
+        fixture.read_web(SESSION);
+        assert_eq!(fixture.github.live_tokens(), 1, "GitHub was never asked");
+        assert_open(&fixture, &id);
+        let stored = grant(&fixture, &id);
+        assert!(
+            stored["revocation"].get("revoked").is_none(),
+            "and the revocation itself is still to be done: {stored}"
+        );
+
+        // Once GitHub answers again, the token is revoked there and proven dead.
+        fixture.github.state.lock().unwrap().intercepted = None;
+        due(&fixture, &id);
+        broker(&fixture).cascade(SESSION, BUDGET);
+        assert_eq!(fixture.github.live_tokens(), 0);
+        assert!(verdict(&fixture, &receipts(&fixture)[0]).1, "{answer}");
+    }
+}
+
+/// The revocation went through, and then only the probes met the proxy.
+#[test]
+fn a_probe_is_no_proof_if_the_apps_own_request_is_refused_too() {
+    let (fixture, id) = accepted_but_never_probed();
+    fixture.github.state.lock().unwrap().probe_status = None;
+    fixture.github.state.lock().unwrap().hide_installation = true;
+    due(&fixture, &id);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    assert_open(&fixture, &id);
+    let probes = events(&fixture, "revocation_probed");
+    let observed = probes.last().unwrap()["observed"].as_str().unwrap();
+    assert!(
+        observed.contains("401 Bad credentials") && observed.contains("404 Not Found"),
+        "the log says why it does not count: {observed}"
+    );
+}
+
+#[test]
+fn an_openbao_answer_is_no_proof_if_the_brokers_own_token_is_refused_too() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    fixture.bao.state.lock().unwrap().intercepted =
+        Some((400, json!({ "errors": ["invalid accessor"] })));
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    assert_open(&fixture, &id);
+}
+
+#[test]
+fn a_credential_is_refused_if_no_probe_of_it_could_ever_count() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.github.state.lock().unwrap().hide_installation = true;
+    let error = broker(&fixture)
+        .issue(&IssueRequest {
+            credential: "shop-push".to_owned(),
+            session: SESSION.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        })
+        .unwrap_err();
+    assert!(
+        error.contains("404 Not Found") && error.contains("it was revoked again"),
+        "{error}"
+    );
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn another_github_server_can_neither_revoke_nor_show_a_token_dead() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    let other = MockGitHub::start();
+    let (ours, theirs) = (&fixture.github.server.url, &other.server.url);
+    repoint(&fixture, ours, theirs);
+    let rendered = fixture.read_web(SESSION);
+
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_open(&fixture, &id);
+    assert!(
+        rendered.stdout.contains(ours.as_str()) && rendered.stdout.contains(theirs.as_str()),
+        "the user is told both addresses: {rendered:?}"
+    );
+    assert_eq!(
+        other.server.requests().len(),
+        0,
+        "the kept token is not sent to a server that did not issue it"
+    );
+
+    repoint(&fixture, theirs, ours);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(fixture.github.live_tokens(), 0);
+    assert!(verdict(&fixture, &receipts(&fixture)[0]).1);
+}
+
+/// The new server accepts the broker's token, as when its token file was changed too.
+#[test]
+fn another_openbao_can_neither_revoke_nor_show_a_token_dead() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    let other = MockBao::start();
+    repoint(&fixture, &fixture.bao.server.url, &other.server.url);
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    assert_open(&fixture, &id);
+    assert_eq!(other.server.requests().len(), 0);
+
+    // It ends a day after its expiry, without proof, and says why no probe ran.
+    expire(&fixture, &id, 25 * HOUR);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert!(!broker(&fixture).store().has_pending(SESSION));
+    let closed = events(&fixture, "revocation_closed");
+    assert_eq!(closed[0]["outcome"], "expired");
+    let detail = closed[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("no probe ran") && detail.contains(other.server.url.as_str()),
+        "{detail}"
+    );
+    let (valid, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+    assert!(valid && !complete, "{verification}");
+}
+
+/// A grant written before the issuer was recorded.
+#[test]
+fn a_grant_that_does_not_name_its_server_is_revoked_but_never_proven() {
+    for credential in ["shop-push", "reports"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let (id, _) = issue(&fixture, credential);
+        change(&fixture, &id, |grant| {
+            assert!(grant.as_object_mut().unwrap().remove("issuer").is_some());
+        });
+        fixture.read_web(SESSION);
+        let live = fixture.github.live_tokens() + fixture.bao.live_tokens();
+        assert_eq!(live, 0, "revoked");
+        assert_open(&fixture, &id);
+    }
+
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("issuer");
+    });
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    let url = &fixture.github.server.url;
+    assert!(stored.issued_by(url));
+    assert!(!stored.issued_by(&url[..url.len() - 1]), "a whole address");
+}
+
+/// The same, and `broker.toml` lost the namespace the token is in. There its accessor is unknown,
+/// which reads as already revoked.
+#[test]
+fn an_unknown_accessor_of_another_namespace_does_not_end_a_revocation() {
+    let fixture = Fixture::new();
+    let (kind, namespaced) = (
+        "kind = \"openbao\"",
+        "kind = \"openbao\"\nnamespace = \"team-a\"",
+    );
+    repoint(&fixture, kind, namespaced);
+    fixture.bao.state.lock().unwrap().namespace = Some("team-a".to_owned());
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("issuer");
+    });
+    repoint(&fixture, namespaced, kind);
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    assert_open(&fixture, &id);
+
+    repoint(&fixture, kind, namespaced);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    assert_eq!(
+        fixture.bao.live_tokens(),
+        0,
+        "asked again, in the right one"
+    );
 }

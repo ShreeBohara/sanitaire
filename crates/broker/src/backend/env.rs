@@ -26,6 +26,14 @@ impl Backend for Env {
         false
     }
 
+    fn issuer(&self) -> Option<String> {
+        None
+    }
+
+    fn control(&self) -> Result<(), String> {
+        Err("a static secret has no server to ask".to_owned())
+    }
+
     fn mint(&self, scope: &Scope<'_>, _now_ms: u64) -> Result<Minted, String> {
         let variable = scope
             .credential

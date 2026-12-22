@@ -39,6 +39,10 @@ pub struct Grant {
     pub backend: String,
     /// The backend's kind.
     pub kind: String,
+    /// The server that issued it, as configured then. `None` for a static secret, and in a grant
+    /// written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     /// Its node in the holder's contact graph: `credential://broker/<credential>/<id>`.
     pub node: String,
     /// The grant it was derived from, if any.
@@ -167,6 +171,25 @@ impl Grant {
         self.revocation
             .as_ref()
             .is_some_and(|revocation| !revocation.closed())
+    }
+
+    /// Whether `server` issued it, as far as the grant tells. One that does not record its issuer is
+    /// matched by the address its first probe asked: enough to revoke it there, but no proof, as
+    /// that says nothing about a namespace.
+    #[must_use]
+    pub fn issued_by(&self, server: &str) -> bool {
+        match (&self.issuer, &self.baseline) {
+            (Some(issuer), _) => issuer == server,
+            (None, Some(baseline)) => {
+                let address = server.split(' ').next().unwrap_or(server);
+                baseline
+                    .probe
+                    .split_once(' ')
+                    .and_then(|(_, url)| url.strip_prefix(address))
+                    .is_some_and(|path| path.starts_with('/'))
+            }
+            (None, None) => false,
+        }
     }
 
     /// When it expires, if it does.

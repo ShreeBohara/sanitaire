@@ -39,6 +39,13 @@ against that rule, we found places where it does not hold:
   keeps probing and warns the user.
 - **A late probe proves less, and says so.** A credential first seen dead after its expiry may have
   died of old age. The receipt says that the revocation itself was not shown to work.
+- **Only the issuer's own answer counts.** The grant records which server issued the credential: the
+  GitHub API's address, or OpenBao's address and namespace. If `broker.toml` names another one later,
+  the broker neither revokes nor probes there, and says so. The revocation stays open until a day
+  after the expiry, and then closes as expired. A "dead" answer must also be in the server's own
+  words, and the same server must then grant a control request: the App's own installation for GitHub,
+  the broker's own token for OpenBao. Otherwise a proxy that refuses everything would be proof. The
+  broker makes the control request at issue too, and refuses a credential it could never prove dead.
 - **State the window, from the log.** The credential may have worked from the request until the first
   dead probe, or until its expiry if there was none. The request's time is the log's, not the time the
   broker picked it up. A live probe after the request is reported as a fact: it did still work then.
@@ -76,6 +83,10 @@ against that rule, we found places where it does not hold:
   if a probe saw it live after that, or if the broker does not run to erase it.
 - **A receipt tells its reader about the whole session:** file paths, hosts, issue addresses and every
   decision. Commands that hand the user a receipt say so.
+- **A server is known by its address.** Another one put behind the same address, which also accepts the
+  broker's own token or key, would still be believed.
+- **Losing the broker's own access costs proof.** If the App's key or the broker's OpenBao token stops
+  working, no probe counts until it is replaced.
 - **GitHub behavior is tested against a fake only.** CI tests OpenBao against a real server.
 
 ## Alternatives considered

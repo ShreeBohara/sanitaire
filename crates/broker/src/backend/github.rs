@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::{Backend, Held, Minted, Probe, Scope, Sight, within};
-use crate::{http::Http, jwt::AppKey};
+use crate::{
+    http::{Http, Response},
+    jwt::AppKey,
+};
 
 /// The REST API version the broker speaks.
 const API_VERSION: &str = "2022-11-28";
@@ -60,10 +63,29 @@ impl GitHubApp {
         ]
     }
 
+    /// Asks for the App's own installation, with the App's JWT.
+    fn installation(&self) -> Result<Response, String> {
+        let jwt = self
+            .key
+            .app_jwt(&self.app_id, sanitaire_guard::engine::now_ms() / 1000)?;
+        self.http.send(
+            "GET",
+            &format!("{}/app/installations/{}", self.api, self.installation_id),
+            &Self::headers(&format!("Bearer {jwt}")),
+            None,
+        )
+    }
+
     fn secret<'a>(held: &Held<'a>) -> Result<&'a str, String> {
         held.secret
             .ok_or_else(|| "the token was not kept, so it cannot be revoked or probed".to_owned())
     }
+}
+
+/// Whether an answer is GitHub's own refusal of a token that is revoked, expired or unknown, not a
+/// `401` from something in front of it.
+fn refused_token(response: &Response) -> bool {
+    response.status == 401 && response.json()["message"] == "Bad credentials"
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -92,6 +114,28 @@ impl Backend for GitHubApp {
 
     fn needs_secret(&self) -> bool {
         true
+    }
+
+    fn issuer(&self) -> Option<String> {
+        Some(self.api.clone())
+    }
+
+    fn control(&self) -> Result<(), String> {
+        let asked = format!(
+            "GET {}/app/installations/{}",
+            self.api, self.installation_id
+        );
+        let response = self
+            .installation()
+            .map_err(|error| format!("the App's own request got no answer ({error})"))?;
+        if response.status == 200 && response.json()["id"] == self.installation_id {
+            Ok(())
+        } else {
+            Err(format!(
+                "the App's own request was not granted either ({asked} -> {})",
+                response.summary()
+            ))
+        }
     }
 
     fn mint(&self, scope: &Scope<'_>, now_ms: u64) -> Result<Minted, String> {
@@ -161,27 +205,26 @@ impl Backend for GitHubApp {
             &Self::headers(&authorization),
             None,
         )?;
-        match response.status {
-            204 => Ok("revoked".to_owned()),
-            401 => Ok("already revoked or expired".to_owned()),
-            _ => Err(format!(
-                "GitHub refused to revoke it: {}",
-                response.summary()
-            )),
+        if response.status == 204 {
+            return Ok("revoked".to_owned());
         }
+        let refused = format!("GitHub refused to revoke it: {}", response.summary());
+        if !refused_token(&response) {
+            return Err(if response.status == 401 {
+                format!(
+                    "{refused}, but not in GitHub's words: something in front of it may have answered"
+                )
+            } else {
+                refused
+            });
+        }
+        self.control()
+            .map(|()| "already revoked or expired".to_owned())
+            .map_err(|error| format!("{refused}, but {error}"))
     }
 
     fn check(&self) -> Result<String, String> {
-        let jwt = self
-            .key
-            .app_jwt(&self.app_id, sanitaire_guard::engine::now_ms() / 1000)?;
-        let authorization = format!("Bearer {jwt}");
-        let response = self.http.send(
-            "GET",
-            &format!("{}/app/installations/{}", self.api, self.installation_id),
-            &Self::headers(&authorization),
-            None,
-        )?;
+        let response = self.installation()?;
         match response.status {
             200 => {
                 let body = response.json();
@@ -230,9 +273,9 @@ impl Backend for GitHubApp {
             Ok(response) => Probe {
                 sight: match response.status {
                     200 => Sight::Live,
-                    401 => Sight::Dead,
-                    // 403 can mean a rate limit, an IP allow list or SSO: it shows nothing about
-                    // the token itself.
+                    _ if refused_token(&response) => Sight::Dead,
+                    // 403 can mean a rate limit, an IP allow list or SSO, and a 401 in other words
+                    // is not GitHub's: neither shows anything about the token itself.
                     _ => Sight::Unclear,
                 },
                 probe,

@@ -78,8 +78,8 @@ checks the file and that each backend accepts the broker's token or key.
 Each credential is a token minted through a **token role**. OpenBao lets a token create children
 only with a subset of its own policies (`child policies must be subset of parent`), so a
 least-privilege broker token needs the role to hand out anything. The role's `allowed_policies`
-also bound what a leaked broker token could mint. The broker token needs three paths and nothing
-else:
+also bound what a leaked broker token could mint. The broker token needs three paths, and OpenBao's
+`default` policy, which it gets unless you say otherwise and which lets it look itself up:
 
 ```bash
 bao policy write sanitaire-broker - <<'EOF'
@@ -150,7 +150,8 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    live. A probe that cannot tell live from dead would later "prove" every revocation, so if it
    cannot see a fresh credential live, the broker revokes the credential and refuses. We met this
    case on a real server: an OpenBao token created without the `default` policy gets `403` from
-   `lookup-self` while it works.
+   `lookup-self` while it works. The control request described [below](#how-revocation-works) must be
+   granted too.
 4. The grant is recorded in the holder's evidence log as its own `credential` node, linked by a
    `derives` edge from the configured credential (or the parent grant), and the gate's decision makes
    the holder hold it. The session stays locked from step 1 to here, so it cannot become exposed in
@@ -177,8 +178,18 @@ outside the session's lock, within the configured budget:
    | Backend | Probe | Live | Dead | Neither |
    |---|---|---|---|---|
    | OpenBao | `lookup-accessor` with the broker's token | `200` | `400 invalid accessor` | anything else |
-   | GitHub | `GET /installation/repositories` with the token itself | `200` | `401` | `403` (rate limits, IP allow lists, SSO), errors |
+   | GitHub | `GET /installation/repositories` with the token itself | `200` | `401 Bad credentials` | any other `401`, `403` (rate limits, IP allow lists, SSO), errors |
    | Env | none | | | always: rotate it |
+
+   A dead answer counts only if it came from the server that issued the credential:
+   - **The address must be the one recorded at issue.** If `broker.toml` names another server by then,
+     the broker sends it nothing. The revocation stays open, and the notice names both addresses.
+     Point the backend back, or revoke the credential by hand where it was issued. Changing the
+     address of a server that moved has the same effect on credentials it issued before.
+   - **A control request must be granted.** Right after a dead answer, the broker asks the same server
+     for something it must grant: the App's own installation with the App's JWT, or `lookup-self` with
+     the broker's own OpenBao token. A proxy that refuses everything fails this, and the log says what
+     came back.
 
 3. **Record and report.** The probes go into the holder's evidence log, and the hook's notice says
    what was revoked and how long it took. A revocation leaves the queue only once the probe that
@@ -424,7 +435,8 @@ broker's mock GitHub, covering restarts, refusals, `/clear`, an exposed subagent
 session id. A test in `crates/cli/tests/mcp_cli.rs` runs the real binary in front of a shell MCP
 server. `cargo test -p sanitaire-broker` runs the broker against mock GitHub and OpenBao servers
 that keep real state. The mock GitHub checks the App JWT's RS256 signature, and the mocks can misbehave on
-purpose: revoke slowly, never revoke, fail every probe, grant more than asked, refuse lookups. Nothing
+purpose: revoke slowly, never revoke, fail every probe, grant more than asked, refuse lookups, or have
+every request answered by something in front of them. Nothing
 here has run against GitHub itself. CI also runs it
 against a real OpenBao dev server (`crates/broker/tests/openbao_live.rs`). That run sets up the
 role and least-privilege broker token above and requires every revocation to be proven, OpenBao

@@ -472,6 +472,13 @@ needing a permission the credential lacks, and a call the backend answers regard
 such as AWS `sts:GetCallerIdentity`, which succeeds even under an explicit deny. An issuer whose
 probe cannot see a fresh credential live must not issue it.
 
+It counts only if the **issuer** answered it:
+- the server asked is the one that issued the credential, as recorded at issue. Another server's
+  answer proves nothing, and a kept secret MUST NOT be sent there;
+- the same server, asked the same way, grants a **control request** made with the broker's own
+  authority. Something that refuses every request, such as a proxy, would otherwise verify every
+  revocation. An issuer whose control request is not granted at issue must not issue the credential.
+
 A probe event says whether the credential was seen dead (`verified`), seen working (`live`), or
 neither. A probe that did not run MUST NOT be recorded. An expiry is not a probe: it is the issuer's
 promise.
