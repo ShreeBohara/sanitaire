@@ -629,6 +629,11 @@ pub struct Probe {
     pub expires_ms: Option<u64>,
 }
 
+/// How long to wait before each record of a probe or a closing, so that the clock moves on for it.
+/// A record whose time equals the one before was written while the log's clock stood still, after the
+/// machine's was set back, and does not say when it happened.
+pub const RECORDS_APART: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// The end of work on a revocation that no probe settled (§8.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Closing {
@@ -653,6 +658,7 @@ pub fn close_revocations(env: &Env, session: &str, closings: &[Closing]) -> Resu
     }
     let mut open = open(env, session)?;
     for closing in closings {
+        std::thread::sleep(RECORDS_APART);
         open.kernel
             .close_revocation(
                 &NodeId(closing.credential.clone()),
@@ -680,6 +686,7 @@ pub fn record_probes(env: &Env, session: &str, probes: &[Probe]) -> Result<(), S
     }
     let mut open = open(env, session)?;
     for probe in probes {
+        std::thread::sleep(RECORDS_APART);
         open.kernel
             .record_probe(
                 &NodeId(probe.credential.clone()),

@@ -1116,9 +1116,11 @@ fn a_window_the_log_did_not_measure_is_not_zero() {
     assert_eq!(ordinary.zombie_ms, Some(1500));
     assert_eq!(ordinary.window_ms, Some(1500));
     assert_eq!(ordinary.seen_live_ms, Some(900));
-    // Records written together can share one time.
-    let together = revoked(&[(1500, false), (1500, true)]);
-    assert_eq!(together.window_ms, Some(1500));
+    // The clock moved on for the first probe, and was set back before the second.
+    let between = revoked(&[(900, false), (-3_600_000, true)]);
+    assert_eq!(between.zombie_ms, None);
+    assert_eq!(between.window_ms, None);
+    assert_eq!(between.seen_live_ms, Some(900));
 
     let set_back = revoked(&[(-3_600_000, false), (-3_599_000, true)]);
     assert_eq!(set_back.outcome, receipt::Outcome::ProvenDead);
@@ -1146,4 +1148,24 @@ fn a_notice_does_not_give_a_window_that_was_not_measured() {
     );
     let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
     assert!(stored.verified() && stored.zombie_ms().is_none());
+}
+
+/// Probes of several credentials are logged in one go, and each still gets its own time.
+#[test]
+fn probes_logged_together_are_all_measured() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.github.state.lock().unwrap().lag = 1;
+    fixture.bao.state.lock().unwrap().lag = 1;
+    issue(&fixture, "shop-push");
+    issue(&fixture, "reports");
+    fixture.read_web(SESSION);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    let revoked = receipt::revocations(&ops::log(&fixture.env, SESSION).unwrap());
+    assert_eq!(revoked.len(), 2);
+    for one in revoked {
+        assert_eq!(one.outcome, receipt::Outcome::ProvenDead);
+        assert!(one.window_ms.is_some(), "{one:?}");
+        assert!(one.seen_live && one.seen_live_ms.is_some(), "{one:?}");
+    }
 }

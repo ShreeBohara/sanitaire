@@ -304,8 +304,8 @@ struct Replay {
     expires: BTreeMap<String, u64>,
     /// The entry that closed each without proof, how, why, and whether its time was measured.
     closed: BTreeMap<String, (u64, Unproven, String, bool)>,
-    /// The time of the entry before, and whether the broker's own record was the first with it.
-    clock: (u64, bool),
+    /// The time of the entry before.
+    clock_ms: u64,
     /// Probes by event: whether each verified, and of what.
     probes: BTreeMap<String, (bool, String)>,
 }
@@ -323,16 +323,10 @@ impl Replay {
         let event = &entry.event;
         let wall_ms = event.hlc.wall_ms;
         // The log's clock never goes back. While the machine's is behind it, it stands still, and
-        // the times it gives say nothing. So the broker's record of a probe has a measured time
-        // only if the clock moved on for it, or for another record written together with it.
-        if wall_ms != self.clock.0 {
-            let ours = matches!(
-                event.body,
-                EventBody::RevocationProbed { .. } | EventBody::RevocationClosed { .. }
-            );
-            self.clock = (wall_ms, ours);
-        }
-        let measured = self.clock.1;
+        // the times it gives say nothing. So a probe's time was measured only if the clock moved
+        // on for its record. The writers leave time for that (`ops::RECORDS_APART`).
+        let measured = wall_ms != self.clock_ms;
+        self.clock_ms = wall_ms;
         match &event.body {
             EventBody::NodeRegistered {
                 node,
