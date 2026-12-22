@@ -341,7 +341,8 @@ impl Broker {
     }
 
     /// Carries out the revocations of every session that has any queued, pending or requested in
-    /// its log, whether or not a retry is due.
+    /// its log, whether or not a retry is due. Also erases the old secrets of credentials whose
+    /// revocation nobody asked for.
     #[must_use]
     pub fn cascade_all(&self, budget: Duration) -> Vec<CascadeReport> {
         let guard = self.env.store();
@@ -367,11 +368,22 @@ impl Broker {
         // A gateway's ledger is locked by the running gateway, which carries out its own.
         let mut seen = BTreeSet::new();
         sessions.retain(|session| !ledger::is_gateway(session) && seen.insert(session.clone()));
-        sessions
+        let mut reports: Vec<CascadeReport> = sessions
             .iter()
             .map(|session| self.cascade(session, budget))
-            .filter(|report| !report.is_empty())
-            .collect()
+            .collect();
+        let mut erasing = CascadeReport {
+            session: "(any): erasing old secrets".to_owned(),
+            ..CascadeReport::default()
+        };
+        // Of no session, so whatever any session still has queued is left alone.
+        match self.store.lock() {
+            Ok(lock) => self.erase_expired_secrets(&lock, "", &mut erasing),
+            Err(error) => erasing.errors.push(error),
+        }
+        reports.push(erasing);
+        reports.retain(|report| !report.is_empty());
+        reports
     }
 
     fn backend(&self, name: &str) -> Result<Box<dyn Backend>, String> {
@@ -802,7 +814,7 @@ impl Broker {
     /// Runs what is due, or everything still open if `now`.
     fn cascade_locked(
         &self,
-        _lock: &Lock,
+        lock: &Lock,
         ledger: &dyn Ledger,
         budget: Duration,
         now: bool,
@@ -898,7 +910,7 @@ impl Broker {
         // What this ledger still has queued is unknown if the queue could not be read, or if the
         // request could not be saved with the grant.
         if queue_read && report.errors.is_empty() {
-            self.erase_expired_secrets(session, &mut report);
+            self.erase_expired_secrets(lock, session, &mut report);
         }
         // Grants whose revocation is requested and not yet settled in the log.
         let mut work: Vec<usize> = (0..grants.len())
@@ -1043,24 +1055,16 @@ impl Broker {
                 let backend = match load_backend(self, &mut backends, &grant.backend) {
                     Ok(backend) => backend,
                     Err(error) => {
-                        postpone(grant, &error);
+                        put_off_probe(grant, &error);
                         report.errors.push(error);
                         self.persist(grant, &mut report);
                         continue;
                     }
                 };
                 if let Some(error) = issued_elsewhere(grant, backend) {
-                    postpone(grant, &error);
+                    put_off_probe(grant, &error);
                     if !report.errors.contains(&error) {
                         report.errors.push(error);
-                    }
-                    // Open while it may work. Its last probe would have run now, and cannot.
-                    if now_ms() >= grant.expires_ms.saturating_add(EXPIRED_GRACE_MS)
-                        && let Some(revocation) = grant.revocation.as_mut()
-                        && revocation.live_after_expiry_ms.is_none()
-                    {
-                        revocation.expired_ms = Some(now_ms());
-                        grant.sealed = None;
                     }
                     self.persist(grant, &mut report);
                     continue;
@@ -1069,7 +1073,7 @@ impl Broker {
                 let secret = match open_secret(self, &mut sealer, grant, backend.needs_secret()) {
                     Ok(secret) => secret,
                     Err(error) => {
-                        postpone(grant, &error);
+                        put_off_probe(grant, &error);
                         report.errors.push(error);
                         self.persist(grant, &mut report);
                         continue;
@@ -1342,7 +1346,7 @@ impl Broker {
     /// Erases the kept secrets of credentials that expired a day ago and whose revocation nobody
     /// asked for, and stops watching the logs of sessions with nothing left. One whose revocation
     /// was requested is probed once more first, by the run that works on it.
-    fn erase_expired_secrets(&self, session: &str, report: &mut CascadeReport) {
+    fn erase_expired_secrets(&self, _lock: &Lock, session: &str, report: &mut CascadeReport) {
         let now = now_ms();
         let guard = self.env.store();
         let (grants, unreadable) = self.store.read_grants();
@@ -1532,12 +1536,15 @@ fn closing(grant: &Grant, revocation: &Revocation) -> Option<ops::Closing> {
             (None, None) => {
                 "it expired, and its secret was no longer kept, so no probe ran".to_owned()
             }
-            (Some(probe), _) => format!(
-                "it expired, and none of {} probe{} saw it dead; the last: {} -> {}",
+            (Some(probe), error) => format!(
+                "it expired, and none of {} probe{} saw it dead; the last: {} -> {}{}",
                 revocation.attempts,
                 if revocation.attempts == 1 { "" } else { "s" },
                 probe.probe,
-                probe.observed
+                probe.observed,
+                error
+                    .as_ref()
+                    .map_or_else(String::new, |error| format!("; then: {error}"))
             ),
         };
         (Unproven::Expired, detail)
@@ -1552,11 +1559,20 @@ fn closing(grant: &Grant, revocation: &Revocation) -> Option<ops::Closing> {
     })
 }
 
-/// Notes an error that kept a probe from running, and tries again in a minute.
-fn postpone(grant: &mut Grant, error: &str) {
+/// Puts off a probe that cannot run. If it was the last one, a day after the expiry, there is
+/// nothing to wait for: the revocation ends without proof, and the secret goes. One seen working
+/// after its expiry stays open.
+fn put_off_probe(grant: &mut Grant, error: &str) {
     note_error(grant, error);
+    let now = now_ms();
     if let Some(revocation) = grant.revocation.as_mut() {
-        revocation.next_ms = now_ms() + 60_000;
+        revocation.next_ms = now + 60_000;
+        if now >= grant.expires_ms.saturating_add(EXPIRED_GRACE_MS)
+            && revocation.live_after_expiry_ms.is_none()
+        {
+            revocation.expired_ms = Some(now);
+            grant.sealed = None;
+        }
     }
 }
 

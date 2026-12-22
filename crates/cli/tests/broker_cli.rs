@@ -370,3 +370,18 @@ fn a_log_with_an_event_of_an_unknown_kind_is_refused() {
     let (success, output) = run(&fixture, &["guard", "log", SESSION]);
     assert!(!success && output.contains("from_the_future"), "{output}");
 }
+
+/// The log is what `verify` goes by, but one that was deleted shows nothing at all.
+#[test]
+fn verify_exits_1_while_a_revocation_is_pending_that_the_log_does_not_show() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    fixture.read_web(SESSION);
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    std::fs::remove_file(log).unwrap();
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success, "{output}");
+    assert!(!output.contains("nothing left to prove"), "{output}");
+}

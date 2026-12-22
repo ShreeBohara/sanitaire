@@ -215,8 +215,9 @@ Every revocation ends in one of these ways, and only the first is proof:
 | Cannot be revoked | The backend has no way to revoke it: rotate it |
 
 An expired credential is still probed for a day, and once more before the broker gives up its secret,
-however late that is. If a probe sees one working *after* its expiry, the revocation stays open, the
-broker keeps probing, and the notice says so.
+however late that is. If that last probe cannot run, because the backend, its key or the secret is
+gone, the revocation ends as expired, and the log says why. If a probe sees one working *after* its
+expiry, the revocation stays open, the broker keeps probing, and the notice says so.
 
 ### Who finishes what is left open
 
@@ -436,15 +437,16 @@ relevant is missing.
 
 ## Secrets the broker keeps
 
-As few as possible, and only while revocation needs them. OpenBao revocations go by accessor, so
-the broker keeps no OpenBao secret at all. A GitHub installation token can only be revoked with
-itself, so it is kept, sealed with ChaCha20-Poly1305 under a key derived from the guard's key seed
-and bound to its grant. It is erased once a probe sees the token dead. Otherwise it goes 24 hours
-after the token expires, when an expired token is worth nothing to a thief, and never before one last
-probe if its revocation was requested. It stays longer if a probe saw the token working after its
-expiry, or if the broker does not run to erase it. The grant files are mode 600 in a mode-700 directory. Sealing protects copies of the store, such as backups and
-sync, not a process that can read the key seed. As with the guard's logs, the sandbox must keep
-agents out of the state directory.
+As few as possible, and only while revocation needs them. OpenBao revocations go by accessor, so the
+broker keeps no OpenBao secret at all. A GitHub installation token can only be revoked with itself,
+so it is kept, sealed with ChaCha20-Poly1305 under a key derived from the guard's key seed and bound
+to its grant. It is erased once a probe sees the token dead. Otherwise it goes 24 hours after the
+token expires, when an expired token is worth nothing to a thief, and never before one last probe if
+its revocation was requested. It stays longer if a probe saw the token working after its expiry, or
+if the broker does not run to erase it. It does whenever a session has something to revoke, and on
+every `sanitaire broker verify`. The grant files are mode 600 in a mode-700 directory. Sealing
+protects copies of the store, such as backups and sync, not a process that can read the key seed. As
+with the guard's logs, the sandbox must keep agents out of the state directory.
 
 These choices follow two broker failures. A breach of Composio's broker exposed more than ten
 thousand stored credentials, so the broker stores as few secrets as possible, for as short a time
