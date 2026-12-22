@@ -58,6 +58,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --locked --no-fail-fast
+      # The fuzz targets are a workspace of their own, so nothing above compiles them.
+      - name: The fuzz targets compile
+        if: runner.os == 'Linux'
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --target-dir target
 
   python:
     name: Python (${{ matrix.os }})

@@ -129,10 +129,12 @@ eval: eval-coding eval-agentdojo eval-mcphunt
 replays:
     python3 eval/incidents/run.py
 
+# --target: cargo-fuzz builds for the target it was itself built for unless told otherwise. The
+# prebuilt one for Linux is a static musl binary, and the address sanitizer cannot link statically.
 # Fuzz one target with a nightly toolchain, seeded from fuzz/seeds (needs cargo-fuzz)
 fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
-    cd fuzz && cargo +nightly fuzz run {{target}} -O corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}}
+    cd fuzz && cargo +nightly fuzz run {{target}} -O --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}}
 
 # Lint the GitHub Actions workflows, and test the rule behind CI's one required status
 lint-actions:
