@@ -349,6 +349,16 @@
       }
     ]
   },
+  "notes": [
+    {
+      "location": {
+        "column": 9,
+        "file": ".github/workflows/gemini-dispatch.yml",
+        "line": 16
+      },
+      "message": "Gemini CLI runs here when a maintainer asks for it (`issue_comment`), and it may read text that outsiders wrote"
+    }
+  ],
   "summary": {
     "critical": 2,
     "high": 2,

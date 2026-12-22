@@ -5,9 +5,11 @@
 //! recorded, so the report can say so instead of passing over it.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::LazyLock,
 };
 
@@ -16,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     agents::{self, AgentUse},
-    secrets,
+    reach, secrets,
     shell::{self, Command, Dialect, Vars},
 };
 
@@ -29,10 +31,23 @@ const MAX_FILES: usize = 100;
 /// Larger scripts are not read.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// How much work a scan does in all, in units of [`Repo::spend`]. Each limit above is for one
+/// script or one step, and a repository can have any number of those.
+const MAX_WORK: usize = 256 * 1024 * 1024;
+
+/// The work of looking for a file.
+const LOOKUP: usize = 256;
+
 /// The scanned repository's files.
 #[derive(Debug, Default)]
 pub struct Repo {
     root: Option<PathBuf>,
+    /// What was read before, by path.
+    texts: RefCell<BTreeMap<String, Result<Rc<str>, Unread>>>,
+    /// What was followed before: the same script with the same values does the same.
+    followed: RefCell<HashMap<(String, Language, Vars, String), Followed>>,
+    /// The work done so far, of `MAX_WORK`.
+    work: Cell<usize>,
     /// Every `package.json`, by path, for commands that run a script in several packages.
     packages: Vec<String>,
 }
@@ -72,7 +87,21 @@ impl Repo {
         Self {
             root: Some(root.to_owned()),
             packages,
+            ..Self::default()
         }
+    }
+
+    /// Counts `units` of work, about the time it takes to read as many bytes of a script. Returns
+    /// whether there may be more.
+    pub fn spend(&self, units: usize) -> bool {
+        self.work.set(self.work.get().saturating_add(units));
+        !self.is_spent()
+    }
+
+    /// Whether the scan reached the limit on its total work, and left something out.
+    #[must_use]
+    pub fn is_spent(&self) -> bool {
+        self.work.get() > MAX_WORK
     }
 
     /// Reads a text file by its path relative to the root. It never leaves the repository, also
@@ -80,7 +109,20 @@ impl Repo {
     ///
     /// # Errors
     /// Says why there is no text to read.
-    pub fn read(&self, path: &str) -> Result<String, Unread> {
+    pub fn read(&self, path: &str) -> Result<Rc<str>, Unread> {
+        self.spend(LOOKUP);
+        if let Some(known) = self.texts.borrow().get(path) {
+            return known.clone();
+        }
+        let text = self.load(path).map(Rc::from);
+        self.spend(text.as_ref().map_or(0, |text: &Rc<str>| text.len()));
+        self.texts
+            .borrow_mut()
+            .insert(path.to_owned(), text.clone());
+        text
+    }
+
+    fn load(&self, path: &str) -> Result<String, Unread> {
         let root = self.root.as_ref().ok_or(Unread::Missing)?;
         let root = root.canonicalize().map_err(|_| Unread::Missing)?;
         let file = root
@@ -103,7 +145,7 @@ impl Repo {
 }
 
 /// How a step's text is to be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
     /// A shell script. Without a dialect it may be `PowerShell`, as on Windows runners.
     Shell(Option<Dialect>),
@@ -119,8 +161,14 @@ const SHELL: Language = Language::Shell(Some(Dialect::Posix));
 pub struct Followed {
     /// The agents it starts.
     pub agents: Vec<AgentUse>,
-    /// The scripts it was followed into, with their text.
-    pub files: Vec<(String, String)>,
+    /// Agents in the text it writes to files, which start if a later step runs one of them.
+    pub written: Vec<(Vec<String>, AgentUse)>,
+    /// The variables that the scripts it was followed into use.
+    pub variables: BTreeSet<String>,
+    /// Whether one of those scripts may keep a secret in a file.
+    pub keeps: bool,
+    /// Whether one of those scripts posts a comment or the like.
+    pub posts: bool,
     /// What it runs that was not followed, and why.
     pub not_followed: BTreeSet<String>,
     /// Scripts that could not be read to their end, by file (none for the step's own), and why.
@@ -131,7 +179,10 @@ impl Followed {
     /// Adds what another part of the same step runs.
     pub fn merge(&mut self, other: Self) {
         self.agents.extend(other.agents);
-        self.files.extend(other.files);
+        self.written.extend(other.written);
+        self.variables.extend(other.variables);
+        self.keeps |= other.keeps;
+        self.posts |= other.posts;
         self.not_followed.extend(other.not_followed);
         self.unread.extend(other.unread);
     }
@@ -146,12 +197,44 @@ pub fn follow(
     vars: &Vars,
     directory: &str,
 ) -> Followed {
+    if !repo.spend(LOOKUP + source.len() + size(vars)) {
+        return Followed::default();
+    }
+    let key = (
+        source.to_owned(),
+        language,
+        vars.clone(),
+        directory.to_owned(),
+    );
+    if let Some(known) = repo.followed.borrow().get(&key) {
+        return known.clone();
+    }
     let mut tracer = Tracer::new(repo, directory);
     match language {
         Language::Shell(dialect) => tracer.script(source, vars, None, dialect, 0),
         Language::Code => tracer.code(source, None, 0),
     }
+    // Of each agent, the use with the most shell access is the one that counts.
+    let mut agents: Vec<AgentUse> = Vec::new();
+    for agent in std::mem::take(&mut tracer.out.agents) {
+        match agents.iter_mut().find(|known| known.name == agent.name) {
+            Some(known) if known.shell < agent.shell => *known = agent,
+            Some(_) => {}
+            None => agents.push(agent),
+        }
+    }
+    tracer.out.agents = agents;
+    repo.followed.borrow_mut().insert(key, tracer.out.clone());
     tracer.out
+}
+
+/// How much text some variables hold.
+fn size(vars: &Vars) -> usize {
+    vars.iter()
+        .map(|(name, values)| {
+            name.len() + values.iter().map(|value| value.len() + 8).sum::<usize>()
+        })
+        .sum()
 }
 
 /// Follows a file of the repository, such as a JavaScript action's entry point.
@@ -173,11 +256,11 @@ pub fn agent_in(script: &str) -> Option<AgentUse> {
 
 /// The agents that single lines of `text` seem to start.
 #[must_use]
-pub fn agents_in_lines(text: &str) -> Vec<AgentUse> {
+pub fn agents_in_lines(repo: &Repo, text: &str) -> Vec<AgentUse> {
     let everything = [text.to_owned()];
-    unexplained_agents(text)
+    unexplained_agents(repo, text)
         .into_iter()
-        .map(|(cli, args)| agents::agent_use(cli, &args, &everything, None))
+        .map(|line| agents::agent_use(line.cli, &line.args, &everything, None))
         .collect()
 }
 
@@ -713,7 +796,7 @@ impl<'a> Tracer<'a> {
                 format!("it ends inside {open}, so commands in it may have been taken for text"),
             ));
         }
-        for (cli, args) in unexplained_agents(source) {
+        for Line { cli, args, output } in unexplained_agents(self.repo, source) {
             let known = self.out.agents[before..]
                 .iter()
                 .filter(|agent| agent.name == cli.name)
@@ -723,7 +806,16 @@ impl<'a> Tracer<'a> {
             // what stands anywhere in the script counts.
             let elsewhere = [source.to_owned()];
             let elsewhere = if known.is_some() { &[][..] } else { &elsewhere };
-            let agent = agents::agent_use(cli, &args, elsewhere, file);
+            let mut agent = agents::agent_use(cli, &args, elsewhere, file);
+            if let Some((files, end)) = output {
+                agent.file = Some(agents::WRITTEN.to_owned());
+                self.repo.spend(files.len() * (source.len() - end));
+                // What comes after a script that another one runs is not known here.
+                if depth == 0 && !may_run(&files, &source[end..]) {
+                    self.out.written.push((files, agent));
+                    continue;
+                }
+            }
             if known.is_none_or(|known| known < agent.shell) {
                 self.out.agents.push(agent);
             }
@@ -750,8 +842,12 @@ impl<'a> Tracer<'a> {
             self.skip(source, "nested too deeply to follow");
             return None;
         }
+        if !self.repo.spend(LOOKUP + source.len() + size(vars)) {
+            return None;
+        }
         let mut vars = vars.clone();
         let script = shell::read_as(source, &mut vars, dialect);
+        self.repo.spend(script.work());
         if script.cut_short {
             self.skip(file.unwrap_or(source), "too large to read all of it");
         }
@@ -762,6 +858,9 @@ impl<'a> Tracer<'a> {
             depth,
         };
         for command in &script.commands {
+            if self.repo.is_spent() {
+                break;
+            }
             self.command(command, &context);
         }
         script.open
@@ -780,12 +879,7 @@ impl<'a> Tracer<'a> {
         let Some(cli) = agents::started_by(words) else {
             return false;
         };
-        self.out.agents.push(agents::agent_use(
-            cli,
-            &words[1..],
-            &context.assigned,
-            context.file,
-        ));
+        self.start(cli, &words[1..], context);
         true
     }
 
@@ -917,12 +1011,7 @@ impl<'a> Tracer<'a> {
         context: &Context<'_>,
     ) {
         if let Some((cli, at)) = agents::started_within(words) {
-            self.out.agents.push(agents::agent_use(
-                cli,
-                &words[at + 1..],
-                &context.assigned,
-                context.file,
-            ));
+            self.start(cli, &words[at + 1..], context);
             return;
         }
         let takes_command = TAKES_COMMAND.contains(&program);
@@ -939,12 +1028,7 @@ impl<'a> Tracer<'a> {
                     if let Some((cli, 1)) =
                         agents::started_within(&[&[String::new()], &inner.words[..]].concat())
                     {
-                        self.out.agents.push(agents::agent_use(
-                            cli,
-                            &inner.words[1..],
-                            &context.assigned,
-                            context.file,
-                        ));
+                        self.start(cli, &inner.words[1..], context);
                     }
                 }
             }
@@ -1139,6 +1223,9 @@ impl<'a> Tracer<'a> {
     /// Searches a program for agents, and follows the repository's files that it names: what it
     /// imports, and the scripts it starts. `file` is where the program is.
     fn code(&mut self, text: &str, file: Option<&str>, depth: usize) {
+        if !self.repo.spend(LOOKUP + 4 * text.len()) {
+            return;
+        }
         self.out.agents.extend(agents::in_code(text, file));
         if self.repo.root.is_none() {
             return;
@@ -1201,7 +1288,7 @@ impl<'a> Tracer<'a> {
     }
 
     /// Finds a file from any directory the script may be in. Returns its path and text.
-    fn find(&self, path: &str) -> Result<(String, String), Unread> {
+    fn find(&self, path: &str) -> Result<(String, Rc<str>), Unread> {
         let mut problem = Unread::Missing;
         // `"$(dirname "$0")/b.sh"` and `"$HERE/b.sh"` mostly name a file next to the script.
         let (path, beside) = match unknown_directory(path) {
@@ -1274,11 +1361,32 @@ impl<'a> Tracer<'a> {
             }
             Language::Code => self.code(&text, Some(&path), depth),
         }
-        self.out.files.push((path, text));
+        self.keep(&text);
+    }
+
+    /// Remembers what the analysis needs to know about a script.
+    fn keep(&mut self, text: &str) {
+        self.repo.spend(text.len());
+        self.out
+            .variables
+            .extend(variables(text).map(ToOwned::to_owned));
+        self.out.keeps |= reach::keeps(text);
+        self.out.posts |= reach::posts(text);
+    }
+
+    /// Adds an agent that a command starts.
+    fn start(&mut self, cli: &agents::Cli, args: &[String], context: &Context<'_>) {
+        self.repo
+            .spend(context.assigned.iter().map(String::len).sum());
+        let agent = agents::agent_use(cli, args, &context.assigned, context.file);
+        self.out.agents.push(agent);
     }
 
     /// Whether to follow something, once.
     fn enter(&mut self, key: &str) -> bool {
+        if !self.repo.spend(LOOKUP + key.len()) {
+            return false;
+        }
         if self.visited.len() >= MAX_FILES {
             self.skip(key, "this step runs too many scripts to follow them all");
             return false;
@@ -1362,11 +1470,17 @@ impl<'a> Tracer<'a> {
         }
         let mut found = false;
         for package in packages {
+            if self.repo.is_spent() {
+                return;
+            }
             let Some(scripts) = self
                 .repo
                 .read(&package)
                 .ok()
-                .and_then(|text| crate::config::parse_json(&text).ok())
+                .and_then(|text| {
+                    self.repo.spend(2 * text.len());
+                    crate::config::parse_json(&text).ok()
+                })
                 .map(|document: Value| document["scripts"].clone())
             else {
                 continue;
@@ -1392,7 +1506,7 @@ impl<'a> Tracer<'a> {
                     }
                 }
                 self.shell_beside(&package, &line, context.vars, context.depth + 1);
-                self.out.files.push((package.clone(), body.to_owned()));
+                self.keep(body);
             }
             if !everywhere {
                 break;
@@ -1480,6 +1594,7 @@ impl<'a> Tracer<'a> {
             self.skip(&command, "its recipes are not in this repository");
             return;
         };
+        self.repo.spend(2 * text.len() + size(&vars));
         let (recipes, first) = parse_recipes(&text, just, &mut vars);
         // `just recipe a b` passes arguments; `make a b` names two targets.
         let mut arguments = Vec::new();
@@ -1490,6 +1605,9 @@ impl<'a> Tracer<'a> {
             targets.extend(first);
         }
         while let Some(target) = targets.pop() {
+            if !self.repo.spend(LOOKUP + target.len() + size(&vars)) {
+                return;
+            }
             let Some(recipe) = recipes.get(&target) else {
                 self.skip(
                     &format!("{program} {target}"),
@@ -1537,7 +1655,7 @@ impl<'a> Tracer<'a> {
             } else {
                 self.shell_beside(&path, &recipe.body, &vars, context.depth + 1);
             }
-            self.out.files.push((path.clone(), recipe.body.clone()));
+            self.keep(&recipe.body);
         }
     }
 }
@@ -1547,106 +1665,225 @@ static HERE_DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<<-?\s*\\?["']?([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid pattern")
 });
 
+/// Matches the uses of variables: `$NAME`, `${NAME`, `$env:NAME`, `%NAME%`, `env.NAME`, and the
+/// quoted names that programs look up.
 #[allow(clippy::expect_used)]
-static OUTPUT_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#">\s*["']?([^\s"'<>|&;$]+)"#).expect("valid pattern"));
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:\benv\.|\$env:|\$\{?|%)([A-Za-z_][A-Za-z0-9_]*)|["']([A-Za-z_][A-Za-z0-9_]*)["']"#,
+    )
+    .expect("valid pattern")
+});
 
-/// The agents that single lines of a script seem to start, each with the arguments from all of its
-/// lines. Each line is read
-/// on its own, so that no mistake about the lines before it can hide one. Lines that certainly
-/// hold an agent's name as text are left out: comments, `echo`, and documents that `cat` prints.
-fn unexplained_agents(source: &str) -> Vec<(&'static agents::Cli, Vec<String>)> {
-    let mut found: Vec<(&'static agents::Cli, Vec<String>)> = Vec::new();
-    if !source
-        .lines()
-        .any(|line| agents::in_line(line).next().is_some())
-    {
+/// The variables that `text` may use.
+pub fn variables(text: &str) -> impl Iterator<Item = &str> {
+    VARIABLE
+        .captures_iter(text)
+        .filter_map(|hit| hit.get(1).or(hit.get(2)))
+        .map(|name| name.as_str())
+}
+
+/// An agent that single lines of a script seem to start.
+struct Line {
+    cli: &'static agents::Cli,
+    /// The arguments from all of its lines.
+    args: Vec<String>,
+    /// If the lines are text for files: which, and where in the script that text ends.
+    output: Option<(Vec<String>, usize)>,
+}
+
+impl Line {
+    /// Adds the agents that `line` seems to start to those `found`.
+    fn add(found: &mut Vec<Self>, line: &str, output: Option<&(Vec<String>, usize)>) {
+        for (cli, at) in agents::in_line(line) {
+            // Only its own arguments, not those of a command after it.
+            let script = shell::read(&line[at..], &mut Vars::new());
+            let own = script.commands.into_iter().next();
+            let own = own.map(|own| own.words).unwrap_or_default();
+            let args = own.into_iter().skip(1);
+            let known = found.iter_mut().find(|known| {
+                known.cli.name == cli.name && known.output.is_some() == output.is_some()
+            });
+            if let Some(known) = known {
+                known.args.extend(args);
+                if let (Some((files, _)), Some((more, _))) = (&mut known.output, output) {
+                    files.extend_from_slice(more);
+                }
+            } else {
+                found.push(Self {
+                    cli,
+                    args: args.collect(),
+                    output: output.cloned(),
+                });
+            }
+        }
+    }
+}
+
+/// The agents that single lines of a script seem to start. Each line is read on its own, so that
+/// no mistake about the lines before it can hide one. Lines that certainly hold an agent's name as
+/// text are left out: comments, `echo`, and documents that `cat` prints. Text for a file is not
+/// among those, since it may be a script.
+fn unexplained_agents(repo: &Repo, source: &str) -> Vec<Line> {
+    let mut found = Vec::new();
+    let names_agent = |line: &str| agents::in_line(line).next().is_some();
+    if !source.lines().any(names_agent) {
         return found;
     }
-    let mut document: Option<String> = None;
+    // Where `{ … } > file` and `for … done > file` may end.
+    let ends = source
+        .split_inclusive('\n')
+        .scan(0, |at, line| {
+            *at += line.len();
+            Some((*at, line.trim_start()))
+        })
+        .filter(|(_, line)| line.starts_with(['}', ')']) || line.starts_with("done"))
+        .collect::<Vec<_>>();
+    // The files that text goes to which ends at `at`, if any.
+    let output = |mut files: Vec<String>, at: usize| {
+        if files.is_empty()
+            && let Some((_, line)) = ends.get(ends.partition_point(|(end, _)| *end <= at))
+        {
+            repo.spend(line.len());
+            files = outputs(&shell::read(line, &mut Vars::new()));
+        }
+        (!files.is_empty()).then_some((files, at))
+    };
     let mut documents = 0;
     let mut rest = source;
-    while !rest.is_empty() {
+    while !rest.is_empty() && !repo.is_spent() {
         let from_here = rest;
         let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
         rest = after;
-        if let Some(end) = &document {
-            if line.trim() == end {
-                document = None;
-            }
-            continue;
-        }
         // Each one looks through the rest of the script, so a hostile one gets no more.
         documents += usize::from(line.contains("<<"));
         if documents < MAX_FILES
             && let Some(hit) = HERE_DOCUMENT.captures(line)
-            && rest.lines().any(|line| line.trim() == &hit[1])
-            && only_text(line, true)
-            // Unless the script uses the file that the document goes to.
-            && !runs_output(line, rest)
+            && repo.spend(rest.len() / 4)
+            && let Some((body, tail)) = document(rest, &hit[1])
+            && let Some(files) = only_text(line, true)
         {
-            document = Some(hit[1].to_owned());
+            if let Some(output) = output(files, source.len() - tail.len()) {
+                for line in body.lines().filter(|line| names_agent(line)) {
+                    if only_text(line, false).is_none() {
+                        Line::add(&mut found, line, Some(&output));
+                    }
+                }
+            }
+            rest = tail;
             continue;
         }
         // `echo "` and `git commit -m "` whose text goes on for some lines.
-        if documents < MAX_FILES && line.contains(['"', '\'']) && only_text(line, true) {
+        if documents < MAX_FILES && line.contains(['"', '\'']) && only_text(line, true).is_some() {
             let mut end = line.len();
             while documents < MAX_FILES
                 && end < from_here.len()
+                && repo.spend(end)
                 && shell::read(&from_here[..end], &mut Vars::new()).open == Some("a quote")
             {
                 documents += 1;
                 let next = &from_here[end + 1..];
                 end += 1 + next.find('\n').unwrap_or(next.len());
             }
-            if only_text(&from_here[..end], false) {
+            if let Some(files) = only_text(&from_here[..end], false) {
                 rest = from_here.get(end + 1..).unwrap_or_default();
+                if let Some(output) = output(files, source.len() - rest.len()) {
+                    for line in from_here[..end].lines() {
+                        Line::add(&mut found, line, Some(&output));
+                    }
+                }
                 continue;
             }
         }
-        let mut agents = agents::in_line(line).peekable();
-        if agents.peek().is_none() {
+        if !names_agent(line) {
             continue;
         }
-        if only_text(line, false) {
-            documents += usize::from(line.contains('>'));
-            // Past the limit nothing is certainly text.
-            if documents < MAX_FILES && !runs_output(line, rest) {
-                continue;
-            }
-        }
-        for (cli, at) in agents {
-            // Only its own arguments, not those of a command after it.
-            let script = shell::read(&line[at..], &mut Vars::new());
-            let own = script.commands.into_iter().next();
-            let args = own
-                .map(|own| own.words)
-                .unwrap_or_default()
-                .into_iter()
-                .skip(1);
-            match found.iter_mut().find(|(known, _)| known.name == cli.name) {
-                Some((_, known)) => known.extend(args),
-                None => found.push((cli, args.collect())),
+        match only_text(line, false) {
+            None => Line::add(&mut found, line, None),
+            Some(files) => {
+                if let Some(output) = output(files, source.len() - rest.len()) {
+                    Line::add(&mut found, line, Some(&output));
+                }
             }
         }
     }
     found
 }
 
-/// Whether `line` writes a file that the `rest` of the script names again and so may run.
-fn runs_output(line: &str, rest: &str) -> bool {
-    OUTPUT_FILE.captures(line).is_some_and(|file| {
-        !file[1].ends_with(".md") && !file[1].ends_with(".txt") && rest.contains(&file[1])
-    })
+/// The lines of a here-document up to `end`, and what comes after it.
+fn document<'t>(text: &'t str, end: &str) -> Option<(&'t str, &'t str)> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == end {
+            return Some((&text[..at], &text[at + line.len()..]));
+        }
+        at += line.len();
+    }
+    None
 }
 
-/// Whether some lines, read on their own, only run programs that take an agent's name as text.
-/// `open` allows a here-document that starts on it.
-fn only_text(line: &str, open: bool) -> bool {
+/// The files a script writes with `>`, `>>` and `tee`, without those that only hold output.
+fn outputs(script: &shell::Script) -> Vec<String> {
+    let mut files = Vec::new();
+    for command in &script.commands {
+        files.extend(command.outputs.iter().cloned());
+        let mut words = command.words.clone();
+        for _ in 0..8 {
+            match unwrap(&words) {
+                Some(inner) => words = inner,
+                None => break,
+            }
+        }
+        if words
+            .first()
+            .is_some_and(|word| agents::program_name(word) == "tee")
+        {
+            files.extend(words.drain(1..).filter(|word| !word.starts_with('-')));
+        }
+    }
+    files.retain(|file| {
+        !file.starts_with("/dev/")
+            && !file.chars().all(|c| c.is_ascii_digit() || c == '-')
+            && !["ENV", "OUTPUT", "PATH", "STEP_SUMMARY"]
+                .iter()
+                .any(|name| {
+                    file.trim_end_matches('}')
+                        .ends_with(&format!("GITHUB_{name}"))
+                })
+    });
+    files
+}
+
+/// Extensions of files that hold text or data. Others may be scripts, whatever they are called.
+const DOCUMENTS: &[&str] = &[
+    "md", "mdx", "rst", "txt", "log", "html", "csv", "json", "jsonl", "yml", "yaml", "toml", "xml",
+];
+
+/// Whether what comes later may run one of some `files`. If there is anything later, only a
+/// document that it names in no command that could run it is certain not to be run.
+pub fn may_run(files: &[String], later: &str) -> bool {
+    let runs = |line: &str| {
+        line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .any(|word| {
+                SHELLS.contains(&word)
+                    || [".", "source", "eval", "chmod", "cp", "mv"].contains(&word)
+            })
+    };
+    !later.trim().is_empty()
+        && files.iter().any(|file| {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            !extension(name).is_some_and(|extension| DOCUMENTS.contains(&extension))
+                || later.lines().any(|line| line.contains(name) && runs(line))
+        })
+}
+
+/// Whether some lines, read on their own, only run programs that take an agent's name as text. If
+/// so, these are the files that they write. `open` allows a here-document that starts on it.
+fn only_text(line: &str, open: bool) -> Option<Vec<String>> {
     let script = shell::read(line, &mut Vars::new());
     // What a variable holds may be run somewhere else.
     let stored = !script.assigned.is_empty() && script.commands.is_empty();
-    !stored
+    let text = !stored
         && (open || script.open.is_none())
         && script.commands.iter().all(|command| {
             let mut words = command.words.clone();
@@ -1662,7 +1899,8 @@ fn only_text(line: &str, open: bool) -> bool {
                     || ["git", "gh"].contains(&program)
                     || (agents::named(first).is_some() && agents::started_by(&words).is_none())
             })
-        })
+        });
+    text.then(|| outputs(&script))
 }
 
 /// What follows the directory in a path that starts with an unknown one: `b.sh` in `$HERE/b.sh`.

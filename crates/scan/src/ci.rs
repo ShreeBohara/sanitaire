@@ -3,9 +3,10 @@
 use std::{collections::BTreeSet, fmt::Write as _};
 
 use crate::{
-    agents::{AgentUse, Shell},
+    agents::{self, AgentUse, Shell},
+    follow::Repo,
     gate::{self, TemplateLabels},
-    report::{Finding, Hop, Location, Severity},
+    report::{Finding, Hop, Location, Note, Severity},
     workflow::{
         COMMENT_TRIGGERS, Job, PULL_REQUEST_CACHE_TRIGGERS, Position, Step, Trigger, Workflow,
         is_github_credential, is_model_secret,
@@ -99,6 +100,9 @@ fn token_hop(scope: &str) -> Hop {
     }
 }
 
+/// The work of a finding about two jobs.
+const PAIR: usize = 4096;
+
 fn authority_secrets(secrets: &BTreeSet<String>) -> Vec<String> {
     secrets
         .iter()
@@ -147,10 +151,16 @@ fn list(names: &[String]) -> String {
 }
 
 /// Applies every CI rule across all workflows (some paths cross workflow files). `labels` are the
-/// ones issue templates apply, which are no gate.
+/// ones issue templates apply, which are no gate. The work counts towards the limit of `repo`. The
+/// notes are about agents that someone with write access has to start.
 #[must_use]
-pub fn analyze(workflows: &[Workflow], labels: &TemplateLabels) -> Vec<Finding> {
+pub fn analyze(
+    workflows: &[Workflow],
+    labels: &TemplateLabels,
+    repo: &Repo,
+) -> (Vec<Finding>, Vec<Note>) {
     let mut findings = Vec::new();
+    let mut notes = Vec::new();
     let mut exposed = Vec::new();
     // A workflow that only runs when another calls it is analyzed as part of each caller, with
     // the caller's triggers.
@@ -197,18 +207,45 @@ pub fn analyze(workflows: &[Workflow], labels: &TemplateLabels) -> Vec<Finding> 
                             !PULL_REQUEST_CACHE_TRIGGERS.contains(&trigger.event.as_str())
                         }),
                     }),
-                    None => trusted_agent(workflow, job, step, &agent, &mut findings),
+                    None => {
+                        trusted_agent(workflow, job, step, &agent, &mut findings);
+                        notes.extend(maintainer_note(workflow, step, &agent, &untrusted));
+                    }
                 }
             }
             long_lived_publish_tokens(workflow, job, &mut findings);
         }
     }
     for agent in &exposed {
+        if !repo.spend(agent.job.work()) {
+            break;
+        }
         exposed_agent(agent, &mut findings);
-        cache_poisoning(agent, &workflows, &mut findings);
+        cache_poisoning(agent, &workflows, repo, &mut findings);
     }
-    agent_to_agent(&exposed, &workflows, labels, &mut findings);
-    findings
+    agent_to_agent(&exposed, &workflows, labels, repo, &mut findings);
+    (findings, notes)
+}
+
+/// Says that an agent runs here although nothing is wrong with who can start it, so that no
+/// findings do not read as no agents.
+fn maintainer_note(
+    workflow: &Workflow,
+    step: &Step,
+    agent: &AgentUse,
+    untrusted: &[&Trigger],
+) -> Option<Note> {
+    let events = untrusted.iter().map(|trigger| trigger.event.clone());
+    let events = Vec::from_iter(events.collect::<BTreeSet<_>>());
+    (!events.is_empty()).then(|| Note {
+        location: location(workflow, step.at),
+        message: format!(
+            "{} runs here when a maintainer asks for it ({}), and it may read text that outsiders \
+             wrote",
+            describe(agent),
+            list(&events)
+        ),
+    })
 }
 
 /// SAN102 and SAN203 for agents whose trigger is trusted.
@@ -261,6 +298,8 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
     let me = agent_hop(workflow, job, step, agent);
     let at = location(workflow, step.at);
     let shell = &agent.shell;
+    let written = agent.file.as_deref() == Some(agents::WRITTEN);
+    let sends = Workflow::sends_files(job, step, agent);
     let agent = describe(agent);
     let label_checked = conditions(job, step).any(|condition| condition.contains("label"));
     let mut why = String::new();
@@ -331,14 +370,23 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
         Shell::ReadOnly(_) | Shell::None => {}
     }
 
-    // Secrets the agent can reach: its own step's always, the whole job's once it can run code.
-    let reachable = if shell.runs_code() {
+    // Secrets the agent can reach: its own step's always, the whole job's once it can run code. A
+    // script that a step writes may run in any later one.
+    let reachable = if shell.runs_code() || written {
         workflow.job_secrets(job)
     } else {
         workflow.step_secrets(job, step)
     };
     let mut secrets = authority_secrets(&reachable);
     secrets.extend(Workflow::made_credentials(job, step));
+    // It can read files without a shell, so what earlier steps left there counts once it can also
+    // send something out.
+    let mut left = Vec::new();
+    if sends || shell.runs_code() {
+        left = authority_secrets(&Workflow::left_secrets(job, step));
+        left.retain(|name| !secrets.contains(name));
+        secrets.extend(left.iter().cloned());
+    }
     let permissions = workflow.permissions_of(job);
     let writes = permissions.writes();
     let unspecified = matches!(permissions, crate::workflow::Permissions::Unspecified);
@@ -357,6 +405,15 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
                     .to_owned(),
             );
         }
+        let read = if left.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " It can read files and send something out, and earlier steps may have left {} \
+                 in a file or in `$GITHUB_ENV`.",
+                list(&left)
+            )
+        };
         let high_impact = writes
             .iter()
             .any(|scope| HIGH_IMPACT_SCOPES.contains(&scope.as_str()));
@@ -369,7 +426,7 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
             Finding::new(
                 "SAN103",
                 format!(
-                    "{agent}, exposed to `{}`, can reach {}.",
+                    "{agent}, exposed to `{}`, can reach {}.{read}",
                     trigger.event,
                     parts.join(" and ")
                 ),
@@ -384,7 +441,12 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
 
 /// SAN105: an exposed agent that can run code can poison caches that a privileged job restores.
 /// Writing the cache takes code on the runner, so reading commands are not enough.
-fn cache_poisoning(exposed: &Exposed<'_>, workflows: &[&Workflow], findings: &mut Vec<Finding>) {
+fn cache_poisoning(
+    exposed: &Exposed<'_>,
+    workflows: &[&Workflow],
+    repo: &Repo,
+    findings: &mut Vec<Finding>,
+) {
     let Some(trigger) = exposed.cache_trigger else {
         return;
     };
@@ -403,6 +465,9 @@ fn cache_poisoning(exposed: &Exposed<'_>, workflows: &[&Workflow], findings: &mu
     };
     for victim_workflow in workflows {
         for victim in &victim_workflow.jobs {
+            if !repo.spend(PAIR + victim.work()) {
+                return;
+            }
             if !victim.steps.iter().any(Step::restores_cache) {
                 continue;
             }
@@ -494,10 +559,12 @@ fn agent_to_agent(
     exposed: &[Exposed<'_>],
     workflows: &[&Workflow],
     labels: &TemplateLabels,
+    repo: &Repo,
     findings: &mut Vec<Finding>,
 ) {
     let speakers = exposed
         .iter()
+        .take_while(|speaker| repo.spend(speaker.job.work()))
         .filter_map(|speaker| {
             let credentials = speaker
                 .workflow
@@ -531,6 +598,9 @@ fn agent_to_agent(
                 let Some((signal, trigger)) = trusted_signal(workflow, job, step, labels) else {
                     continue;
                 };
+                if !repo.spend(job.work()) {
+                    return;
+                }
                 let secrets = authority_secrets(&workflow.job_secrets(job));
                 let writes = workflow.permissions_of(job).writes();
                 if secrets.is_empty() && writes.is_empty() {
@@ -539,6 +609,9 @@ fn agent_to_agent(
                 for (speaker, account) in &speakers {
                     if std::ptr::eq(speaker.job, job) {
                         continue;
+                    }
+                    if !repo.spend(PAIR) {
+                        return;
                     }
                     let path = vec![
                         feed_hop(speaker.workflow, speaker.trigger),

@@ -23,6 +23,7 @@ pub mod ci;
 pub mod config;
 pub mod follow;
 pub mod gate;
+pub mod reach;
 pub mod report;
 pub mod sarif;
 pub mod secrets;
@@ -366,7 +367,7 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
         let (text, problem) = read(root, &path);
         let parsed = match problem {
             Some(message) => Err(message),
-            None => Workflow::parse(&name, text.trim_start_matches('\u{feff}')),
+            None => Workflow::read(&name, text.trim_start_matches('\u{feff}')),
         };
         match parsed {
             Ok(workflow) => workflows.push(workflow),
@@ -407,7 +408,16 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
         walk.fail(file.to_owned(), why);
     }
     let labels = template_labels(root, &walk.files, &mut collected.notes);
-    collected.findings.extend(ci::analyze(&workflows, &labels));
+    let (found, notes) = ci::analyze(&workflows, &labels, &repo);
+    collected.findings.extend(found);
+    collected.notes.extend(notes);
+    if repo.is_spent() {
+        walk.fail(
+            ".github/workflows".to_owned(),
+            "following everything that the workflows run takes more work than one scan does, so \
+             part of it was left out",
+        );
+    }
 
     let tracked = Tracked::new(root);
     for path in std::mem::take(&mut walk.files) {

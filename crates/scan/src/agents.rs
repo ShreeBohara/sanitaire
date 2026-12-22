@@ -435,7 +435,7 @@ static LINES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     ]
     .into_iter()
     .map(|(pattern, name)| {
-        let pattern = format!(r"(?:^|[\s;&|(])({pattern})");
+        let pattern = format!(r#"(?:^|[\s;&|("'`]|\\n)({pattern})"#);
         (
             Regex::new(&pattern).expect("agent patterns are valid"),
             name,
@@ -774,6 +774,9 @@ fn limits_tools(settings: &str) -> bool {
                 .any(|tool| tool == "run_shell_command" || tool == "ShellTool")
         })
 }
+
+/// Stands for the file of an agent that starts from a script the step writes itself.
+pub const WRITTEN: &str = "a script this step writes";
 
 /// An agent some step runs.
 #[derive(Debug, Clone, PartialEq, Eq)]

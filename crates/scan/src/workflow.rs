@@ -11,7 +11,7 @@ use regex::Regex;
 use crate::{
     agents::{self, AgentUse, Shell},
     follow::{self, Followed, Language, Repo},
-    gate,
+    gate, reach,
     shell::{Dialect, Vars},
     yaml::{self, Node},
 };
@@ -252,6 +252,44 @@ impl Step {
         Some((name.to_owned(), inputs.collect()))
     }
 
+    /// Whether the step may leave the secrets it gets on the runner. Of an action that is not known
+    /// to only use them, it is assumed.
+    fn leaves_secrets(&self) -> bool {
+        let Some(uses) = self.uses.as_deref().map(str::to_ascii_lowercase) else {
+            let names = self
+                .env
+                .iter()
+                .filter(|pair| pair.value.contains("${{"))
+                .map(|pair| pair.key.as_str())
+                .collect::<Vec<_>>();
+            let run = self.run.as_deref().unwrap_or_default();
+            return self.runs.keeps || reach::keeps_one_of(run, &names);
+        };
+        let input = |name: &str| self.with.iter().find(|pair| pair.key == name);
+        if uses.starts_with("actions/checkout@") {
+            return input("persist-credentials").is_none_or(|pair| pair.value != "false");
+        }
+        ![
+            "app-token",
+            "slack",
+            "discord",
+            "notif",
+            "comment",
+            "-script",
+        ]
+        .iter()
+        .any(|word| uses.contains(word))
+    }
+
+    /// Whether the step makes something public, such as a comment.
+    fn posts(&self) -> bool {
+        self.uses
+            .as_deref()
+            .is_some_and(|uses| uses.contains("comment"))
+            || self.runs.posts
+            || self.texts().any(|(text, _)| reach::posts(text))
+    }
+
     /// The input that lets accounts without write access start an agent action that otherwise
     /// refuses them, if there is one.
     #[must_use]
@@ -259,29 +297,44 @@ impl Step {
         self.with
             .iter()
             .find(|pair| {
-                !pair.value.trim().is_empty()
-                    && ["allowed_non_write_users", "allowed_bots"]
-                        .iter()
-                        .any(|name| pair.key.eq_ignore_ascii_case(name))
+                !["", "false"].contains(&pair.value.trim())
+                    && [
+                        "allowed_non_write_users",
+                        "allowed_bots",
+                        "allow-users",
+                        "allow-bots",
+                        "allow-bot-users",
+                    ]
+                    .iter()
+                    .any(|name| pair.key.eq_ignore_ascii_case(name))
             })
             .map(|pair| pair.key.as_str())
     }
 
-    /// Whether the step is Anthropic's action, which checks that whoever caused `event` can write
-    /// to the repository (`docs/security.md` there). A copy of it may not, and neither does the
-    /// base action. `workflow_run` is left out because older versions do not check it.
+    /// Whether the step is an action that checks that whoever caused `event` can write to the
+    /// repository, before it starts its agent. A copy of one may not, and neither does Anthropic's
+    /// base action.
+    ///
+    /// - Anthropic's: `docs/security.md` there. Older versions do not check `workflow_run`.
+    /// - Codex: `action.yml` there runs `check-write-access` on every event, for `GITHUB_ACTOR`.
+    ///   Who that is on `workflow_run` is not documented well enough to count on.
+    /// - OpenCode: `assertPermissions` in `github.ts` there, for these events only, not for scheduled
+    ///   and manual runs. The check exists only in version 1. The action installs the newest
+    ///   version, and version 2 has no GitHub command that was found.
     #[must_use]
     pub fn checks_access(&self, event: &str) -> bool {
-        self.uses_action(&["anthropics/claude-code-action"])
-            && matches!(
-                event,
-                "issues"
-                    | "issue_comment"
-                    | "pull_request_target"
-                    | "pull_request_review"
-                    | "pull_request_review_comment"
-            )
-            && self.runs.agents.is_empty()
+        const CLAUDE: &str = "anthropics/claude-code-action";
+        const CODEX: &str = "openai/codex-action";
+        const OPENCODE: [&str; 2] = ["anomalyco/opencode/github", "sst/opencode/github"];
+        let checked = match event {
+            "issues" | "issue_comment" | "pull_request_review_comment" => {
+                self.uses_action(&[CLAUDE, CODEX, OPENCODE[0], OPENCODE[1]])
+            }
+            "pull_request_target" | "pull_request_review" => self.uses_action(&[CLAUDE, CODEX]),
+            "discussion" | "discussion_comment" => self.uses_action(&[CODEX]),
+            _ => false,
+        };
+        checked && self.runs.agents.is_empty()
     }
 
     /// An action this scanner has no name for, but which takes a prompt and a model provider's
@@ -370,6 +423,9 @@ pub struct Job {
     pub env: Vec<Pair>,
     /// `if:`, after those of the calls that lead to it.
     pub conditions: Vec<String>,
+    /// `needs:`, the jobs that have to succeed for this one to start. There are none if its `if:`
+    /// asks how they ended, since it then starts whatever became of them.
+    pub needs: Vec<String>,
     /// Steps, in order. Those of the local actions a step uses come right after it.
     pub steps: Vec<Step>,
     /// `uses:` for a call to a reusable workflow.
@@ -461,6 +517,18 @@ fn run_default(node: &Node, key: &str) -> Option<String> {
 }
 
 /// The values each `matrix` key can take, those under `include` too.
+fn needs(job: &Node) -> Vec<String> {
+    let condition = text(job, "if").unwrap_or_default().to_ascii_lowercase();
+    let condition = condition.split_whitespace().collect::<String>();
+    let asks = ["always(", "failure(", "cancelled("]
+        .iter()
+        .any(|status| condition.contains(status));
+    match job.get("needs") {
+        Some(needs) if !asks => needs.text().map_or_else(|| list(needs), |need| vec![need]),
+        _ => Vec::new(),
+    }
+}
+
 fn matrix(job: &Node) -> Vec<(String, Vec<String>)> {
     let Some(matrix) = job.get("strategy").and_then(|node| node.get("matrix")) else {
         return Vec::new();
@@ -709,6 +777,10 @@ impl Step {
             .or(directory)
             .unwrap_or_default()
             .replace("${{ github.workspace }}", ".");
+        // Each combination of the matrix goes through all of its keys.
+        if !repo.spend(matrix.len() * (64 + source.len() / 16)) {
+            return;
+        }
         let entry = |pair: &Pair| (pair.key.clone(), vec![pair.value.clone()]);
         let mut vars: Vars = env.map(entry).chain(self.env.iter().map(entry)).collect();
         for name in ["GITHUB_WORKSPACE", "github.workspace"] {
@@ -753,7 +825,7 @@ impl Step {
                 .merge(follow::follow(repo, &source, language, &vars, &directory));
         }
         if handed_over {
-            self.runs.merge(self.agents_in_inputs());
+            self.runs.merge(self.agents_in_inputs(repo));
             // The action decides what language its input is in, so this need not be a shell script.
             for (_, why) in std::mem::take(&mut self.runs.unread) {
                 self.runs.merge(follow::follow(
@@ -782,13 +854,15 @@ impl Step {
     }
 
     /// Agents that single lines of the other inputs seem to start. Text for people is left out.
-    fn agents_in_inputs(&self) -> Followed {
+    fn agents_in_inputs(&self, repo: &Repo) -> Followed {
         let mut found = Followed::default();
         for pair in &self.with {
             let words = key_words(&pair.key);
             if !holds_command(&pair.key) && !words.iter().any(|word| PROSE.contains(&word.as_str()))
             {
-                found.agents.extend(follow::agents_in_lines(&pair.value));
+                found
+                    .agents
+                    .extend(follow::agents_in_lines(repo, &pair.value));
             }
         }
         found
@@ -894,7 +968,7 @@ fn include_step(
     let source = ["action.yml", "action.yaml"]
         .iter()
         .find_map(|name| repo.read(&format!("{path}/{name}")).ok());
-    if !budget.take(source.as_ref().map_or(0, String::len)) {
+    if !budget.take(source.as_ref().map_or(0, |source| source.len())) {
         skip("it includes too much to read all of it");
         out.push(step);
         return;
@@ -980,12 +1054,52 @@ fn include_step(
     }
 }
 
+impl Job {
+    /// Counts the agents in scripts that one step writes and a later one may run.
+    fn start_written(&mut self, repo: &Repo) {
+        for at in 0..self.steps.len() {
+            let written = std::mem::take(&mut self.steps[at].runs.written);
+            for (files, agent) in written {
+                let started = self.steps[at + 1..].iter().any(|step| {
+                    let texts = step.texts().map(|(text, _)| text);
+                    let texts = texts.chain(step.uses.as_deref()).collect::<Vec<_>>();
+                    let text = texts.join("\n");
+                    repo.spend(files.len() * (64 + text.len()));
+                    !step.uses_action(&["actions/upload-artifact"])
+                        && follow::may_run(&files, &text)
+                });
+                if started {
+                    self.steps[at].runs.agents.push(agent);
+                }
+            }
+        }
+    }
+
+    /// About how much work it is to look for its secrets, in units of [`Repo::spend`].
+    #[must_use]
+    pub fn work(&self) -> usize {
+        let texts = self.steps.iter().flat_map(Step::texts);
+        let size = texts.map(|(text, _)| text.len()).sum::<usize>();
+        (64 + size / 32) * (32 + self.steps.len())
+    }
+}
+
 impl Workflow {
-    /// Parses a workflow file.
+    /// Parses a workflow file, and works out what its own text starts.
     ///
     /// # Errors
     /// Returns a message if the file is not valid YAML or not a workflow.
     pub fn parse(path: &str, source: &str) -> Result<Self, String> {
+        let mut workflow = Self::read(path, source)?;
+        workflow.follow_steps(&Repo::default());
+        Ok(workflow)
+    }
+
+    /// Parses a workflow file. [`Workflow::follow`] works out what it starts.
+    ///
+    /// # Errors
+    /// Returns a message if the file is not valid YAML or not a workflow.
+    pub fn read(path: &str, source: &str) -> Result<Self, String> {
         let root = yaml::parse(source)?;
         let on = root
             .entries()
@@ -1035,6 +1149,7 @@ impl Workflow {
                                 .map(|_| Permissions::parse(job.get("permissions"))),
                             env: pairs(job.get("env")),
                             conditions: text(job, "if").into_iter().collect(),
+                            needs: needs(job),
                             uses: text(job, "uses"),
                             with: pairs(job.get("with")),
                             secrets: pairs(job.get("secrets")),
@@ -1052,7 +1167,7 @@ impl Workflow {
                     .collect()
             })
             .unwrap_or_default();
-        let mut workflow = Self {
+        Ok(Self {
             path: path.to_owned(),
             name: text(&root, "name"),
             triggers,
@@ -1069,9 +1184,7 @@ impl Workflow {
             size: source.len(),
             not_followed: Vec::new(),
             unread: BTreeSet::new(),
-        };
-        workflow.follow_steps(&Repo::default());
-        Ok(workflow)
+        })
     }
 
     /// Includes what the workflow calls in the repository: the jobs of its reusable workflows
@@ -1079,6 +1192,9 @@ impl Workflow {
     pub fn follow(&mut self, repo: &Repo, workflows: &BTreeMap<String, Self>) {
         self.not_followed.clear();
         self.unread.clear();
+        if repo.is_spent() {
+            return;
+        }
         let budget = Budget(Cell::new(MAX_INCLUDED));
         let mut jobs = Vec::new();
         for job in std::mem::take(&mut self.jobs) {
@@ -1101,6 +1217,8 @@ impl Workflow {
             job.steps = included;
         }
         self.jobs = jobs;
+        self.inherit_conditions(&budget);
+        repo.spend(8 * (MAX_INCLUDED - budget.0.get()));
         if budget.is_spent() {
             // Values that no longer fit stay as `${{ inputs.NAME }}`, which may hide a command.
             let start = Position { line: 1, column: 1 };
@@ -1172,6 +1290,12 @@ impl Workflow {
                 let mut inner = inner.clone();
                 inner.id = format!("{} › {} › {}", job.id, called.path, inner.id);
                 inner.at = job.at;
+                // It also waits for what its caller waits for.
+                let siblings = inner.needs.iter();
+                inner.needs = siblings
+                    .map(|need| format!("{} › {} › {need}", job.id, called.path))
+                    .chain(job.needs.iter().cloned())
+                    .collect();
                 inner.permissions = inner.permissions.or_else(|| match called.permissions {
                     Permissions::Unspecified => job.permissions.clone(),
                     ref own => Some(own.clone()),
@@ -1217,6 +1341,31 @@ impl Workflow {
         }
     }
 
+    /// Adds to each job the conditions of the jobs it needs: where one does not hold, that job is
+    /// skipped, and so is this one.
+    fn inherit_conditions(&mut self, budget: &Budget) {
+        let own = self
+            .jobs
+            .iter()
+            .map(|job| (job.id.clone(), (job.needs.clone(), job.conditions.clone())))
+            .collect::<BTreeMap<_, _>>();
+        for job in &mut self.jobs {
+            let mut seen = BTreeSet::new();
+            let mut waiting = job.needs.iter().collect::<Vec<_>>();
+            while let Some(need) = waiting.pop() {
+                let Some((needs, conditions)) = own.get(need).filter(|_| seen.insert(need)) else {
+                    continue;
+                };
+                // Without them the job only counts as easier to start.
+                if !budget.take(size(&[], conditions) + 64 * needs.len() + 64) {
+                    return;
+                }
+                job.conditions.extend(conditions.iter().cloned());
+                waiting.extend(needs);
+            }
+        }
+    }
+
     /// Works out what every step's `run:` starts.
     fn follow_steps(&mut self, repo: &Repo) {
         let workflow_env = self.env.clone();
@@ -1224,6 +1373,9 @@ impl Workflow {
             let shell = job.shell.clone().or_else(|| self.shell.clone());
             let directory = job.directory.clone().or_else(|| self.directory.clone());
             for step in &mut job.steps {
+                if repo.is_spent() {
+                    return;
+                }
                 step.follow(
                     repo,
                     workflow_env.iter().chain(&job.env),
@@ -1252,6 +1404,7 @@ impl Workflow {
                     self.not_followed.push((step.at, problem.clone()));
                 }
             }
+            job.start_written(repo);
         }
         self.not_followed.sort();
         self.not_followed.dedup();
@@ -1342,6 +1495,54 @@ impl Workflow {
         found
     }
 
+    /// Secrets that the steps before `step` may have left in a file or in `$GITHUB_ENV`, where
+    /// anything that reads files on the runner finds them.
+    #[must_use]
+    pub fn left_secrets(job: &Job, step: &Step) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for earlier in job
+            .steps
+            .iter()
+            .take_while(|other| !std::ptr::eq(*other, step))
+        {
+            if earlier.leaves_secrets() {
+                for (text, _) in earlier.texts() {
+                    found.extend(secrets_in(text));
+                }
+                found.extend(Self::made_credentials(job, earlier));
+            }
+        }
+        found
+    }
+
+    /// Whether the agent that `step` starts can read a file and send it out: with a tool of its
+    /// own, or because its answer becomes a comment.
+    #[must_use]
+    pub fn sends_files(job: &Job, step: &Step, agent: &AgentUse) -> bool {
+        // GitHub Models only answers a prompt.
+        if agent.name == "GitHub Models" {
+            return false;
+        }
+        // Without a prompt, Anthropic's action answers in a comment.
+        let answers = step.uses_action(&["anthropics/claude-code-action"])
+            && !step.with.iter().any(|pair| pair.key == "prompt");
+        answers
+            || step.runs.posts
+            || step
+                .with
+                .iter()
+                .filter(|pair| !pair.key.to_ascii_lowercase().contains("disallowed"))
+                .map(|pair| pair.value.as_str())
+                .chain(step.run.as_deref())
+                .any(reach::sends)
+            || job
+                .steps
+                .iter()
+                .skip_while(|other| !std::ptr::eq(*other, step))
+                .skip(1)
+                .any(Step::posts)
+    }
+
     /// Environment variable names (workflow, job or step level) whose values carry untrusted text.
     #[must_use]
     pub fn tainted_env(&self, job: &Job, step: &Step) -> BTreeMap<String, String> {
@@ -1375,23 +1576,16 @@ impl Workflow {
             }
         }
         let tainted = self.tainted_env(job, step);
-        let uses_variable = |name: &str| {
-            let mentions = |text: &str| {
-                text.contains(&format!("env.{name}"))
-                    || text.contains(&format!("${name}"))
-                    || text.contains(&format!("${{{name}}}"))
-            };
-            step.with.iter().any(|pair| mentions(&pair.value))
-                || step.run.as_deref().is_some_and(mentions)
-                || step.runs.files.iter().any(|(_, text)| {
-                    // A script may also read `os.environ["NAME"]` or `process.env.NAME`.
-                    mentions(text)
-                        || text.contains(&format!("\"{name}\""))
-                        || text.contains(&format!("'{name}'"))
-                })
-        };
+        let used = step
+            .with
+            .iter()
+            .map(|pair| pair.value.as_str())
+            .chain(step.run.as_deref())
+            .flat_map(follow::variables)
+            .chain(step.runs.variables.iter().map(String::as_str))
+            .collect::<BTreeSet<_>>();
         for (name, context) in tainted {
-            if uses_variable(&name) {
+            if used.contains(name.as_str()) {
                 let position = step
                     .env
                     .iter()

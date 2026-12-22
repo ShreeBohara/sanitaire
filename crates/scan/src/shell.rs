@@ -45,6 +45,8 @@ pub struct Command {
     pub stdin: Option<String>,
     /// The file its standard input is read from (`< file`).
     pub stdin_file: Option<String>,
+    /// The files its output is written to (`> file`, `>> file`).
+    pub outputs: Vec<String>,
 }
 
 /// What a script holds.
@@ -68,6 +70,15 @@ pub struct Script {
     looked: usize,
 }
 
+impl Script {
+    /// About how much work it was to read, beyond the length of its source, in units of
+    /// [`crate::follow::Repo::spend`].
+    #[must_use]
+    pub fn work(&self) -> usize {
+        self.expanded + self.looked / 4 + self.copied / 64 + self.commands.len() * 64
+    }
+}
+
 /// Adds `size` to `used` if it stays within `limit`. Once something did not fit, nothing does, so
 /// that a script cannot make the check itself expensive.
 fn charge(used: &mut usize, size: impl FnOnce() -> usize, limit: usize) -> bool {
@@ -85,7 +96,7 @@ fn weight(items: &[String]) -> usize {
 }
 
 /// The language a script is written in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dialect {
     /// `sh`, `bash` and their like.
     Posix,
@@ -239,7 +250,7 @@ fn is_name(name: &str) -> bool {
 enum Redirect {
     None,
     /// An output file: not an argument.
-    Drop,
+    Output,
     Input,
     HereString,
     HereDocument {
@@ -949,9 +960,9 @@ impl<'a> Reader<'a> {
         } else if self.peek(0) == Some('<') {
             (Redirect::Input, 1)
         } else if self.starts_with(">>") || self.starts_with(">&") || self.starts_with(">|") {
-            (Redirect::Drop, 2)
+            (Redirect::Output, 2)
         } else {
-            (Redirect::Drop, 1)
+            (Redirect::Output, 1)
         };
         self.redirect = redirect;
         self.at += length;
@@ -1020,7 +1031,7 @@ impl<'a> Reader<'a> {
                 self.command.words.clear();
             }
             Redirect::None => self.command.words.push(word),
-            Redirect::Drop => {}
+            Redirect::Output => self.command.outputs.push(word),
             Redirect::Input => self.command.stdin_file = Some(word),
             Redirect::HereString => self.command.stdin = Some(word),
             Redirect::HereDocument { strip_tabs } => self.pending.push((word, strip_tabs)),
@@ -1051,7 +1062,11 @@ impl<'a> Reader<'a> {
         let command = std::mem::take(&mut self.command);
         // A line break or `(` right after a pipe does not end it.
         self.command.piped = pipes || (command.words.is_empty() && command.piped);
-        if command.words.is_empty() && command.stdin.is_none() && command.stdin_file.is_none() {
+        if command.words.is_empty()
+            && command.stdin.is_none()
+            && command.stdin_file.is_none()
+            && command.outputs.is_empty()
+        {
             return;
         }
         let keywords = command

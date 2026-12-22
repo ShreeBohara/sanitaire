@@ -1024,23 +1024,23 @@ fn an_action_that_lets_its_agent_run_commands_says_so() {
         ),
         (
             "openai/codex-action@v1",
-            "prompt: hi",
+            "allow-users: '*'\nprompt: hi",
             Some(Severity::Medium),
         ),
         (
             "openai/codex-action@v1",
-            "prompt: hi\nsandbox: read-only",
+            "allow-users: '*'\nprompt: hi\nsandbox: read-only",
             None,
         ),
         (
             "openai/codex-action@v1",
-            "prompt: hi\ncodex-args: '[\"--sandbox\", \"read-only\"]'",
+            "allow-users: '*'\nprompt: hi\ncodex-args: '[\"--sandbox\", \"read-only\"]'",
             None,
         ),
         // Naming the sandbox is not enough.
         (
             "openai/codex-action@v1",
-            "prompt: hi\ncodex-args: --sandbox workspace-write",
+            "allow-users: '*'\nprompt: hi\ncodex-args: --sandbox workspace-write",
             Some(Severity::Medium),
         ),
         (
@@ -1052,8 +1052,55 @@ fn an_action_that_lets_its_agent_run_commands_says_so() {
     .iter()
     .enumerate()
     {
-        let report = with_workflow(&format!("default-{index}"), &issue_action(uses, with));
+        // OpenCode's action checks who opened an issue, but knows nothing of this event.
+        let workflow = issue_action(uses, with);
+        let workflow = if uses.contains("opencode") {
+            workflow.replace("issues:\n    types: [opened]", "pull_request_target:")
+        } else {
+            workflow
+        };
+        let report = with_workflow(&format!("default-{index}"), &workflow);
         assert_eq!(severity(&report, "SAN104"), *expected, "{uses} {with}");
+    }
+}
+
+#[test]
+fn an_action_that_checks_who_started_it_is_gated_until_that_is_turned_off() {
+    let on = |event: &str, uses: &str, with: &str| {
+        let workflow = issue_action(uses, with);
+        with_workflow(
+            "checks-access",
+            &workflow.replace("issues:\n    types: [opened]", event),
+        )
+    };
+    let codex = "openai/codex-action@v1";
+    let opencode = "anomalyco/opencode/github@latest";
+    for (event, uses, with) in [
+        ("issues:", codex, "prompt: hi"),
+        ("issues:", codex, "prompt: hi\nallow-bots: false"),
+        ("pull_request_target:", codex, "prompt: hi"),
+        ("issues:", opencode, "model: some/model"),
+        ("issue_comment:", opencode, "model: some/model"),
+    ] {
+        let report = on(event, uses, with);
+        assert_eq!(severity(&report, "SAN101"), None, "{event} {uses} {with}");
+        // It is quiet, but no all-clear.
+        assert!(
+            text::render(&report).contains("runs here when a maintainer asks for it"),
+            "{event} {uses} {with}"
+        );
+    }
+    for (event, uses, with) in [
+        ("issues:", codex, "prompt: hi\nallow-users: '*'"),
+        ("issues:", codex, "prompt: hi\nallow-users: someone"),
+        ("issues:", codex, "prompt: hi\nallow-bots: true"),
+        ("issues:", codex, "prompt: hi\nallow-bot-users: 'some[bot]'"),
+        ("issues:", "acme/codex-action@v1", "prompt: hi"),
+        ("workflow_run:", codex, "prompt: hi"),
+        ("discussion:", opencode, "model: some/model"),
+    ] {
+        let report = on(event, uses, with);
+        assert_ne!(severity(&report, "SAN101"), None, "{event} {uses} {with}");
     }
 }
 
