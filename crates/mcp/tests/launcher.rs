@@ -14,7 +14,10 @@ use std::time::Duration;
 use common::{Client, FakeSpawner, is_error, text};
 use sanitaire_broker::Broker;
 use sanitaire_guard::ops;
-use sanitaire_mcp::{Attribution, CredentialArg, Launcher, env};
+use sanitaire_mcp::{
+    Attribution, CredentialArg, Launcher, env,
+    proxy::{Policy, Verdict},
+};
 use serde_json::json;
 use support::Fixture;
 
@@ -294,4 +297,205 @@ fn an_idle_server_gives_up_the_old_sessions_credentials_after_clear() {
     assert!(second.starts_with("ghs_") && second != first);
     assert_eq!(fixture.github.live_tokens(), 1);
     client.close();
+}
+
+// ----- Renewal ----------------------------------------------------------------------------------
+
+/// Makes every credential one of an hour that expires in `left` milliseconds, as time passing would.
+fn expire_in(fixture: &Fixture, left: u64) {
+    let dir = fixture.env.state.join("broker/grants");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let mut grant: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let expires = sanitaire_guard::engine::now_ms() + left;
+        grant["expires_ms"] = json!(expires);
+        grant["issued_ms"] = json!(expires - 60 * 60_000);
+        // In one step: the launcher may be reading it.
+        let new = fixture.root.path().join("grant");
+        std::fs::write(&new, grant.to_string()).unwrap();
+        std::fs::rename(new, path).unwrap();
+    }
+}
+
+fn receipts(fixture: &Fixture) -> usize {
+    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, Iterator::count)
+}
+
+#[test]
+fn a_credential_about_to_expire_is_replaced_and_the_old_one_revoked() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    let first = token(&client.call("whoami"));
+    assert_eq!(token(&client.call("whoami")), first, "an hour is left");
+
+    expire_in(&fixture, 4 * 60_000);
+    let second = token(&client.call("whoami"));
+    assert!(second.starts_with("ghs_") && second != first, "{second}");
+    // The call goes first; the old credential right after it.
+    let third = token(&client.call("whoami"));
+    assert_eq!(third, second);
+    assert_eq!(fixture.github.live_tokens(), 1, "the old one was revoked");
+    assert_eq!(receipts(&fixture), 0, "housekeeping leaves no receipt");
+    client.close();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn a_credential_is_kept_until_it_expires_when_renewal_is_off() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let policy = launcher(&fixture, SESSION).renewing(false);
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    let first = token(&client.call("whoami"));
+    expire_in(&fixture, 60_000);
+    assert_eq!(token(&client.call("whoami")), first);
+    expire_in(&fixture, 0);
+    let refused = client.call("whoami");
+    assert!(is_error(&refused), "{refused}");
+    assert!(text(&refused).contains("--no-renew"), "{refused}");
+    client.close();
+}
+
+#[test]
+fn a_renewal_that_fails_leaves_the_old_credential_until_it_expires() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    let first = token(&client.call("whoami"));
+    // GitHub grants more than was asked for, so the broker hands nothing out.
+    fixture.github.state.lock().unwrap().grant_extra = true;
+    expire_in(&fixture, 4 * 60_000);
+    assert_eq!(token(&client.call("whoami")), first, "it still works");
+    expire_in(&fixture, 0);
+    let refused = client.call("whoami");
+    assert!(is_error(&refused), "{refused}");
+    assert!(
+        text(&refused).contains("have expired and could not be renewed"),
+        "{refused}"
+    );
+    client.close();
+}
+
+/// A call that never ends cannot keep the server on an expiring credential.
+#[test]
+fn a_call_in_flight_is_given_until_just_before_the_expiry() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(launcher(&fixture, SESSION), spawner);
+    client.handshake();
+    let first = token(&client.call("whoami"));
+    let hanging = client.request("tools/call", json!({ "name": "hang", "arguments": {} }));
+    while record.lock().unwrap().calls.len() < 2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    expire_in(&fixture, 4 * 60_000);
+    assert_eq!(
+        token(&client.call("whoami")),
+        first,
+        "with minutes left, a busy server is not restarted"
+    );
+    expire_in(&fixture, 12_000);
+    let id = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let seen = client.until(id);
+    assert_ne!(token(seen.last().unwrap()), first);
+    assert!(
+        seen.iter()
+            .any(|message| message["id"] == json!(hanging) && message["error"].is_object()),
+        "{seen:?}"
+    );
+    client.close();
+}
+
+#[test]
+fn a_server_that_exits_leaves_no_credential_behind() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    client.request("tools/call", json!({ "name": "exit", "arguments": {} }));
+    client.relay.take().unwrap().join().unwrap().unwrap();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// Exposes a subagent: the main agent, which holds the credentials, stays clean.
+fn expose_subagent(fixture: &Fixture) {
+    let agent = json!({ "agent_id": "c4d1", "agent_type": "Explore" });
+    fixture.hook(SESSION, "SubagentStart", &agent);
+    let mut read = json!({
+        "tool_name": "WebFetch",
+        "tool_input": { "url": "https://forum.example.net/t/4", "prompt": "summarize" },
+        "tool_use_id": "t-renewal",
+        "agent_id": "c4d1",
+        "agent_type": "Explore",
+    });
+    fixture.hook(SESSION, "PreToolUse", &read);
+    read["tool_response"] = json!({ "result": "ok" });
+    fixture.hook(SESSION, "PostToolUse", &read);
+}
+
+/// Between a renewal and the restart it leads to, the old server still runs with the old token.
+#[test]
+fn a_fence_during_a_renewal_revokes_the_replaced_credential_too() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    expire_in(&fixture, 4 * 60_000);
+    assert!(matches!(
+        policy.check(&json!({}), false),
+        Verdict::Restart(_)
+    ));
+    assert_eq!(fixture.github.live_tokens(), 2);
+    expose_subagent(&fixture);
+    policy.tick();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// The files of the session, without its lock.
+fn session_files(fixture: &Fixture) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    std::fs::read_dir(fixture.env.store().session_dir(SESSION))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file() && !path.ends_with("lock"))
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+}
+
+/// A renewal waits for the session's lock, and a hook that holds it may expose the session.
+#[test]
+fn a_renewal_that_fails_because_the_session_was_just_fenced_refuses_the_call() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    expire_in(&fixture, 4 * 60_000);
+    let clean = session_files(&fixture);
+    expose_subagent(&fixture);
+    let exposed = session_files(&fixture);
+    for (path, bytes) in clean {
+        std::fs::write(path, bytes).unwrap();
+    }
+    fixture.github.state.lock().unwrap().grant_extra = true;
+
+    let hook = fixture.env.store().lock(SESSION).unwrap();
+    let call = std::thread::spawn(move || policy.check(&json!({}), false));
+    std::thread::sleep(Duration::from_millis(500));
+    for (path, bytes) in exposed {
+        std::fs::write(path, bytes).unwrap();
+    }
+    drop(hook);
+    let verdict = call.join().unwrap();
+    assert!(
+        matches!(&verdict, Verdict::Refuse(why) if why.contains("a subagent")),
+        "{verdict:?}"
+    );
+    assert_eq!(fixture.github.live_tokens(), 0);
 }

@@ -9,9 +9,12 @@ mod support;
 
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
+use sanitaire_guard::ops;
+use sanitaire_schema::EventBody;
 use serde_json::{Value, json};
 use support::Fixture;
 
@@ -105,4 +108,101 @@ fn the_launcher_withholds_the_environment_and_delivers_the_credential() {
         0,
         "revoked when the client went away"
     );
+}
+
+// ----- Signals ----------------------------------------------------------------------------------
+
+/// A launcher whose server has been called once, and what keeps its input open.
+fn started(fixture: &Fixture) -> (Child, std::process::ChildStdin) {
+    fixture.start(SESSION);
+    fixture
+        .env
+        .store()
+        .record_claude_session(std::process::id(), SESSION)
+        .unwrap();
+    let script = fixture.root.path().join("server.sh");
+    std::fs::write(&script, SERVER).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sanitaire"))
+        .args(["mcp", "run", "--credential", "shop-push=GITHUB_TOKEN"])
+        .args(["--", "sh"])
+        .arg(&script)
+        .env_remove("CLAUDECODE")
+        .env("SANITAIRE_HOME", &fixture.env.state)
+        .env("HOME", &fixture.home)
+        .env("CLAUDE_PROJECT_DIR", &fixture.project)
+        .env("CLAUDE_CODE_SESSION_ID", SESSION)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } })
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(fixture.github.live_tokens(), 1, "{line}");
+    (child, stdin)
+}
+
+fn signal(child: &Child, name: &str) {
+    Command::new("kill")
+        .args([name, &child.id().to_string()])
+        .status()
+        .unwrap();
+}
+
+fn requested(fixture: &Fixture) -> bool {
+    ops::log(&fixture.env, SESSION)
+        .unwrap()
+        .iter()
+        .any(|entry| matches!(entry.event.body, EventBody::RevocationRequested { .. }))
+}
+
+#[test]
+fn a_signal_has_the_credential_revoked_before_the_launcher_leaves() {
+    for (name, code) in [("-INT", 130), ("-TERM", 143)] {
+        let fixture = Fixture::new();
+        let (mut child, _stdin) = started(&fixture);
+        signal(&child, name);
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        assert_eq!(fixture.github.live_tokens(), 0, "{name}");
+    }
+}
+
+/// Claude Code's own timings (<https://code.claude.com/docs/en/mcp>): SIGINT, SIGTERM 100 ms later,
+/// SIGKILL 400 ms after that. GitHub takes longer than that to answer, so what counts is that the
+/// request is on record, and that another session's hook then carries it out.
+#[test]
+fn killed_at_claude_codes_timings_the_launcher_leaves_a_request_that_another_session_finishes() {
+    let fixture = Fixture::new();
+    let (mut child, _stdin) = started(&fixture);
+    // While this is held GitHub takes requests and answers none; what it was sent has no effect.
+    let mut silent = fixture.github.state.lock().unwrap();
+    silent.ignore_revoke = true;
+
+    let sent = Instant::now();
+    signal(&child, "-INT");
+    std::thread::sleep(Duration::from_millis(100).saturating_sub(sent.elapsed()));
+    signal(&child, "-TERM");
+    std::thread::sleep(Duration::from_millis(500).saturating_sub(sent.elapsed()));
+    signal(&child, "-KILL");
+    child.wait().unwrap();
+    drop(silent);
+    std::thread::sleep(Duration::from_millis(300));
+    fixture.github.state.lock().unwrap().ignore_revoke = false;
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert!(requested(&fixture), "the request outlives the launcher");
+
+    let later = "e2f4a6c8-1b3d-4f5a-8c7e-9d0b2a4c6e80";
+    fixture.start(later);
+    fixture.hook(later, "Stop", &json!({ "stop_hook_active": false }));
+    assert_eq!(fixture.github.live_tokens(), 0);
 }

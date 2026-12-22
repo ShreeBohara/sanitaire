@@ -45,6 +45,7 @@ fn fake_server(
     mut stdout: PipeWriter,
     env: Vec<(String, String)>,
     generation: usize,
+    version: String,
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
@@ -65,7 +66,7 @@ fn fake_server(
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": message["params"]["protocolVersion"],
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "fake", "version": generation.to_string() } } }));
+                    "serverInfo": { "name": "fake", "version": version } } }));
             }
             Some("tools/list") => send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "tools": [{ "name": "whoami", "inputSchema": { "type": "object" } }] } })),
@@ -77,6 +78,10 @@ fn fake_server(
                 record.lock().unwrap().calls.push(name.clone());
                 match name.as_str() {
                     "hang" => {}
+                    "slow" => {
+                        thread::sleep(Duration::from_millis(700));
+                        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
+                    }
                     "exit" => return 3,
                     _ => send(
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{
@@ -109,6 +114,10 @@ impl Handle for FakeHandle {
 #[derive(Clone, Default)]
 pub struct FakeSpawner {
     pub record: Arc<Mutex<Record>>,
+    /// The version every server gives, instead of its place among them.
+    pub version: Option<String>,
+    /// How many servers can be started, if not any number.
+    pub limit: Option<usize>,
 }
 
 impl Spawner for FakeSpawner {
@@ -117,12 +126,20 @@ impl Spawner for FakeSpawner {
         let (server_to_client, server_out) = io::pipe()?;
         let generation = {
             let mut record = self.record.lock().unwrap();
+            if self.limit == Some(record.environments.len()) {
+                return Err(io::Error::other("no more servers"));
+            }
             record.environments.push(env.to_vec());
             record.environments.len()
         };
         let (env, record) = (env.to_vec(), self.record.clone());
-        let thread =
-            thread::spawn(move || fake_server(server_in, server_out, env, generation, record));
+        let version = self
+            .version
+            .clone()
+            .unwrap_or_else(|| generation.to_string());
+        let thread = thread::spawn(move || {
+            fake_server(server_in, server_out, env, generation, version, record)
+        });
         Ok(Started {
             stdin: Box::new(client_to_server),
             stdout: Box::new(server_to_client),
@@ -138,6 +155,10 @@ pub struct Scripted {
     pub verdicts: VecDeque<Verdict>,
     /// How many ticks it was told about.
     pub ticks: Arc<std::sync::atomic::AtomicUsize>,
+    /// What it was told about each restart.
+    pub restarts: Arc<Mutex<Vec<Option<String>>>>,
+    /// How many times it was told that relaying ended.
+    pub finished: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Scripted {
@@ -146,6 +167,8 @@ impl Scripted {
             first,
             verdicts,
             ticks: Arc::default(),
+            restarts: Arc::default(),
+            finished: Arc::default(),
         }
     }
 }
@@ -155,12 +178,24 @@ impl Policy for Scripted {
         self.first.clone()
     }
 
-    fn check(&mut self, _message: &Value) -> Verdict {
+    fn check(&mut self, _message: &Value, _busy: bool) -> Verdict {
         self.verdicts.pop_front().unwrap_or(Verdict::Forward)
     }
 
     fn tick(&mut self) {
         self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn restarted(&mut self, changed: Option<&str>) {
+        self.restarts
+            .lock()
+            .unwrap()
+            .push(changed.map(str::to_owned));
+    }
+
+    fn finish(&mut self) {
+        self.finished
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

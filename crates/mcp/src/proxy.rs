@@ -10,9 +10,10 @@
 //! One event loop owns all state; reader threads only turn lines into events. A restart drains the
 //! calls in flight, stops the old server, starts a new one, and replays the client's `initialize`
 //! and `notifications/initialized` to it, swallowing the reply, so the client keeps talking to one
-//! server. Client messages that arrive meanwhile wait and keep their order. Every [`TICK`], by the
-//! clock rather than when traffic pauses, the policy is told, so it can act without a request: a
-//! chatty server or a client that only pings cannot starve it.
+//! server; the policy hears if the new server describes itself differently. Client messages that
+//! arrive meanwhile wait and keep their order. Every [`TICK`], by the clock rather than when
+//! traffic pauses, the policy is told, so it can act without a request: a chatty server, a client
+//! that only pings, or a long wait cannot starve it.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -75,6 +76,12 @@ pub trait Spawner {
     fn spawn(&mut self, env: &[(String, String)]) -> io::Result<Started>;
 }
 
+/// What a call that a restart cut off is told. It may have had its effect already.
+const CUT_OFF: &str = "sanitaire restarted the server to change its credentials before it answered. The request may or may not have completed: check before repeating it";
+
+/// How many verdicts one message may take: a wait, a restart, and what comes of them.
+const VERDICTS: usize = 6;
+
 /// What to do with a `tools/call`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -82,7 +89,9 @@ pub enum Verdict {
     Forward,
     /// Answer it with an error result carrying this text, and do not relay it.
     Refuse(String),
-    /// Restart the server with this environment, then relay it.
+    /// Hold it until no call is in flight, or this long, then ask again.
+    Wait(Duration),
+    /// Restart the server with this environment, then ask again.
     Restart(Vec<(String, String)>),
 }
 
@@ -91,11 +100,15 @@ pub trait Policy {
     /// The first server's environment, decided when the client's first message arrives. The
     /// client waits meanwhile.
     fn first_environment(&mut self) -> Vec<(String, String)>;
-    /// What to do with a client request or notification that is not [`PLUMBING`].
-    fn check(&mut self, message: &Value) -> Verdict;
+    /// What to do with a client request or notification that is not [`PLUMBING`]. `busy` is
+    /// whether the server still owes the client an answer.
+    fn check(&mut self, message: &Value, busy: bool) -> Verdict;
+    /// The server was restarted as [`Verdict::Restart`] asked, and the message that led to it dealt
+    /// with. `changed` says how the new server describes itself differently from the first.
+    fn restarted(&mut self, _changed: Option<&str>) {}
     /// Another [`TICK`] has passed.
     fn tick(&mut self) {}
-    /// The client has gone; the server is about to be stopped.
+    /// The client or the server has gone, or relaying failed.
     fn finish(&mut self) {}
 }
 
@@ -111,6 +124,12 @@ struct Server {
     handle: Box<dyn Handle>,
 }
 
+/// Why relaying ended.
+enum End {
+    ClientGone,
+    ServerExited,
+}
+
 struct Relay<'a> {
     events: Receiver<Event>,
     sender: Sender<Event>,
@@ -121,6 +140,33 @@ struct Relay<'a> {
     initialize: Option<Value>,
     initialized: bool,
     waiting: VecDeque<Event>,
+    last_tick: Instant,
+    client_gone: bool,
+    /// How the first server described itself.
+    described: Option<Value>,
+    /// The client's first `initialize`, whose answer describes the server.
+    describing: Option<String>,
+    /// Set by a restart until the policy has heard of it.
+    restarted: Option<Option<String>>,
+}
+
+/// What of an `initialize` result a client goes by for as long as it is connected.
+fn description(result: &Value) -> Value {
+    json!({
+        "name": result["serverInfo"]["name"],
+        "version": result["serverInfo"]["version"],
+        "capabilities": result["capabilities"],
+    })
+}
+
+/// How `new` differs from `old`, both from [`description`].
+fn difference(old: &Value, new: &Value) -> Option<String> {
+    let changes: Vec<String> = ["name", "version", "capabilities"]
+        .into_iter()
+        .filter(|field| old[*field] != new[*field])
+        .map(|field| format!("its {field} was {} and is now {}", old[field], new[field]))
+        .collect();
+    (!changes.is_empty()).then(|| changes.join("; "))
 }
 
 /// A JSON-RPC id as a key: its JSON text, so `1` and `"1"` stay apart.
@@ -171,43 +217,101 @@ pub fn relay(
         initialize: None,
         initialized: false,
         waiting: VecDeque::new(),
+        last_tick: Instant::now(),
+        client_gone: false,
+        described: None,
+        describing: None,
+        restarted: None,
     };
-    let mut last_tick = Instant::now();
-    loop {
-        if last_tick.elapsed() >= TICK {
-            policy.tick();
-            last_tick = Instant::now();
-        }
-        let event = match relay.waiting.pop_front() {
-            Some(event) => event,
-            None => match relay
-                .events
-                .recv_timeout(TICK.saturating_sub(last_tick.elapsed()))
-            {
-                Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Ok(0),
-            },
-        };
-        match event {
-            Event::Client(line) => relay.client(&line, spawner, policy)?,
-            Event::ClientClosed => {
-                policy.finish();
-                return Ok(relay.shutdown());
-            }
-            Event::ServerLine(generation, line) if generation == relay.generation => {
-                relay.server_line(&line)?;
-            }
-            Event::ServerClosed(generation) if generation == relay.generation => {
-                return Ok(relay.server_exited());
-            }
-            // Events from a server that was replaced.
-            Event::ServerLine(..) | Event::ServerClosed(_) => {}
+    let end = relay.run(spawner, policy);
+    // However it ended, what the server held need not outlive it.
+    policy.finish();
+    match end {
+        Ok(End::ServerExited) => Ok(relay.server_exited()),
+        Ok(End::ClientGone) => Ok(relay.shutdown()),
+        Err(error) => {
+            relay.shutdown();
+            Err(error)
         }
     }
 }
 
 impl Relay<'_> {
+    fn run(&mut self, spawner: &mut dyn Spawner, policy: &mut dyn Policy) -> io::Result<End> {
+        loop {
+            self.tick(policy);
+            let event = match self.waiting.pop_front() {
+                Some(event) => event,
+                None => match self
+                    .events
+                    .recv_timeout(TICK.saturating_sub(self.last_tick.elapsed()))
+                {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Ok(End::ClientGone),
+                },
+            };
+            match event {
+                Event::Client(line) => {
+                    let handled = self.client(&line, spawner, policy);
+                    if let Some(changed) = self.restarted.take() {
+                        policy.restarted(changed.as_deref());
+                    }
+                    handled?;
+                }
+                Event::ClientClosed => return Ok(End::ClientGone),
+                Event::ServerLine(generation, line) if generation == self.generation => {
+                    self.server_line(&line)?;
+                }
+                Event::ServerClosed(generation) if generation == self.generation => {
+                    return Ok(End::ServerExited);
+                }
+                // Events from a server that was replaced.
+                Event::ServerLine(..) | Event::ServerClosed(_) => {}
+            }
+        }
+    }
+
+    fn tick(&mut self, policy: &mut dyn Policy) {
+        if self.last_tick.elapsed() >= TICK {
+            policy.tick();
+            self.last_tick = Instant::now();
+        }
+    }
+
+    /// Relays the server's answers until no call is in flight, `limit` passes, or either side is
+    /// gone, holding what the client sends meanwhile.
+    fn settle(&mut self, limit: Duration, policy: &mut dyn Policy) -> io::Result<()> {
+        let deadline = Instant::now() + limit;
+        while !self.in_flight.is_empty() && !self.client_gone {
+            self.tick(policy);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self
+                .events
+                .recv_timeout(left.min(TICK.saturating_sub(self.last_tick.elapsed())))
+            {
+                Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
+                    self.server_line(&line)?;
+                }
+                Ok(event @ Event::ServerClosed(generation)) if generation == self.generation => {
+                    self.waiting.push_back(event);
+                    break;
+                }
+                Ok(Event::ClientClosed) => {
+                    self.waiting.push_back(Event::ClientClosed);
+                    self.client_gone = true;
+                }
+                Ok(event @ Event::Client(_)) => self.waiting.push_back(event),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+
     fn write_client(&mut self, line: &str) -> io::Result<()> {
         self.out.write_all(line.as_bytes())?;
         self.out.write_all(b"\n")?;
@@ -297,12 +401,16 @@ impl Relay<'_> {
                     "sanitaire: not a JSON-RPC request, notification or response",
                 );
             }
-            Some("initialize") => self.initialize = Some(message.clone()),
+            Some("initialize") => {
+                if self.described.is_none() {
+                    self.describing = id.map(key);
+                }
+                self.initialize = Some(message.clone());
+            }
             Some("notifications/initialized") => self.initialized = true,
             Some(plumbing) if PLUMBING.contains(&plumbing) => {}
-            Some(method) => match policy.check(&message) {
-                Verdict::Forward => {}
-                Verdict::Refuse(text) => {
+            Some(method) => {
+                if let Some(text) = self.judge(&message, spawner, policy)? {
                     let Some(id) = id else {
                         // A notification cannot be answered; it just does not arrive.
                         return Ok(());
@@ -325,8 +433,7 @@ impl Relay<'_> {
                     };
                     return self.write_client(&refusal.to_string());
                 }
-                Verdict::Restart(env) => self.restart(spawner, &env)?,
-            },
+            }
         }
         if method.is_some()
             && let Some(id) = id
@@ -335,6 +442,30 @@ impl Relay<'_> {
         }
         self.write_server(line);
         Ok(())
+    }
+
+    /// Does what the policy asks before `message` may pass; returns why it may not. A wait or a
+    /// restart takes time in which the session can change, so the policy is asked again after it.
+    fn judge(
+        &mut self,
+        message: &Value,
+        spawner: &mut dyn Spawner,
+        policy: &mut dyn Policy,
+    ) -> io::Result<Option<String>> {
+        for _ in 0..VERDICTS {
+            if self.client_gone {
+                return Ok(Some("sanitaire: the client has gone".to_owned()));
+            }
+            match policy.check(message, !self.in_flight.is_empty()) {
+                Verdict::Forward => return Ok(None),
+                Verdict::Refuse(text) => return Ok(Some(text)),
+                Verdict::Wait(limit) => self.settle(limit, policy)?,
+                Verdict::Restart(env) => self.restart(spawner, &env, policy)?,
+            }
+        }
+        Ok(Some(
+            "sanitaire: the server's credentials keep changing; try again".to_owned(),
+        ))
     }
 
     /// Answers a line that cannot be relayed with a JSON-RPC error that has no id.
@@ -352,29 +483,25 @@ impl Relay<'_> {
             && is_response(&message)
             && let Some(id) = message.get("id")
         {
-            self.in_flight.remove(&key(id));
+            let id = key(id);
+            if self.describing.as_ref() == Some(&id) {
+                self.describing = None;
+                self.described = message.get("result").map(description);
+            }
+            self.in_flight.remove(&id);
         }
         self.write_client(line)
     }
 
     /// Replaces the server with one started with `env`, replaying the client's handshake.
-    fn restart(&mut self, spawner: &mut dyn Spawner, env: &[(String, String)]) -> io::Result<()> {
-        // Let the old server finish what it was asked; hold the client's messages meanwhile.
-        let deadline = Instant::now() + DRAIN;
-        while !self.in_flight.is_empty() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
-                Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
-                    self.server_line(&line)?;
-                }
-                Ok(Event::ServerClosed(generation)) if generation == self.generation => break,
-                Ok(event @ (Event::Client(_) | Event::ClientClosed)) => {
-                    self.waiting.push_back(event);
-                }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
-            }
-        }
+    fn restart(
+        &mut self,
+        spawner: &mut dyn Spawner,
+        env: &[(String, String)],
+        policy: &mut dyn Policy,
+    ) -> io::Result<()> {
+        // Let the old server finish what it was asked.
+        self.settle(DRAIN, policy)?;
         if let Some(mut server) = self.server.take() {
             drop(server.stdin);
             server.handle.stop(Duration::ZERO);
@@ -387,12 +514,13 @@ impl Relay<'_> {
                 "id": id,
                 "error": {
                     "code": -32603,
-                    "message": "sanitaire restarted the server to change its credentials; retry the request",
+                    "message": CUT_OFF,
                 },
             });
             self.write_client(&error.to_string())?;
         }
         self.start(spawner, env)?;
+        self.restarted = Some(None);
         if let Some(mut initialize) = self.initialize.clone() {
             let replay = json!(format!("sanitaire-handshake-{}", self.generation));
             initialize["id"] = replay.clone();
@@ -402,9 +530,14 @@ impl Relay<'_> {
                 let left = deadline.saturating_duration_since(Instant::now());
                 match self.events.recv_timeout(left) {
                     Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
-                        let answered = serde_json::from_str::<Value>(&line)
-                            .is_ok_and(|message| is_response(&message) && message["id"] == replay);
-                        if answered {
+                        let answer = serde_json::from_str::<Value>(&line)
+                            .ok()
+                            .filter(|message| is_response(message) && message["id"] == replay);
+                        if let Some(answer) = answer {
+                            let new = answer.get("result").map(description);
+                            if let (Some(old), Some(new)) = (&self.described, &new) {
+                                self.restarted = Some(difference(old, new));
+                            }
                             break;
                         }
                         // Notifications and requests the new server sends while starting.

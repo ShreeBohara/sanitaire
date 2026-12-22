@@ -1,10 +1,13 @@
-//! The launcher's policy: which session the server works for, the credentials it is started with,
-//! and which calls reach it (ADR-0016).
+//! The launcher's policy: which session the server works for, the credentials it is started with
+//! and when it gets fresh ones, and which calls reach it (ADR-0016, ADR-0024).
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
 
-use sanitaire_broker::{Broker, IssueRequest};
-use sanitaire_guard::{Env, ops};
+use sanitaire_broker::{Broker, CascadeReport, IssueRequest, store::Grant};
+use sanitaire_guard::{Env, engine::now_ms, ops};
 use serde_json::Value;
 
 use crate::{env, proxy::Policy, proxy::Verdict};
@@ -15,6 +18,22 @@ pub const CONFIRM: Duration = Duration::from_secs(10);
 
 /// How long a revocation the launcher starts may take.
 const REVOKE_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long revoking a credential that was replaced may hold up the relay. Hooks finish the rest.
+const RETIRE_BUDGET: Duration = Duration::from_secs(2);
+
+/// A credential is renewed when no call is in flight and less than this is left of it, or a
+/// quarter of its life if that is less.
+const RENEW_BEFORE_MS: u64 = 5 * 60_000;
+
+/// With less than this left, or a quarter of its life, new calls wait for the ones in flight.
+const URGENT_MS: u64 = 60_000;
+
+/// How long before the expiry the calls in flight are given up on, or a twentieth of its life.
+const MARGIN_MS: u64 = 10_000;
+
+/// How long after a failed renewal the next is tried.
+const RENEW_RETRY_MS: u64 = 10_000;
 
 /// A credential to start the server with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,10 +133,126 @@ struct Held {
     fenced_out: bool,
 }
 
+/// Every credential the launcher was issued, so that whichever ends it, the client leaving or a
+/// signal, revokes them.
+pub struct Leaving {
+    broker: Option<Arc<Broker>>,
+    /// Held while they are revoked, so that this happens once.
+    grants: Mutex<Vec<String>>,
+    /// Held while credentials are issued.
+    issuing: Mutex<()>,
+}
+
+/// A lock whose holder panicked still guards usable data here.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Leaving {
+    fn new(broker: Option<Arc<Broker>>) -> Self {
+        Self {
+            broker,
+            grants: Mutex::new(Vec::new()),
+            issuing: Mutex::new(()),
+        }
+    }
+
+    /// Revokes every credential issued so far. The requests are on record before the first network
+    /// call, so if the launcher is killed meanwhile, the next hook of any session goes on.
+    fn revoke_all(&self) {
+        let mut grants = lock(&self.grants);
+        let Some(broker) = &self.broker else { return };
+        let live = unrevoked(broker, &grants);
+        if live.is_empty() {
+            return;
+        }
+        if let Some(error) = problems(&broker.revoke(&live, REVOKE_BUDGET)) {
+            log(&format!(
+                "revoking the server's credentials went wrong ({error}): run `sanitaire broker verify`"
+            ));
+        }
+        // One whose request failed is still ours to revoke.
+        *grants = unrevoked(broker, &live);
+    }
+
+    /// [`Leaving::revoke_all`] when a signal ends the launcher: also waits for an issue under way,
+    /// and lets no other start.
+    pub fn on_signal(&self) {
+        self.revoke_all();
+        let issuing = lock(&self.issuing);
+        self.revoke_all();
+        std::mem::forget(issuing);
+    }
+}
+
+impl std::fmt::Debug for Leaving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Leaving").finish_non_exhaustive()
+    }
+}
+
+/// Those of `ids` not known to be on their way out: one whose record cannot be read is among them.
+fn unrevoked(broker: &Broker, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| match broker.store().grant(id) {
+            Ok(grant) => grant.is_some_and(|grant| grant.revocation.is_none()),
+            Err(_) => true,
+        })
+        .cloned()
+        .collect()
+}
+
+/// What went wrong in a revocation, if anything did.
+fn problems(outcome: &Result<Vec<CascadeReport>, String>) -> Option<String> {
+    let errors = match outcome {
+        Ok(reports) => reports
+            .iter()
+            .flat_map(|report| report.errors.iter().map(String::as_str))
+            .collect(),
+        Err(error) => vec![error.as_str()],
+    };
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+fn read(broker: &Broker, ids: &[String]) -> Vec<Grant> {
+    ids.iter()
+        .filter_map(|id| broker.store().grant(id).ok().flatten())
+        .collect()
+}
+
+/// Whether the server's credentials are due for renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renewal {
+    /// Not yet, or not until the calls in flight are done.
+    Later,
+    /// Now.
+    Now,
+    /// Once the calls in flight are done, or this has passed.
+    After(Duration),
+}
+
+/// Decides for one credential with `left` of its `life` to go, in milliseconds.
+fn renewal(left: u64, life: u64, busy: bool) -> Renewal {
+    let margin = MARGIN_MS.min(life / 20);
+    if left <= margin {
+        Renewal::Now
+    } else if !busy {
+        if left < RENEW_BEFORE_MS.min(life / 4) {
+            Renewal::Now
+        } else {
+            Renewal::Later
+        }
+    } else if left < URGENT_MS.min(life / 4) {
+        Renewal::After(Duration::from_millis(left - margin))
+    } else {
+        Renewal::Later
+    }
+}
+
 /// The policy.
 pub struct Launcher {
     guard: Env,
-    broker: Option<Broker>,
+    broker: Option<Arc<Broker>>,
     name: String,
     credentials: Vec<CredentialArg>,
     base: Vec<(String, String)>,
@@ -125,6 +260,12 @@ pub struct Launcher {
     confirm: Duration,
     held: Held,
     blocked: Option<String>,
+    renew: bool,
+    /// Why the last renewal failed, and when to try again.
+    renewal_failed: Option<(String, u64)>,
+    /// Grants the server no longer uses, or is about to stop using, still to be revoked.
+    replaced: Vec<String>,
+    leaving: Arc<Leaving>,
 }
 
 impl std::fmt::Debug for Launcher {
@@ -151,7 +292,12 @@ impl Launcher {
         base: Vec<(String, String)>,
         attribution: Attribution,
     ) -> Self {
+        let broker = broker.map(Arc::new);
         Self {
+            leaving: Arc::new(Leaving::new(broker.clone())),
+            renew: true,
+            renewal_failed: None,
+            replaced: Vec::new(),
             guard,
             broker,
             name,
@@ -171,6 +317,19 @@ impl Launcher {
         self
     }
 
+    /// Whether to give the server fresh credentials before its own expire, which restarts it.
+    #[must_use]
+    pub fn renewing(mut self, renew: bool) -> Self {
+        self.renew = renew;
+        self
+    }
+
+    /// What revokes the server's credentials when a signal ends the launcher.
+    #[must_use]
+    pub fn leaving(&self) -> Arc<Leaving> {
+        self.leaving.clone()
+    }
+
     /// The grants the current server holds.
     #[must_use]
     pub fn grants(&self) -> &[String] {
@@ -186,6 +345,7 @@ impl Launcher {
                 sanitaire_broker::CONFIG_FILE
             )
         })?;
+        let _issuing = lock(&self.leaving.issuing);
         let mut vars = self.base.clone();
         let mut grants = Vec::new();
         for argument in &self.credentials {
@@ -198,11 +358,13 @@ impl Launcher {
             }) {
                 Ok(issued) => {
                     vars = env::with(vars, &argument.variable, &issued.secret);
+                    lock(&self.leaving.grants).push(issued.grant.id.clone());
                     grants.push(issued.grant.id);
                 }
                 Err(error) => {
                     if !grants.is_empty() {
                         let _ = broker.revoke(&grants, REVOKE_BUDGET);
+                        self.replaced.extend(grants);
                     }
                     return Err(format!(
                         "sanitaire could not issue {} for {}: {error}",
@@ -225,45 +387,150 @@ impl Launcher {
         let Some(broker) = &self.broker else {
             return Vec::new();
         };
-        self.held
-            .grants
-            .iter()
-            .filter(|id| {
-                broker
-                    .store()
-                    .grant(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|grant| grant.revocation.is_none())
-            })
-            .cloned()
-            .collect()
+        unrevoked(broker, &self.held.grants)
     }
 
-    /// Revokes the current server's live grants; says how it went.
+    /// Every grant a fence must end: the current server's, and those it was to stop using.
+    fn outstanding(&self) -> Vec<String> {
+        let Some(broker) = &self.broker else {
+            return Vec::new();
+        };
+        let mut live = self.live_grants();
+        live.extend(unrevoked(broker, &self.replaced));
+        live
+    }
+
+    /// Refuses, and revokes what is held, if `session` is fenced or that cannot be told.
+    fn refuse_fenced(&mut self, session: &str) -> Option<Verdict> {
+        let why = match ops::fenced(&self.guard, session) {
+            Ok(None) => return None,
+            Ok(Some(why)) => why,
+            Err(error) => return Some(Verdict::Refuse(format!("sanitaire: {error}"))),
+        };
+        let outcome = if self.held.grants.is_empty() {
+            String::new()
+        } else {
+            let outcome = self.revoke_held();
+            self.held.fenced_out = true;
+            outcome
+        };
+        Some(Verdict::Refuse(format!(
+            "sanitaire: {why}, so {}'s credentials were revoked{outcome}. Its calls are refused until the session is released: /clear, or `sanitaire guard release`.",
+            self.name
+        )))
+    }
+
+    /// Whether the credentials the server holds should be renewed before the next call. One that
+    /// does not expire never is.
+    fn due(&self, busy: bool) -> Renewal {
+        let Some(broker) = &self.broker else {
+            return Renewal::Later;
+        };
+        let now = now_ms();
+        read(broker, &self.held.grants)
+            .iter()
+            .filter_map(|grant| {
+                let expires = grant.expiry()?;
+                let left = expires.saturating_sub(now);
+                Some((left, expires.saturating_sub(grant.issued_ms)))
+            })
+            .min()
+            .map_or(Renewal::Later, |(left, life)| {
+                if self.renew {
+                    renewal(left, life, busy)
+                } else if left == 0 {
+                    Renewal::Now
+                } else {
+                    Renewal::Later
+                }
+            })
+    }
+
+    /// Issues fresh credentials to a clean session and has the server restarted with them. The old
+    /// ones are revoked once it has been. If issuing fails, the server keeps the old ones for as
+    /// long as they last.
+    fn renew(&mut self, session: &str) -> Verdict {
+        if !self.renew {
+            return Verdict::Refuse(format!(
+                "sanitaire: {}'s credentials have expired, and it runs with --no-renew: reconnect it (/mcp) for fresh ones.",
+                self.name
+            ));
+        }
+        let now = now_ms();
+        let why = match self.renewal_failed.take() {
+            Some((why, retry_ms)) if now < retry_ms => {
+                self.renewal_failed = Some((why.clone(), retry_ms));
+                why
+            }
+            _ => {
+                let old = self.held.grants.clone();
+                match self.issue_all(session) {
+                    Ok(vars) => {
+                        self.replaced.extend(old);
+                        log(&format!(
+                            "{}'s credentials are about to expire: restarting it with fresh ones",
+                            self.name
+                        ));
+                        return Verdict::Restart(vars);
+                    }
+                    Err(why) => {
+                        log(&why);
+                        self.renewal_failed = Some((why.clone(), now + RENEW_RETRY_MS));
+                        why
+                    }
+                }
+            }
+        };
+        // The gate may be what refused: an agent can be exposed after `check` looked.
+        if let Some(refusal) = self.refuse_fenced(session) {
+            return refusal;
+        }
+        let expired = self.broker.as_ref().is_some_and(|broker| {
+            read(broker, &self.held.grants)
+                .iter()
+                .filter_map(Grant::expiry)
+                .any(|expires| expires <= now)
+        });
+        if expired {
+            Verdict::Refuse(format!(
+                "sanitaire: {}'s credentials have expired and could not be renewed: {why}.",
+                self.name
+            ))
+        } else {
+            Verdict::Forward
+        }
+    }
+
+    /// Revokes every grant not yet on its way out; says how it went.
     fn revoke_held(&mut self) -> String {
-        let live = self.live_grants();
+        let live = self.outstanding();
         let Some(broker) = &self.broker else {
             return String::new();
         };
         if live.is_empty() {
             return " (they had been revoked already)".to_owned();
         }
-        match broker.revoke(&live, REVOKE_BUDGET) {
-            Ok(reports) => {
-                let verified: usize = reports.iter().map(|report| report.verified.len()).sum();
-                let pending: usize = reports.iter().map(|report| report.pending.len()).sum();
-                // Ended, but not shown dead: expired first, or impossible to revoke.
-                let unproven: usize = reports
-                    .iter()
-                    .map(|report| report.expired.len() + report.rotate.len())
-                    .sum();
-                outcome(verified, pending, unproven)
-            }
-            Err(error) => {
-                format!("; revoking them failed ({error}): run `sanitaire broker verify`")
-            }
-        }
+        let result = broker.revoke(&live, REVOKE_BUDGET);
+        let failed = problems(&result).map(|error| {
+            format!("; revoking them went wrong ({error}): run `sanitaire broker verify`")
+        });
+        let Ok(reports) = result else {
+            return failed.unwrap_or_default();
+        };
+        let verified: usize = reports.iter().map(|report| report.verified.len()).sum();
+        let pending: usize = reports.iter().map(|report| report.pending.len()).sum();
+        // Ended, but not shown dead: expired first, or impossible to revoke.
+        let unproven: usize = reports
+            .iter()
+            .map(|report| report.expired.len() + report.rotate.len())
+            .sum();
+        // Those it could not even request count as not dead yet.
+        let missed = unrevoked(broker, &live).len();
+        format!(
+            "{}{}",
+            outcome(verified, pending + missed, unproven),
+            failed.unwrap_or_default()
+        )
     }
 }
 
@@ -312,7 +579,7 @@ impl Policy for Launcher {
         // Things change while nothing is asked of the server: a subagent the fence did not reach
         // is exposed, or Claude Code moves on to another session. Revoke without waiting for a
         // request, judging the session the way `check` does, and failing closed.
-        if self.credentials.is_empty() || self.held.fenced_out || self.live_grants().is_empty() {
+        if self.credentials.is_empty() || self.outstanding().is_empty() {
             return;
         }
         let current = self
@@ -334,15 +601,17 @@ impl Policy for Launcher {
         };
         if let Some(why) = why {
             let outcome = self.revoke_held();
-            self.held.fenced_out = true;
-            log(&format!(
-                "{why}, so {}'s credentials were revoked{outcome}",
-                self.name
-            ));
+            // Said once, though what could not be requested is tried again at every tick.
+            if !std::mem::replace(&mut self.held.fenced_out, true) {
+                log(&format!(
+                    "{why}, so {}'s credentials were revoked{outcome}",
+                    self.name
+                ));
+            }
         }
     }
 
-    fn check(&mut self, _message: &Value) -> Verdict {
+    fn check(&mut self, _message: &Value, busy: bool) -> Verdict {
         if self.credentials.is_empty() {
             return Verdict::Forward;
         }
@@ -360,29 +629,20 @@ impl Policy for Launcher {
                 )
             }));
         };
-        match ops::fenced(&self.guard, &current) {
-            Err(error) => Verdict::Refuse(format!("sanitaire: {error}")),
-            Ok(Some(why)) => {
-                let outcome = if self.held.grants.is_empty() {
-                    String::new()
-                } else {
-                    let outcome = self.revoke_held();
-                    self.held.fenced_out = true;
-                    outcome
-                };
-                Verdict::Refuse(format!(
-                    "sanitaire: {why}, so {}'s credentials were revoked{outcome}. Its calls are refused until the session is released: /clear, or `sanitaire guard release`.",
-                    self.name
-                ))
-            }
-            Ok(None) => {
+        match self.refuse_fenced(&current) {
+            Some(refusal) => refusal,
+            None => {
                 let same_session = self.held.session.as_deref() == Some(current.as_str());
                 let live = self.live_grants();
                 if same_session
                     && !self.held.grants.is_empty()
                     && live.len() == self.held.grants.len()
                 {
-                    return Verdict::Forward;
+                    return match self.due(busy) {
+                        Renewal::Later => Verdict::Forward,
+                        Renewal::After(limit) => Verdict::Wait(limit),
+                        Renewal::Now => self.renew(&current),
+                    };
                 }
                 if same_session && !self.held.grants.is_empty() && !self.held.fenced_out {
                     return Verdict::Refuse(format!(
@@ -392,11 +652,13 @@ impl Policy for Launcher {
                 }
                 // A session that is clean again, a new session, or a first issue that failed:
                 // revoke what the server still holds, and restart it with fresh credentials.
-                if !live.is_empty() {
+                if !self.outstanding().is_empty() {
                     let _ = self.revoke_held();
                 }
+                let left = self.outstanding();
                 match self.issue_all(&current) {
                     Ok(vars) => {
+                        self.replaced = left;
                         log(&format!(
                             "restarting {} with credentials for session {current}",
                             self.name
@@ -413,17 +675,73 @@ impl Policy for Launcher {
         }
     }
 
+    fn restarted(&mut self, changed: Option<&str>) {
+        if let Some(changed) = changed {
+            log(&format!(
+                "{} is not the server it was before the restart: {changed}. Claude Code goes by what the first one said; reconnect the server (/mcp) if that matters",
+                self.name
+            ));
+        }
+        let replaced = std::mem::take(&mut self.replaced);
+        let Some(broker) = &self.broker else { return };
+        let live = unrevoked(broker, &replaced);
+        if live.is_empty() {
+            return;
+        }
+        // Housekeeping: worth a word only if one is still open.
+        let open = match broker.retire(&live, RETIRE_BUDGET) {
+            Ok(reports) => reports
+                .into_iter()
+                .flat_map(|report| {
+                    report
+                        .pending
+                        .into_iter()
+                        .map(|(credential, why)| format!("{credential} ({why})"))
+                        .chain(report.errors)
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            Err(error) => error,
+        };
+        self.replaced = unrevoked(broker, &live);
+        if !open.is_empty() {
+            log(&format!(
+                "revoking the credentials {} no longer uses is not finished: {open}. Later hook calls go on with it",
+                self.name
+            ));
+        }
+    }
+
     fn finish(&mut self) {
         // The server is going away; its credentials need not outlive it.
-        if !self.live_grants().is_empty() {
-            let _ = self.revoke_held();
-        }
+        self.leaving.revoke_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::outcome;
+    use std::time::Duration;
+
+    use super::{Renewal, outcome, renewal};
+
+    #[test]
+    fn a_credential_is_renewed_when_idle_and_late_only_when_busy() {
+        const MINUTE: u64 = 60_000;
+        let hour = 60 * MINUTE;
+        for (left, life, busy, expected) in [
+            (30 * MINUTE, hour, false, Renewal::Later),
+            (4 * MINUTE, hour, false, Renewal::Now),
+            (4 * MINUTE, hour, true, Renewal::Later),
+            (50_000, hour, true, Renewal::After(Duration::from_secs(40))),
+            (10_000, hour, true, Renewal::Now),
+            (0, hour, true, Renewal::Now),
+            // One that lives for two minutes is not renewed all the time.
+            (100_000, 2 * MINUTE, false, Renewal::Later),
+            (29_000, 2 * MINUTE, false, Renewal::Now),
+        ] {
+            assert_eq!(renewal(left, life, busy), expected, "{left} of {life}");
+        }
+    }
 
     #[test]
     fn only_credentials_a_probe_saw_dead_are_called_dead() {

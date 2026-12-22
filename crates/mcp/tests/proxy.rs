@@ -5,7 +5,11 @@
 
 mod common;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use common::{Client, FakeSpawner, Scripted, is_error, text};
 use sanitaire_mcp::proxy::Verdict;
@@ -104,7 +108,7 @@ fn a_restart_replays_the_handshake_so_the_client_sees_one_server() {
 }
 
 #[test]
-fn calls_in_flight_at_a_restart_get_an_error_to_retry() {
+fn calls_in_flight_at_a_restart_are_told_they_may_have_completed() {
     let spawner = FakeSpawner::default();
     let mut client = Client::start(
         Scripted::new(
@@ -123,8 +127,106 @@ fn calls_in_flight_at_a_restart_get_an_error_to_retry() {
         .find(|message| message["id"] == json!(hanging))
         .expect("the hanging call was answered");
     assert_eq!(abandoned["error"]["code"], -32603);
+    let told = abandoned["error"]["message"].as_str().unwrap();
+    assert!(
+        told.contains("may or may not have completed") && told.contains("check before repeating"),
+        "a call that may have had its effect is not to be repeated blindly: {told}"
+    );
     assert!(text(seen.last().unwrap()).contains("generation=2"));
     client.close();
+}
+
+#[test]
+fn a_waiting_call_goes_on_once_the_calls_before_it_are_answered() {
+    let mut client = Client::start(
+        Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Forward, Verdict::Wait(Duration::from_secs(60))]),
+        ),
+        FakeSpawner::default(),
+    );
+    client.handshake();
+    let slow = client.request("tools/call", json!({ "name": "slow", "arguments": {} }));
+    let waiting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let started = Instant::now();
+    let seen = client.until(waiting);
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(seen[0]["id"], json!(slow));
+    client.close();
+}
+
+#[test]
+fn a_wait_ends_and_the_policy_still_hears_the_time_during_it() {
+    let policy = Scripted::new(
+        env("ghs_one"),
+        VecDeque::from([Verdict::Forward, Verdict::Wait(Duration::from_millis(4500))]),
+    );
+    let ticks = policy.ticks.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    client.request("tools/call", json!({ "name": "hang", "arguments": {} }));
+    assert!(!is_error(&client.call("whoami")));
+    assert!(ticks.load(Ordering::SeqCst) >= 2);
+    client.close();
+}
+
+#[test]
+fn a_restarted_server_that_describes_itself_differently_is_reported() {
+    for (version, expected) in [
+        (
+            None,
+            Some("its version was \"1\" and is now \"2\"".to_owned()),
+        ),
+        (Some("1.4.0".to_owned()), None),
+    ] {
+        let policy = Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Restart(env("ghs_two"))]),
+        );
+        let restarts = policy.restarts.clone();
+        let spawner = FakeSpawner {
+            version,
+            ..FakeSpawner::default()
+        };
+        let mut client = Client::start(policy, spawner);
+        client.handshake();
+        client.call("whoami");
+        client.close();
+        assert_eq!(*restarts.lock().unwrap(), [expected]);
+    }
+}
+
+/// What the server held is revoked in `finish`, so every way out has to pass through it.
+#[test]
+fn the_policy_hears_of_the_end_however_it_comes() {
+    // The server exits.
+    let policy = Scripted::new(env("ghs_one"), VecDeque::new());
+    let finished = policy.finished.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    client.request("tools/call", json!({ "name": "exit", "arguments": {} }));
+    assert_eq!(
+        client.relay.take().unwrap().join().unwrap().unwrap(),
+        3,
+        "with the server's code"
+    );
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+
+    // It cannot be restarted.
+    let policy = Scripted::new(
+        env("ghs_one"),
+        VecDeque::from([Verdict::Restart(env("ghs_two"))]),
+    );
+    let finished = policy.finished.clone();
+    let spawner = FakeSpawner {
+        limit: Some(1),
+        ..FakeSpawner::default()
+    };
+    let mut client = Client::start(policy, spawner);
+    client.handshake();
+    client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    assert!(client.relay.take().unwrap().join().unwrap().is_err());
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
 }
 
 #[test]
