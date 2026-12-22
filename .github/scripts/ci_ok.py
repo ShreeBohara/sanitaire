@@ -50,6 +50,8 @@ def problems(needs: dict, jobs: list[dict], may_skip: tuple[Skip, ...] = MAY_SKI
             continue
         if job["status"] != "completed":
             found.append(f"{name}: still {job['status']}. Add it to the `needs` of {SELF}")
+        elif conclusion == "skipped":
+            found.append(f"{name}: was skipped. Fix its condition, or list it in MAY_SKIP")
         elif not job["steps"]:
             found.append(f"{name}: never ran, and ended as {conclusion!r}. Re-run the failed jobs")
         elif conclusion != "success":

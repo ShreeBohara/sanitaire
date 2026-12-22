@@ -69,7 +69,9 @@ class CiOk(unittest.TestCase):
         needs = {**NEEDS, "docs": {"result": "skipped"}}
         skipped = jobs_with(conclusion="skipped", steps=[])
         self.assertEqual(problems(needs, skipped, may_skip), [])
-        self.assertEqual(len(problems(needs, skipped)), 2)
+        found = problems(needs, skipped)
+        self.assertEqual(len(found), 2)
+        self.assertIn("list it in MAY_SKIP", found[1])
         # It may still not fail, or be left without a machine.
         for conclusion in ("failure", "cancelled"):
             with self.subTest(conclusion=conclusion):
