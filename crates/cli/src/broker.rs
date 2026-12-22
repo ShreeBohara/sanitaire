@@ -1,12 +1,13 @@
 //! `sanitaire broker`: issue credentials through the gate, revoke them with proof, and check
 //! receipts offline.
 
-use std::{path::PathBuf, time::Duration};
+use std::{borrow::Cow, fmt::Write as _, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use sanitaire_broker::{Broker, CONFIG_FILE, IssueRequest, receipt};
 use sanitaire_guard::Env;
+use sanitaire_scan::text::escape;
 
 use crate::guard::ago;
 
@@ -145,7 +146,7 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
                 object.remove("sealed");
             }
         }
-        println!("{}", serde_json::to_string_pretty(&values)?);
+        print_json(&serde_json::to_string_pretty(&values)?)?;
         return Ok(());
     }
     if grants.is_empty() {
@@ -244,8 +245,24 @@ fn exchange(env: &Env, session: &str) -> Result<()> {
 /// could move the cursor or reorder text escaped.
 macro_rules! say {
     ($($part:tt)*) => {
-        println!("{}", sanitaire_scan::text::escape(&format!($($part)*)))
+        println!("{}", escape(&format!($($part)*)))
     };
+}
+
+/// Prints pretty JSON in which the characters [`say!`] escapes are escaped too. JSON allows most of them
+/// raw in a string. The value is the same to whoever parses it.
+fn print_json(json: &str) -> Result<()> {
+    let mut out = String::new();
+    for c in json.chars() {
+        // A line end here is the layout's: one in a string is escaped already.
+        if c != '\n' && matches!(escape(c.encode_utf8(&mut [0; 4])), Cow::Owned(_)) {
+            write!(out, "\\u{:04x}", u32::from(c))?;
+        } else {
+            out.push(c);
+        }
+    }
+    println!("{out}");
+    Ok(())
 }
 
 /// ` 1.2 s after the request`, or that the clock did not measure it.
@@ -448,12 +465,16 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
 }
 
 fn verify_receipt(file: &PathBuf, key: &str, json: bool) -> Result<()> {
-    let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    let bundle =
-        receipt::read(&text).map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
+    // The error quotes the receipt, which may be hostile, and so may its name.
+    let refused = |error: String| {
+        let error = format!("{}: {error}", file.display());
+        anyhow::anyhow!("{}", escape(&error))
+    };
+    let text = std::fs::read(file).map_err(|error| refused(error.to_string()))?;
+    let bundle = receipt::read(&text).map_err(|error| refused(error.to_string()))?;
     let verification = receipt::verify(&bundle, Some(key));
     if json {
-        println!("{}", serde_json::to_string_pretty(&verification)?);
+        print_json(&serde_json::to_string_pretty(&verification)?)?;
     } else {
         print_verification(&bundle, &verification);
     }

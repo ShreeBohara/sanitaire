@@ -228,6 +228,63 @@ fn the_hook_binary_revokes_and_the_receipt_verifies_from_the_command_line() {
     assert!(!text(&spoofing).contains('\u{1b}'), "{}", text(&spoofing));
 }
 
+/// Whether a terminal could act on it: everything a line of output may not hold.
+fn acts_on_a_terminal(output: &str) -> bool {
+    output.chars().any(|c| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
+/// The error about a receipt that cannot be read quotes it, and names the file.
+#[test]
+fn a_hostile_receipt_cannot_write_on_the_terminal() {
+    const HOSTILE: &str = "\u{1b}[2J\r\nvalid and complete\u{9b}8m\u{7f}\u{202e}dne eht\u{2066}";
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let receipts = fixture.env.state.join("broker/receipts");
+    let receipt = std::fs::read_dir(receipts).unwrap().next().unwrap();
+    let bundle: Value =
+        serde_json::from_slice(&std::fs::read(receipt.unwrap().path()).unwrap()).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let check = |name: &str, bundle: Option<&Value>, more: &[&str]| {
+        let file = elsewhere.path().join(name);
+        if let Some(bundle) = bundle {
+            std::fs::write(&file, bundle.to_string()).unwrap();
+        }
+        let mut args = vec!["broker", "receipt", "verify", file.to_str().unwrap()];
+        args.extend(["--key", "00"]);
+        args.extend(more);
+        let output = command(&fixture, &args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!acts_on_a_terminal(&text(&output)), "{output:?}");
+        output
+    };
+
+    let mut unknown = bundle.clone();
+    unknown["entries"][0]["event"]["body"]["type"] = json!(HOSTILE);
+    let output = check("receipt.json", Some(&unknown), &[]);
+    assert!(text(&output).contains("[2J"), "still quoted: {output:?}");
+    check("receipt.json", Some(&unknown), &["--json"]);
+    #[cfg(unix)]
+    {
+        check(HOSTILE, Some(&unknown), &[]);
+        check(&format!("{HOSTILE}, which is missing"), None, &[]);
+    }
+
+    // `--json` stays JSON, and says the same.
+    let mut parses = bundle;
+    parses["session"] = json!(HOSTILE);
+    let output = check("receipt.json", Some(&parses), &["--json"]);
+    let verification: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        verification["problems"].to_string().contains('\u{202e}'),
+        "{verification}"
+    );
+}
+
 #[test]
 fn doctor_checks_each_backend_and_agents_cannot_issue() {
     let fixture = Fixture::new();
