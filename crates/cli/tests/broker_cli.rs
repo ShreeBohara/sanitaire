@@ -442,3 +442,22 @@ fn verify_exits_1_while_a_revocation_is_pending_that_the_log_does_not_show() {
     assert!(!success, "{output}");
     assert!(!output.contains("nothing left to prove"), "{output}");
 }
+
+/// The log still shows the revocation as open, though the broker's record of it is gone.
+#[test]
+fn verify_exits_1_every_time_while_a_log_shows_a_revocation_without_a_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let grant = issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    fixture.read_web(SESSION);
+    std::fs::remove_file(grant).unwrap();
+    for _ in 0..3 {
+        for args in [FOR_ALL, FOR_SESSION] {
+            let (success, output) = run(&fixture, args);
+            assert!(!success, "{output}");
+            assert!(!output.contains("no revocation is open"), "{output}");
+            assert!(output.contains("revoke it at its issuer"), "{output}");
+        }
+    }
+}

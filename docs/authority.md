@@ -130,8 +130,13 @@ rotate, and the session's revocations do not count as complete.
 Exit codes follow what is recorded, not what one run did:
 - `broker revoke`, and `broker verify --session`, exit 0 only if every revocation in the session's log
   is proven dead, whoever did the work. They list each one that is not, and why.
-- `broker verify` for all sessions exits 0 only if no revocation is still open. Ones closed without
-  proof are counted but do not fail it, or one expired token would fail it for good.
+- `broker verify` for all sessions exits 0 only if no revocation is still open, by the broker's records
+  or by any session's log. Ones closed without proof are counted but do not fail it, or one expired
+  token would fail it for good. It does fail for good if the broker lost its record of an open one:
+  nothing here can revoke that credential, so revoke it at its issuer. So does a log that requests a
+  revocation and cannot be read, whatever the broker's records say.
+- It cannot see a request if both the log and the broker's record of it are gone. It does not read a
+  gateway's log, only the broker's records of what the gateway issued.
 - Any error exits 1.
 
 The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp run`. `issue` and

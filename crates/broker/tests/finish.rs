@@ -149,6 +149,25 @@ fn a_request_missing_from_the_queue_is_found_by_verify() {
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
 }
 
+/// And so it does when the broker has looked at that log before, but its record does not say so.
+#[test]
+fn a_request_the_broker_lost_track_of_is_found_by_verify() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    fixture.read_web(SESSION);
+    let _ = std::fs::remove_file(queue(&fixture, SESSION));
+    std::fs::remove_dir_all(fixture.env.state.join("broker/pending")).unwrap();
+    change(&fixture, &id, |grant| grant["revocation"] = Value::Null);
+    assert_eq!(broker(&fixture).still_open().0.len(), 1);
+
+    fixture.github.state.lock().unwrap().probe_status = None;
+    let _ = broker(&fixture).cascade_all(Duration::from_secs(5));
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+    assert_eq!(broker(&fixture).still_open(), (Vec::new(), Vec::new()));
+}
+
 /// A queue that cannot be parsed reads as an empty one. The log still names the request, so it is
 /// carried out, and its secret is not taken for one nobody asked about.
 #[test]
@@ -554,6 +573,22 @@ fn cost_with_200_old_sessions() {
         looks[0], looks[10]
     );
     time("200 old sessions", LATER);
+    // What `broker verify` reads, twice a run.
+    let verify = |what: &str| {
+        let started = Instant::now();
+        let open = broker(&fixture).still_open().0.len();
+        eprintln!(
+            "reading 200 logs, {what}: {:?}, {open} open",
+            started.elapsed()
+        );
+    };
+    verify("none with a request");
+    for index in 0..200 {
+        let session = format!("00000000-0000-4000-8000-000000000{index:03}");
+        fixture.read_web_with(&session, &NoRevoker);
+        std::fs::remove_file(queue(&fixture, &session)).unwrap();
+    }
+    verify("each with a request");
     issue_to(&fixture, LATER, "shop-push");
     time("200 old sessions, holding a credential itself", LATER);
 }

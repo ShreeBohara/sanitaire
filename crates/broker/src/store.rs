@@ -625,7 +625,7 @@ impl Store {
         let Ok((from, gained)) = gained else {
             return false;
         };
-        if gained.windows(REQUEST.len()).any(|part| part == REQUEST) {
+        if asks(&gained) {
             return true;
         }
         // Up to the last whole line: another hook may be writing the next one.
@@ -637,6 +637,19 @@ impl Store {
             let _ = self.set_checked(session, from + whole);
         }
         false
+    }
+
+    /// Whether a session's log requests any revocation, looked at or not. Reads all of it, but does
+    /// not parse it.
+    ///
+    /// # Errors
+    /// Fails if there is a log and it cannot be read.
+    pub fn log_requests(&self, guard: &GuardStore, session: &str) -> Result<bool, String> {
+        match fs::read(log_path(guard, session)) {
+            Ok(log) => Ok(asks(&log)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Where the receipt goes for the incident whose first request is entry `seq` of a session's
@@ -669,6 +682,11 @@ fn remove(path: &Path) -> Result<(), String> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),
     }
+}
+
+/// Whether part of a log has a request to revoke a credential.
+fn asks(log: &[u8]) -> bool {
+    log.windows(REQUEST.len()).any(|part| part == REQUEST)
 }
 
 fn log_path(guard: &GuardStore, session: &str) -> PathBuf {

@@ -365,6 +365,9 @@ impl Broker {
                 .into_iter()
                 .filter(|session| self.store.log_asks(&guard, session)),
         );
+        // Found again even if the broker looked at the log before and has lost its record since.
+        let (open, _) = self.open_in_logs(&self.store.grants());
+        sessions.extend(open.into_iter().map(|(session, _)| session));
         // A gateway's ledger is locked by the running gateway, which carries out its own.
         let mut seen = BTreeSet::new();
         sessions.retain(|session| !ledger::is_gateway(session) && seen.insert(session.clone()));
@@ -652,8 +655,40 @@ impl Broker {
         ))
     }
 
-    /// Revocations still open in any session, as recorded, each with its session; and what could
-    /// not be read. Revokes and probes nothing.
+    /// Revocations of credentials the broker issued that some session's log shows as open, each
+    /// with its session, unless one of `grants` says what became of it; and what could not be read.
+    /// Only logs that request a revocation are parsed. A gateway's is not read.
+    fn open_in_logs(&self, grants: &[Grant]) -> (Vec<(String, String)>, Vec<String>) {
+        let guard = self.env.store();
+        let mut open = Vec::new();
+        let mut errors = Vec::new();
+        for (session, _) in guard.sessions() {
+            let requested = match self.store.log_requests(&guard, &session) {
+                Ok(false) => continue,
+                Ok(true) => GuardSession::new(&self.env, &session).entries(),
+                Err(error) => Err(error),
+            };
+            match requested {
+                Ok(entries) => open.extend(
+                    receipt::revocations(&entries)
+                        .into_iter()
+                        .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
+                        .filter(|revoked| {
+                            !grants.iter().any(|grant| {
+                                grant.node == revoked.credential
+                                    && grant.revocation.as_ref().is_some_and(settled)
+                            })
+                        })
+                        .map(|revoked| (session.clone(), revoked.credential)),
+                ),
+                Err(error) => errors.push(format!("the log of session {session}: {error}")),
+            }
+        }
+        (open, errors)
+    }
+
+    /// Revocations still open in any session, by the broker's records, the queues or the logs, each
+    /// with its session; and what could not be read. Revokes and probes nothing.
     #[must_use]
     pub fn still_open(&self) -> (Vec<(String, String)>, Vec<String>) {
         let (grants, mut errors) = self.store.read_grants();
@@ -680,6 +715,13 @@ impl Broker {
                 Err(error) => errors.push(format!("session {session}: {error}")),
             }
         }
+        let (in_logs, unreadable) = self.open_in_logs(&grants);
+        for item in in_logs {
+            if !open.contains(&item) {
+                open.push(item);
+            }
+        }
+        errors.extend(unreadable);
         (open, errors)
     }
 
@@ -887,8 +929,9 @@ impl Broker {
                         report.errors.push(error);
                         unreadable.push(node.to_owned());
                     }
-                    // Said once, as it leaves the queue. The log and its receipt keep it open.
-                    Ok(_) if queued.iter().any(|queued| queued == node) => {
+                    // A hook says it once, as it leaves the queue. The log and its receipt keep it
+                    // open.
+                    Ok(_) if now || queued.iter().any(|queued| queued == node) => {
                         report.errors.push(format!(
                             "the broker has no record of {node}, so it cannot revoke it: revoke it at its issuer"
                         ));
