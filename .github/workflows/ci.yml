@@ -103,6 +103,39 @@ jobs:
       - name: pytest
         run: uv run pytest
 
+  # Linux only: the plugin runs inside ContextForge, a server.
+  contextforge:
+    name: ContextForge plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install just (checksum-verified)
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        with:
+          tool: just@${{ env.JUST_VERSION }}
+      - name: Test against the stand-in for cpex, as `just test` does
+        run: just test-contextforge
+      - name: Test against cpex, ContextForge's plugin framework
+        run: just test-contextforge 0.1.4
+
   typescript:
     name: TypeScript (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -342,7 +375,8 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [rust, python, typescript, codegen, tla, docs, actions-lint, scan, openbao]
+    needs:
+      [rust, python, contextforge, typescript, codegen, tla, docs, actions-lint, scan, openbao]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
