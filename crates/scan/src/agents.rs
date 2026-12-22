@@ -718,6 +718,12 @@ pub fn shell_of_inputs(inputs: &[(String, String)]) -> Shell {
         .unwrap_or(Shell::None)
 }
 
+/// Arguments of Codex that take its shell's write access away.
+#[allow(clippy::expect_used)]
+static READ_ONLY_SANDBOX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s"'\[,])(?:--sandbox|-s)[\s"',=]+read-only\b"#).expect("valid pattern")
+});
+
 /// The shell access an agent action gives, with what it does when no input says otherwise.
 #[must_use]
 pub fn shell_of_action(agent: &str, inputs: &[(String, String)]) -> Shell {
@@ -734,13 +740,11 @@ pub fn shell_of_action(agent: &str, inputs: &[(String, String)]) -> Shell {
             Shell::Unrestricted("`--yolo`, which this action always passes".to_owned())
         }
         "Codex"
-            if input("sandbox").is_empty()
-                && input("permission-profile").is_empty()
-                && !input("codex-args").contains("sandbox") =>
+            if !["read-only", ":read-only"].contains(&input("sandbox"))
+                && !["read-only", ":read-only"].contains(&input("permission-profile"))
+                && !READ_ONLY_SANDBOX.is_match(input("codex-args")) =>
         {
-            Shell::Limited(
-                "commands in a sandbox (`workspace-write`, this action's default)".to_owned(),
-            )
+            Shell::Limited("commands in a sandbox, which this action allows by default".to_owned())
         }
         "OpenCode" => {
             Shell::Unrestricted("OpenCode, which allows every command by default".to_owned())

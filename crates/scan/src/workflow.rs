@@ -384,6 +384,8 @@ pub struct Job {
     pub directory: Option<String>,
     /// `defaults.run.shell`.
     pub shell: Option<String>,
+    /// The shell that `runs-on:` implies, if it is known.
+    pub runner: Option<Dialect>,
     /// Where the job starts.
     pub at: Position,
 }
@@ -648,6 +650,7 @@ impl Step {
         env: impl Iterator<Item = &'p Pair>,
         matrix: &[(String, Vec<String>)],
         shell: Option<&str>,
+        runner: Option<Dialect>,
         directory: Option<&str>,
     ) {
         let script = |pair: &&Pair| pair.key == "script";
@@ -697,7 +700,7 @@ impl Step {
                 }
                 Some(name) if name.contains("cmd") => Some(Dialect::Cmd),
                 Some(_) => Some(Dialect::Posix),
-                None => None,
+                None => runner,
             })
         };
         let directory = self
@@ -823,6 +826,26 @@ fn key_words(key: &str) -> Vec<String> {
         }
     }
     words
+}
+
+/// The default shell of the runner that `runs-on:` names, if the name tells.
+fn runner_shell(node: &Node) -> Option<Dialect> {
+    let labels = node
+        .strings()
+        .iter()
+        .map(|(label, _)| label.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if labels.contains("${{") {
+        None
+    } else if labels.contains("windows") {
+        Some(Dialect::PowerShell)
+    } else {
+        ["ubuntu", "macos", "linux"]
+            .iter()
+            .any(|name| labels.contains(name))
+            .then_some(Dialect::Posix)
+    }
 }
 
 /// Whether an action's input holds a command, going by its name: `command`, `runCmd`, `script`,
@@ -1016,6 +1039,7 @@ impl Workflow {
                             with: pairs(job.get("with")),
                             secrets: pairs(job.get("secrets")),
                             matrix: matrix(job),
+                            runner: job.get("runs-on").and_then(runner_shell),
                             directory: run_default(job, "working-directory"),
                             shell: run_default(job, "shell"),
                             steps: job.get("steps").map(steps).unwrap_or_default(),
@@ -1205,6 +1229,7 @@ impl Workflow {
                     workflow_env.iter().chain(&job.env),
                     &job.matrix,
                     shell.as_deref(),
+                    job.runner,
                     directory.as_deref(),
                 );
                 for (file, why) in &step.runs.unread {
@@ -1475,6 +1500,9 @@ pub fn untrusted_expressions(text: &str) -> Vec<String> {
 /// money but grants no authority over the repository or its releases.
 #[must_use]
 pub fn is_model_secret(name: &str) -> bool {
+    if ANY_SECRET.is_match(name) {
+        return false;
+    }
     let upper = name.to_ascii_uppercase();
     [
         "ANTHROPIC",
@@ -1501,13 +1529,14 @@ pub fn is_model_secret(name: &str) -> bool {
 #[must_use]
 pub fn is_github_credential(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    upper != "GITHUB_TOKEN"
-        && (upper.contains("PAT")
-            || upper.contains("GH_")
-            || upper.starts_with("GH")
-            || upper.contains("GITHUB")
-            || upper.contains("BOT")
-            || upper.contains("APP_PRIVATE_KEY"))
+    ANY_SECRET.is_match(name)
+        || upper != "GITHUB_TOKEN"
+            && (upper.contains("PAT")
+                || upper.contains("GH_")
+                || upper.starts_with("GH")
+                || upper.contains("GITHUB")
+                || upper.contains("BOT")
+                || upper.contains("APP_PRIVATE_KEY"))
 }
 
 #[cfg(test)]

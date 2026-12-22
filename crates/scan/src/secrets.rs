@@ -52,7 +52,7 @@ static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
         ),
         (
             PASSWORD,
-            r#"(?i)(?P<flag>\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ])\\?['"]?(?P<value>[^\s'"$]{6,})"#,
+            r#"(?i)(?P<flag>\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ]|\B-password[= ])\\?['"]?(?P<value>[^\s'"$]{6,})"#,
             named,
         ),
         // A short option is a password only after a program that reads it so: `-parallel`,
@@ -85,7 +85,7 @@ static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
         (
             PASSWORD,
             r#"\bredis-cli(?P<between>(?:(?:[ \t]|\\\r?\n)+[^\s;|&]+)*?)(?:[ \t]|\\\r?\n)+(?P<flag>-a) +\\?['"]?(?P<value>[^\s'"$;|&-][^\s'"$;|&]{5,})"#,
-            any_literal,
+            no_sentence,
         ),
         (
             PASSWORD,
@@ -147,7 +147,12 @@ fn is_prose(word: &str) -> bool {
 }
 
 fn any_literal(text: &str, hit: &Captures<'_>) -> bool {
-    literal(text, hit) && !is_prose(value(hit)) && !goes_on(text, hit)
+    literal(text, hit) && !is_prose(value(hit))
+}
+
+/// The same after `redis-cli -a`, which is also written about.
+fn no_sentence(text: &str, hit: &Captures<'_>) -> bool {
+    any_literal(text, hit) && !goes_on(text, hit)
 }
 
 /// Whether a sentence goes on after a plain word: `redis-cli -a replaced by a file`.
@@ -155,7 +160,7 @@ fn goes_on(text: &str, hit: &Captures<'_>) -> bool {
     let end = hit.get(0).map_or(0, |all| all.end());
     let next = text[end..]
         .strip_prefix(' ')
-        .map(|rest| rest.split(|c: char| !c.is_ascii_alphabetic()).next());
+        .map(|rest| rest.split_whitespace().next());
     value(hit).bytes().all(|byte| byte.is_ascii_lowercase())
         && next.flatten().is_some_and(|next| {
             matches!(
@@ -299,7 +304,7 @@ fn may_hold_secret(text: &str) -> bool {
     }
     // `--password` is matched in any case, so its markers are compared in lowercase.
     let lower = text.to_ascii_lowercase();
-    ["pgpassword=", "mysql_pwd=", "--password"]
+    ["pgpassword=", "mysql_pwd=", "-password"]
         .iter()
         .any(|marker| lower.contains(marker))
         || (["-p", "-a"].iter().any(|option| lower.contains(option))
@@ -400,6 +405,7 @@ mod tests {
             "pgpassword=hunter2hunter psql".to_owned(),
             "MySQL_PWD=hunter2hunter mysql".to_owned(),
             "--PASSWORD hunter22".to_owned(),
+            "influx -username u -password hunter22".to_owned(),
             "sshpass -p S3cretpw ssh host".to_owned(),
             "mariadb-dump -pS3cretpw".to_owned(),
             "mycli -pS3cretpw".to_owned(),

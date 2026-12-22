@@ -792,6 +792,31 @@ fn a_script_is_read_in_the_language_of_its_shell() {
 }
 
 #[test]
+fn the_runner_decides_the_language_when_the_step_does_not() {
+    // PowerShell ends the first quote at the backslash, `sh` at the end of the next line.
+    let run =
+        "$path = \"C:\\work\\\"\nclaude `\n  -p hi --dangerously-skip-permissions\necho \"done\"";
+    for (index, runner) in [
+        "windows-latest",
+        "[self-hosted, Windows]",
+        "${{ matrix.os }}",
+        "our-own-machine",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let workflow = issue_workflow(run).replace("ubuntu-latest", runner);
+        let report = with_workflow(&format!("runner-{index}"), &workflow);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::Critical),
+            "{runner}"
+        );
+        assert_eq!(report.errors.len(), 0, "{runner}");
+    }
+}
+
+#[test]
 fn a_script_that_ends_inside_a_quote_is_not_a_pass() {
     for (index, run) in [
         "echo \"unfinished\nmake build",
@@ -827,6 +852,8 @@ fn a_line_that_starts_an_agent_is_reported_even_if_the_script_is_misread() {
         "cat > run.sh <<'END'\nAGENT\nEND\nsh ./other/run.sh",
         "echo AGENT > run.sh\nsh run.sh",
         "echo AGENT | sh",
+        // The reader finds the first one only.
+        "claude -p hi --allowedTools Read\nfoo \"unfinished\nAGENT",
     ]
     .iter()
     .enumerate()
@@ -959,6 +986,12 @@ fn every_secret_an_agent_reaches_counts() {
         ("", "${{ Secrets.npm_token }}", "NPM_TOKEN"),
         ("", "${{ SECRETS['NPM_TOKEN'] }}", "NPM_TOKEN"),
         ("", "${{ secrets[matrix.name] }}", "secrets[matrix.name]"),
+        // It may be any of them, whatever stands in the brackets.
+        (
+            "",
+            "${{ secrets[format('{0}', env.CLAUDE_KEY)] }}",
+            "secrets[format(",
+        ),
     ]
     .iter()
     .enumerate()
@@ -998,6 +1031,17 @@ fn an_action_that_lets_its_agent_run_commands_says_so() {
             "openai/codex-action@v1",
             "prompt: hi\nsandbox: read-only",
             None,
+        ),
+        (
+            "openai/codex-action@v1",
+            "prompt: hi\ncodex-args: '[\"--sandbox\", \"read-only\"]'",
+            None,
+        ),
+        // Naming the sandbox is not enough.
+        (
+            "openai/codex-action@v1",
+            "prompt: hi\ncodex-args: --sandbox workspace-write",
+            Some(Severity::Medium),
         ),
         (
             "sst/opencode/github@latest",
@@ -1075,6 +1119,7 @@ fn programs_that_share_an_agents_name_are_not_agents() {
     assert!(!rules(&report).contains(&"SAN202"));
     for (name, command) in [
         ("redis-word", "redis-cli -a hunter ping"),
+        ("redis-file", "redis-cli -a hunter is-ready.lua"),
         ("redis-password", "redis-cli -a Secret99 ping"),
     ] {
         let report = repository(name, &[(".claude/settings.json", &settings(command))]);

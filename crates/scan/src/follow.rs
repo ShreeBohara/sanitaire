@@ -701,9 +701,11 @@ impl<'a> Tracer<'a> {
     ) {
         let before = self.out.agents.len();
         let mut open = self.read(source, vars, file, dialect.unwrap_or(Dialect::Posix), depth);
-        if open.is_some() && dialect.is_none() {
-            // Text that no POSIX shell accepts may be the PowerShell of a Windows runner.
+        if dialect.is_none() {
+            // On a Windows runner it is PowerShell. What fits neither was not read.
+            let notes = self.out.not_followed.clone();
             open = open.and(self.read(source, vars, file, Dialect::PowerShell, depth));
+            self.out.not_followed = notes;
         }
         if let Some(open) = open {
             self.out.unread.insert((
@@ -712,14 +714,18 @@ impl<'a> Tracer<'a> {
             ));
         }
         for (cli, args) in unexplained_agents(source) {
-            if self.out.agents[before..]
+            let known = self.out.agents[before..]
                 .iter()
-                .all(|agent| agent.name != cli.name)
-            {
-                let everything = [source.to_owned()];
-                self.out
-                    .agents
-                    .push(agents::agent_use(cli, &args, &everything, file));
+                .filter(|agent| agent.name == cli.name)
+                .map(|agent| agent.shell.clone())
+                .max();
+            // One that the reader found has its own arguments. Otherwise nothing is certain, and
+            // what stands anywhere in the script counts.
+            let elsewhere = [source.to_owned()];
+            let elsewhere = if known.is_some() { &[][..] } else { &elsewhere };
+            let agent = agents::agent_use(cli, &args, elsewhere, file);
+            if known.is_none_or(|known| known < agent.shell) {
+                self.out.agents.push(agent);
             }
         }
     }
@@ -1545,11 +1551,12 @@ static HERE_DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
 static OUTPUT_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#">\s*["']?([^\s"'<>|&;$]+)"#).expect("valid pattern"));
 
-/// The agents that single lines of a script seem to start, with their arguments. Each line is read
+/// The agents that single lines of a script seem to start, each with the arguments from all of its
+/// lines. Each line is read
 /// on its own, so that no mistake about the lines before it can hide one. Lines that certainly
 /// hold an agent's name as text are left out: comments, `echo`, and documents that `cat` prints.
 fn unexplained_agents(source: &str) -> Vec<(&'static agents::Cli, Vec<String>)> {
-    let mut found = Vec::new();
+    let mut found: Vec<(&'static agents::Cli, Vec<String>)> = Vec::new();
     if !source
         .lines()
         .any(|line| agents::in_line(line).next().is_some())
@@ -1598,10 +1605,30 @@ fn unexplained_agents(source: &str) -> Vec<(&'static agents::Cli, Vec<String>)> 
             }
         }
         let mut agents = agents::in_line(line).peekable();
-        if agents.peek().is_none() || (only_text(line, false) && !runs_output(line, rest)) {
+        if agents.peek().is_none() {
             continue;
         }
-        found.extend(agents.map(|(cli, at)| (cli, shell::words(&line[at..]).split_off(1))));
+        if only_text(line, false) {
+            documents += usize::from(line.contains('>'));
+            // Past the limit nothing is certainly text.
+            if documents < MAX_FILES && !runs_output(line, rest) {
+                continue;
+            }
+        }
+        for (cli, at) in agents {
+            // Only its own arguments, not those of a command after it.
+            let script = shell::read(&line[at..], &mut Vars::new());
+            let own = script.commands.into_iter().next();
+            let args = own
+                .map(|own| own.words)
+                .unwrap_or_default()
+                .into_iter()
+                .skip(1);
+            match found.iter_mut().find(|(known, _)| known.name == cli.name) {
+                Some((_, known)) => known.extend(args),
+                None => found.push((cli, args.collect())),
+            }
+        }
     }
     found
 }
