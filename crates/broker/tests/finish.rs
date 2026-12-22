@@ -130,6 +130,25 @@ fn a_request_an_ended_session_lost_is_carried_out_by_the_next_session() {
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
 }
 
+/// So does `broker verify`, which reports it open while the server does not answer.
+#[test]
+fn a_request_missing_from_the_queue_is_found_by_verify() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    let reports = broker(&fixture).cascade_all(Duration::from_millis(300));
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].pending.len(), 1, "{reports:?}");
+
+    fixture.github.state.lock().unwrap().probe_status = None;
+    let reports = broker(&fixture).cascade_all(Duration::from_secs(5));
+    assert_eq!(reports[0].verified.len(), 1, "{reports:?}");
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+}
+
 /// A queue that cannot be parsed reads as an empty one. The log still names the request, so it is
 /// carried out, and its secret is not taken for one nobody asked about.
 #[test]
