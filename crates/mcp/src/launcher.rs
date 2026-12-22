@@ -253,17 +253,35 @@ impl Launcher {
             Ok(reports) => {
                 let verified: usize = reports.iter().map(|report| report.verified.len()).sum();
                 let pending: usize = reports.iter().map(|report| report.pending.len()).sum();
-                if pending == 0 {
-                    format!(" and a probe showed each of the {verified} dead")
-                } else {
-                    format!(", {verified} proven dead and {pending} not yet")
-                }
+                // Ended, but not shown dead: expired first, or impossible to revoke.
+                let unproven: usize = reports
+                    .iter()
+                    .map(|report| report.expired.len() + report.rotate.len())
+                    .sum();
+                outcome(verified, pending, unproven)
             }
             Err(error) => {
                 format!("; revoking them failed ({error}): run `sanitaire broker verify`")
             }
         }
     }
+}
+
+/// How a revocation went, to follow "were revoked".
+fn outcome(verified: usize, pending: usize, unproven: usize) -> String {
+    if verified > 0 && pending == 0 && unproven == 0 {
+        return format!(" and a probe showed each of the {verified} dead");
+    }
+    let mut parts = vec![format!("{verified} proven dead")];
+    if pending > 0 {
+        parts.push(format!("{pending} not yet"));
+    }
+    if unproven > 0 {
+        parts.push(format!(
+            "{unproven} closed without proof (see `sanitaire broker status`)"
+        ));
+    }
+    format!(": {}", parts.join(", "))
 }
 
 impl Policy for Launcher {
@@ -399,6 +417,21 @@ impl Policy for Launcher {
         // The server is going away; its credentials need not outlive it.
         if !self.live_grants().is_empty() {
             let _ = self.revoke_held();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outcome;
+
+    #[test]
+    fn only_credentials_a_probe_saw_dead_are_called_dead() {
+        assert_eq!(outcome(2, 0, 0), " and a probe showed each of the 2 dead");
+        for (verified, pending, unproven) in [(0, 0, 0), (1, 1, 0), (1, 0, 1), (0, 0, 1)] {
+            let text = outcome(verified, pending, unproven);
+            assert!(!text.contains("each of"), "{text}");
+            assert!(text.contains(&format!("{verified} proven dead")), "{text}");
         }
     }
 }

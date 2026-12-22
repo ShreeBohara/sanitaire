@@ -210,6 +210,8 @@ pub struct GitHubState {
     pub ignore_revoke: bool,
     /// Grant `administration = write` on top of what was asked.
     pub grant_extra: bool,
+    /// Answer every probe with this status, whatever the token.
+    pub probe_status: Option<u16>,
     /// JWTs that failed verification.
     pub bad_jwts: usize,
 }
@@ -406,6 +408,9 @@ fn github(state: &mut GitHubState, public: &[u8], request: &Request) -> (u16, Va
             }
         }
         ("GET", "/installation/repositories") => {
+            if let Some(status) = state.probe_status {
+                return (status, json!({ "message": "Server Error" }));
+            }
             match request
                 .bearer()
                 .and_then(|token| state.tokens.get_mut(token))

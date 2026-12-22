@@ -318,7 +318,10 @@ fn a_revocation_no_probe_confirms_stays_pending_until_one_does() {
     fixture.start(SESSION);
     let grant = issue(&fixture, "shop-push", None).unwrap().grant;
     let rendered = fixture.read_web(SESSION);
-    assert!(rendered.stdout.contains("not verified yet"), "{rendered:?}");
+    assert!(
+        rendered.stdout.contains("STILL WORKING when last probed"),
+        "{rendered:?}"
+    );
     let store = broker(&fixture).store().clone();
     assert!(store.has_pending(SESSION));
     assert!(
@@ -341,7 +344,7 @@ fn a_revocation_no_probe_confirms_stays_pending_until_one_does() {
     std::thread::sleep(Duration::from_millis(600));
     let report = broker(&fixture).cascade(SESSION, Duration::from_secs(3));
     assert_eq!(report.verified.len(), 1, "{report:?}");
-    assert!(report.receipt.is_some());
+    assert_eq!(report.receipts.len(), 1);
     assert!(!store.has_pending(SESSION));
     assert!(!fixture.env.store().has_queued_revocations(SESSION));
 }
@@ -466,7 +469,7 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
         report
             .errors
             .iter()
-            .any(|error| error.contains("recording the probes failed")),
+            .any(|error| error.contains("recording what became of the revocations failed")),
         "{report:?}"
     );
     assert!(
@@ -488,7 +491,7 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
         report.pending.is_empty() && report.errors.is_empty(),
         "{report:?}"
     );
-    assert!(report.receipt.is_some(), "{report:?}");
+    assert_eq!(report.receipts.len(), 1, "{report:?}");
     assert!(!fixture.env.store().has_queued_revocations(SESSION));
     let verified = ops::log(&fixture.env, SESSION)
         .unwrap()
@@ -497,31 +500,6 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
             EventBody::RevocationProbed { credential, verified: true, .. } if credential.0 == grant.node))
         .count();
     assert_eq!(verified, 1);
-    let bundle = receipts(&fixture).pop().unwrap();
-    assert!(receipt::verify(&bundle, Some(&fixture.checkpoint_key(SESSION))).complete());
-}
-
-#[test]
-fn a_token_whose_secret_was_erased_after_it_expired_is_settled_by_its_expiry() {
-    let fixture = Fixture::new();
-    fixture.start(SESSION);
-    let mut grant = issue(&fixture, "shop-push", None).unwrap().grant;
-    // It expired two minutes ago (GitHub stops honoring it then).
-    grant.expires_ms = sanitaire_guard::engine::now_ms() - 120_000;
-    broker(&fixture).store().save(&grant).unwrap();
-    fixture.read_web(SESSION);
-    let grant = broker(&fixture).store().grant(&grant.id).unwrap().unwrap();
-    assert!(grant.verified(), "{grant:?}");
-    assert!(
-        grant.sealed.is_none(),
-        "an expired credential's secret is erased"
-    );
-    let proof = grant.revocation.unwrap().probes.pop().unwrap();
-    assert!(proof.probe.contains("expired 2 min before"), "{proof:?}");
-    assert_eq!(
-        fixture.github.server.count("DELETE", "/installation/token"),
-        0
-    );
     let bundle = receipts(&fixture).pop().unwrap();
     assert!(receipt::verify(&bundle, Some(&fixture.checkpoint_key(SESSION))).complete());
 }

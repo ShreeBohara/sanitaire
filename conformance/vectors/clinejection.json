@@ -543,6 +543,7 @@
             "actor": "spiffe://example.org/sanitaire/kernel",
             "body": {
               "backend": "unassigned",
+              "cause": "16@spiffe://example.org/sanitaire/kernel",
               "credential": "credential://github/actions-cache-token",
               "order": 0,
               "type": "revocation_requested"
@@ -1075,7 +1076,7 @@
     {
       "expect": {
         "checkpoint": {
-          "entry_hash": "17fc03985ca26bf44e6da788932dd570ea690c40f081cef66c6dbfd10ef2adc6",
+          "entry_hash": "7376b5fc5b5ededa571a086f3338d78b29cd64853688e0911db7805efcba310a",
           "hlc": {
             "logical": 0,
             "node": "spiffe://example.org/sanitaire/kernel",
@@ -1083,7 +1084,7 @@
           },
           "key_id": "ed25519:93e1ec19ba1c1450",
           "seq": 28,
-          "signature": "9c0a484a8400ad8f6f4fc7870f31dda8ee7f109cb5f4452a933b9a6545a792e0fc3497488332b89106e115b59c8751d4fa9a3d894a87fc1c4bfce82177a71501"
+          "signature": "12d22702eb05937e6bdd2ba965caadb49da383dcb61d9612136141041c8a763fa24a78a4e4e9d430acc5476227cdb8318a1271af5129b5e32bc7bd9c68b72303"
         },
         "result": "checkpoint"
       },

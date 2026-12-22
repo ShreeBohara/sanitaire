@@ -14,13 +14,13 @@ use std::{
 use sanitaire_broker::ledger::{self as broker_ledger, Issue, Issuing};
 use sanitaire_guard::{
     engine::BROKER_CREDENTIALS,
-    ops::{Probe, SealedLog},
+    ops::{Closing, Probe, SealedLog},
 };
 use sanitaire_kernel::label;
 use sanitaire_schema::{
     Argument, Confidentiality, DelegationFacts, EdgeKind, EventBody, GateAction, GateRequest,
-    Integrity, KernelConfig, Label, NodeId, NodeKind, Outcome as ActuatorOutcome, Rung, Seiqr,
-    Sensitivity, SinkProfile, Verdict,
+    Integrity, KernelConfig, Label, LogEntry, NodeId, NodeKind, Outcome as ActuatorOutcome, Rung,
+    Seiqr, Sensitivity, SinkProfile, Verdict,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -266,8 +266,6 @@ pub struct Gate {
     require_delegation: bool,
     /// The broker files what it issues through this gateway under this id.
     id: String,
-    /// The gateway's own SPIFFE ID.
-    kernel: String,
 }
 
 impl std::fmt::Debug for Gate {
@@ -289,7 +287,6 @@ impl Gate {
         require_delegation: bool,
     ) -> Result<Self, String> {
         let id = broker_ledger::gateway_id(name);
-        let kernel_id = kernel.kernel.0.clone();
         let ledger = Ledger::open(dir, kernel)?;
         let mut held = BTreeMap::new();
         let mut delegated = BTreeSet::new();
@@ -318,7 +315,6 @@ impl Gate {
             catalog,
             require_delegation,
             id,
-            kernel: kernel_id,
         })
     }
 
@@ -949,10 +945,31 @@ impl broker_ledger::Ledger for Gate {
                     probe.probe.clone(),
                     probe.observed.clone(),
                     probe.verified,
+                    probe.live,
+                    probe.expires_ms,
                 )
             })?;
         }
         Ok(())
+    }
+
+    fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
+        let mut inner = self.lock()?;
+        for closing in closings {
+            inner.ledger.apply(|kernel| {
+                kernel.close_revocation(
+                    &NodeId(closing.credential.clone()),
+                    closing.outcome,
+                    closing.expires_ms,
+                    closing.detail.clone(),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn entries(&self) -> Result<Vec<LogEntry>, String> {
+        self.lock()?.ledger.read_log()
     }
 
     fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
@@ -977,10 +994,6 @@ impl broker_ledger::Ledger for Gate {
             checkpoint_key: info.checkpoint_key,
             policy_hash: info.policy_hash,
         })
-    }
-
-    fn patient_zero(&self) -> String {
-        self.kernel.clone()
     }
 }
 

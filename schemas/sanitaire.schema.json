@@ -394,6 +394,19 @@
               "description": "The credential probed; its revocation must have been requested.",
               "type": "string"
             },
+            "expires_ms": {
+              "description": "When its issuer said it expires, in milliseconds since the Unix epoch, if it does.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "live": {
+              "description": "Whether the observation shows it still works. Not both.",
+              "type": "boolean"
+            },
             "observed": {
               "description": "Observed result, e.g. `401`.",
               "type": "string"
@@ -419,6 +432,45 @@
             "verified"
           ],
           "title": "RecordProbeOp",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Record that work on a revocation ended without proof (§8.3).",
+          "properties": {
+            "credential": {
+              "description": "The credential; its revocation must have been requested.",
+              "type": "string"
+            },
+            "detail": {
+              "description": "What was and was not established, for a person.",
+              "type": "string"
+            },
+            "expires_ms": {
+              "description": "When its issuer said it expires, in milliseconds since the Unix epoch, if it does.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "close_revocation",
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/Unproven",
+              "description": "Why nothing more can be done."
+            }
+          },
+          "required": [
+            "op",
+            "credential",
+            "outcome",
+            "detail"
+          ],
+          "title": "CloseRevocationOp",
           "type": "object"
         },
         {
@@ -1879,6 +1931,13 @@
               "description": "Secret backend that performed the revocation.",
               "type": "string"
             },
+            "cause": {
+              "description": "The `state_changed` event whose fence requested it (§4.3). Absent when an operator or a\nbroker asked for it, whatever the log shows just before.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "credential": {
               "description": "Credential or grant being revoked.",
               "type": "string"
@@ -1918,6 +1977,19 @@
               "description": "Credential probed.",
               "type": "string"
             },
+            "expires_ms": {
+              "description": "When its issuer said it expires, in milliseconds since the Unix epoch, if it does. A\ncredential first seen dead after this may have expired rather than been revoked.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "live": {
+              "description": "Whether the observation shows it still works. Neither this nor `verified` when the\nprobe could not tell, e.g. for a network error.",
+              "type": "boolean"
+            },
             "observed": {
               "description": "Observed result, e.g. `401`.",
               "type": "string"
@@ -1943,6 +2015,45 @@
             "verified"
           ],
           "title": "RevocationProbed",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Work on a revocation ended without a probe showing the credential dead (§8.3). It is not\nproof, and changes no state: containment stays incomplete.",
+          "properties": {
+            "credential": {
+              "description": "The credential, whose revocation was requested.",
+              "type": "string"
+            },
+            "detail": {
+              "description": "What was and was not established, for a person.",
+              "type": "string"
+            },
+            "expires_ms": {
+              "description": "When its issuer said it expires, in milliseconds since the Unix epoch, if it does.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "outcome": {
+              "$ref": "#/$defs/Unproven",
+              "description": "Why nothing more can be done."
+            },
+            "type": {
+              "const": "revocation_closed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "credential",
+            "outcome",
+            "detail"
+          ],
+          "title": "RevocationClosed",
           "type": "object"
         },
         {
@@ -2439,8 +2550,11 @@
           "type": "string"
         },
         "patient_zero": {
-          "description": "Origin of the outbreak.",
-          "type": "string"
+          "description": "Origin of the outbreak. Absent when nothing was exposed: an operator asked.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "policy_hash": {
           "description": "Hash of the policy set in force.",
@@ -2457,7 +2571,6 @@
       },
       "required": [
         "incident",
-        "patient_zero",
         "exposed",
         "cut",
         "actions",
@@ -2592,6 +2705,21 @@
         "revocation_ids"
       ],
       "type": "object"
+    },
+    "Unproven": {
+      "description": "Why work on a revocation ended without proof (§8.3).",
+      "oneOf": [
+        {
+          "const": "expired",
+          "description": "It passed the expiry its issuer set, and no probe has seen it dead.",
+          "type": "string"
+        },
+        {
+          "const": "cannot_revoke",
+          "description": "Its issuer has no way to revoke it: a person must rotate it.",
+          "type": "string"
+        }
+      ]
     },
     "ValueType": {
       "description": "A low-capacity type that an untrusted argument may satisfy a sink's integrity requirement by\n(§5.3). The operator declares it, choosing it so that any value of the type is harmless at the\nsink: an attacker can choose among its values, and nothing else.",

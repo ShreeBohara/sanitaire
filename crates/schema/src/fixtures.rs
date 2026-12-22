@@ -10,7 +10,7 @@ use crate::{
     ApiRequest, ApiResponse, Argument, Checkpoint, ClockConfig, Confidentiality, EdgeKind,
     Endorsement, Event, EventBody, EventId, GateAction, GateRequest, Grant, Hlc, Integrity,
     KernelConfig, Label, LogEntry, NodeId, NodeKind, Outcome, Receipt, Rung, Seiqr, SpecVersion,
-    Verdict,
+    Unproven, Verdict,
 };
 
 const EPISODE: &str = "ep-2026-11-14-clinejection-replay";
@@ -172,6 +172,7 @@ pub fn events() -> Vec<(&'static str, Event)> {
                     derived_from: Some(node(CI_GRANT)),
                     order: 1,
                     backend: "github-app".to_owned(),
+                    cause: Some(event_id(3)),
                 },
             ),
         ),
@@ -185,6 +186,8 @@ pub fn events() -> Vec<(&'static str, Event)> {
                     probe: "GET https://api.github.com/installation/repositories".to_owned(),
                     observed: "401 Bad credentials".to_owned(),
                     verified: true,
+                    live: false,
+                    expires_ms: Some(T0_MS + 3_600_000),
                 },
             ),
         ),
@@ -235,6 +238,19 @@ pub fn events() -> Vec<(&'static str, Event)> {
                 },
             ),
         ),
+        (
+            "event.revocation_closed",
+            event(
+                12,
+                KERNEL,
+                EventBody::RevocationClosed {
+                    credential: node(NPM_TOKEN),
+                    outcome: Unproven::CannotRevoke,
+                    expires_ms: None,
+                    detail: "a static secret: rotate it at its issuer".to_owned(),
+                },
+            ),
+        ),
     ]
 }
 
@@ -270,7 +286,7 @@ fn log_entry() -> LogEntry {
 fn receipt() -> Receipt {
     Receipt {
         incident: "inc-0001".to_owned(),
-        patient_zero: node(TRIAGE_BOT),
+        patient_zero: Some(node(TRIAGE_BOT)),
         exposed: vec![node(RELEASE_AGENT), node(SUMMARIZER), node(TRIAGE_BOT)],
         cut: vec![node(RELEASE_AGENT), node(TRIAGE_BOT)],
         actions: vec![event_id(6)],

@@ -1,30 +1,39 @@
 //! Revocation receipts, and checking them offline.
 //!
-//! A receipt is a session's evidence log up to a signed checkpoint, with a [`Receipt`] naming
-//! the probes that verified each revocation. Everything it claims can be recomputed from the
-//! entries, and the entries are bound to the signature through the hash chain, so a verifier
-//! needs only the guard's checkpoint public key:
+//! A receipt is about one incident: one fence, or one operator's request, and the credentials it
+//! asked to revoke. It carries the ledger's evidence log up to a signed checkpoint. Everything it
+//! claims can be recomputed from the entries, and the entries are bound to the signature through
+//! the hash chain, so a verifier needs only the guard's checkpoint public key:
 //! - the chain links from the first entry, and the checkpoint signature is valid;
 //! - the revoked set is closed under `derives` (INV-4), and within each batch of requests each
 //!   parent was requested before its children (§8.2);
 //! - no agent left exposed, infected or quarantined still holds a high-sensitivity credential
 //!   whose revocation was never requested (INV-1);
-//! - every revocation of a credential the broker issued has a probe that saw it dead (INV-5).
+//! - the receipt names an incident in the log, with the cause the kernel recorded for it;
+//! - each of the incident's credentials has one [`Outcome`], and only a probe that saw a
+//!   credential dead counts as proof (INV-5).
 //!
-//! Credentials the session held that the broker did not issue (a key file, a token it read) are
-//! listed for the user to rotate: nobody probed them.
+//! The log is whole because a cut one could not show that nothing relevant was left out. So a
+//! receipt tells whoever reads it about the whole session, not only the incident.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use sanitaire_guard::engine::BROKER_CREDENTIALS;
 use sanitaire_kernel::evidence;
 use sanitaire_schema::{
-    EdgeKind, EventBody, EventId, LogEntry, NodeId, NodeKind, Receipt, Seiqr, Sensitivity,
+    EdgeKind, EventBody, EventId, LogEntry, NodeId, NodeKind, Receipt, Seiqr, Sensitivity, Unproven,
 };
 use serde::{Deserialize, Serialize};
 
 /// The bundle format this build writes and reads.
-pub const FORMAT: &str = "sanitaire.receipt/v1";
+pub const FORMAT: &str = "sanitaire.receipt/v2";
+
+/// The format before [`FORMAT`], which this build refuses.
+const FORMAT_V1: &str = "sanitaire.receipt/v1";
+
+/// What a person should know before passing a receipt on.
+pub const SHARING: &str = "a receipt holds the session's whole evidence log: file paths, hosts, \
+issue addresses and every decision. Check that before you share it";
 
 /// A receipt with the log it rests on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +43,7 @@ pub struct Bundle {
     pub format: String,
     /// The ledger the log belongs to: a Claude Code session's id, or `gateway:<name>`.
     pub session: String,
-    /// What the log shows, and the checkpoint over it.
+    /// What the log shows about one incident, and the checkpoint over the log.
     pub receipt: Receipt,
     /// The checkpoint public key, in hex. Verify against a key you trust, not this one alone.
     pub checkpoint_key: String,
@@ -42,7 +51,49 @@ pub struct Bundle {
     pub entries: Vec<LogEntry>,
 }
 
-/// One revocation, as the log shows it.
+/// Reads a receipt, refusing any format but [`FORMAT`].
+///
+/// # Errors
+/// Fails if the text is not a receipt of this format, or its log holds an event of a kind this
+/// build does not know.
+pub fn read(text: &[u8]) -> Result<Bundle, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(text).map_err(|error| format!("not a receipt: {error}"))?;
+    let format = value["format"].as_str().unwrap_or_default();
+    if let Some(problem) = format_problem(format) {
+        return Err(problem);
+    }
+    serde_json::from_value(value).map_err(|error| format!("not a {FORMAT} receipt: {error}"))
+}
+
+fn format_problem(format: &str) -> Option<String> {
+    match format {
+        FORMAT => None,
+        FORMAT_V1 => Some(format!(
+            "this is a {FORMAT_V1} receipt, which is no longer accepted: it could count a credential as proven dead when it had only expired. This version reads {FORMAT}"
+        )),
+        _ => Some(format!("format {format:?} is not {FORMAT:?}")),
+    }
+}
+
+/// What became of a revocation, as the log shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// A probe ran and saw it dead: the only outcome that is proof.
+    ProvenDead,
+    /// The expiry its issuer set passed, and no probe saw it dead.
+    Expired,
+    /// The broker issued it from a backend that cannot revoke: rotate it.
+    CannotRevoke,
+    /// The broker did not issue it, so nothing here revokes or probes it: rotate it.
+    NotIssued,
+    /// None of these yet.
+    Open,
+}
+
+/// One revocation, as the log shows it. Times are those of the log's entries, so a probe may have
+/// run a few seconds before the time given for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Revoked {
     /// The credential.
@@ -51,10 +102,64 @@ pub struct Revoked {
     pub derived_from: Option<String>,
     /// Whether the broker issued it.
     pub brokered: bool,
+    /// What became of it.
+    pub outcome: Outcome,
+    /// When its revocation was requested, in milliseconds since the Unix epoch.
+    pub requested_ms: u64,
     /// The probe that saw it dead, and what it saw, if any did.
     pub verified_by: Option<(String, String)>,
     /// Milliseconds from the request to that probe.
     pub zombie_ms: Option<u64>,
+    /// How long after the request it may have worked, in milliseconds: until the first probe that
+    /// saw it dead or, if it only expired, until its expiry. `None` when nothing bounds it.
+    pub window_ms: Option<u64>,
+    /// How long after the request a probe last saw it still working, in milliseconds.
+    pub seen_live_ms: Option<u64>,
+    /// When its issuer said it expires, if the log says so.
+    pub expires_ms: Option<u64>,
+    /// It was first seen dead after it had expired, so nothing shows that the revocation itself
+    /// worked.
+    pub dead_after_expiry: bool,
+    /// What the broker said when it closed the revocation without proof.
+    pub closed: Option<String>,
+}
+
+/// Why an incident's credentials were to be revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cause {
+    /// The `state_changed` event the kernel recorded as the cause.
+    pub event: String,
+    /// The node it fenced.
+    pub node: String,
+    /// The compartment the node moved to.
+    pub to: Seiqr,
+    /// The kernel's reason.
+    pub reason: String,
+    /// The untrusted source the exposure started from, if the log shows one.
+    pub source: Option<String>,
+    /// The first agent that source exposed on the way to the node, if any.
+    pub patient_zero: Option<String>,
+}
+
+/// One fence, or one operator's request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Incident {
+    /// The log entry of its first request, which identifies it.
+    pub seq: u64,
+    /// When that was, in milliseconds since the Unix epoch.
+    pub requested_ms: u64,
+    /// What fenced a holder; `None` when an operator or the broker asked.
+    pub cause: Option<Cause>,
+    /// The credentials it asked to revoke, parents first.
+    pub credentials: Vec<String>,
+}
+
+impl Incident {
+    /// Its identifier in a receipt.
+    #[must_use]
+    pub fn id(&self, session: &str) -> String {
+        format!("revocation:{session}:{}", self.seq)
+    }
 }
 
 /// The verdict on a receipt.
@@ -62,16 +167,20 @@ pub struct Revoked {
 pub struct Verification {
     /// What makes the receipt invalid: no pinned key or another one, a broken chain or signature,
     /// a revoked set not closed under `derives`, children before parents, a fenced holder keeping a
-    /// credential, or a probe the receipt names that does not exist or did not verify.
+    /// credential, or a claim of the receipt that its log does not bear out.
     pub problems: Vec<String>,
     /// The signing key's identifier.
     pub key_id: String,
-    /// Every revocation in the log, in request order.
+    /// The incident the receipt is about, if the log has it.
+    pub incident: Option<Incident>,
+    /// The incident's revocations, in request order.
     pub revocations: Vec<Revoked>,
-    /// Brokered credentials whose revocation no probe has verified.
+    /// The incident's credentials not proven dead, whatever the reason.
     pub unverified: Vec<String>,
-    /// Requested revocations of credentials the broker did not issue: rotate them.
+    /// Those of them nothing here can revoke: rotate them.
     pub rotate: Vec<String>,
+    /// Revocations of other incidents in the same log that are not proven either.
+    pub elsewhere: Vec<Revoked>,
     /// Agents exposed, infected or quarantined at the checkpoint.
     pub fenced: Vec<String>,
 }
@@ -83,20 +192,464 @@ impl Verification {
         self.problems.is_empty()
     }
 
-    /// Valid, and every brokered revocation is verified.
+    /// Valid, and every credential of the incident was proven dead.
     #[must_use]
     pub fn complete(&self) -> bool {
-        self.valid() && self.unverified.is_empty()
+        self.valid() && self.incident.is_some() && self.unverified.is_empty()
     }
 }
 
-#[derive(Default)]
 struct Requested {
     seq: u64,
     wall_ms: u64,
     derived_from: Option<String>,
     /// Which batch of requests it was part of: each starts again at position 0.
     batch: usize,
+}
+
+struct Proof {
+    wall_ms: u64,
+    probe: String,
+    observed: String,
+    event: EventId,
+}
+
+struct Change {
+    seq: u64,
+    node: String,
+    to: Seiqr,
+    reason: String,
+    evidence: Vec<String>,
+}
+
+struct Batch {
+    seq: u64,
+    wall_ms: u64,
+    cause: Option<EventId>,
+    credentials: Vec<String>,
+}
+
+/// Whether a compartment keeps credentials from a node.
+fn is_fenced(compartment: Seiqr) -> bool {
+    matches!(
+        compartment,
+        Seiqr::Exposed | Seiqr::Infected | Seiqr::Quarantined
+    )
+}
+
+/// What a log says about revocations.
+#[derive(Default)]
+struct Replay {
+    problems: Vec<String>,
+    sensitivity: BTreeMap<String, Option<Sensitivity>>,
+    kinds: BTreeMap<String, NodeKind>,
+    derives: Vec<(String, String)>,
+    /// Edges by the event that recorded them: their entry and where they come from.
+    edges: BTreeMap<String, (u64, String)>,
+    changes: Vec<Change>,
+    /// Each change's position in `changes`, by event.
+    changed: BTreeMap<String, usize>,
+    holdings: BTreeMap<String, BTreeSet<String>>,
+    requested: BTreeMap<String, Requested>,
+    batches: Vec<Batch>,
+    proofs: BTreeMap<String, Proof>,
+    seen_live: BTreeMap<String, (u64, u64)>,
+    expires: BTreeMap<String, u64>,
+    closed: BTreeMap<String, (u64, Unproven, String)>,
+    /// Probes by event: whether each verified, and of what.
+    probes: BTreeMap<String, (bool, String)>,
+}
+
+impl Replay {
+    fn of(entries: &[LogEntry]) -> Self {
+        let mut replay = Self::default();
+        for entry in entries {
+            replay.read(entry);
+        }
+        replay
+    }
+
+    fn read(&mut self, entry: &LogEntry) {
+        let event = &entry.event;
+        let wall_ms = event.hlc.wall_ms;
+        match &event.body {
+            EventBody::NodeRegistered {
+                node,
+                kind,
+                sensitivity,
+                ..
+            } => {
+                self.sensitivity.insert(node.0.clone(), *sensitivity);
+                self.kinds.insert(node.0.clone(), *kind);
+            }
+            EventBody::EdgeRecorded { from, to, kind, .. } => {
+                if *kind == EdgeKind::Derives {
+                    self.derives.push((from.0.clone(), to.0.clone()));
+                }
+                self.edges
+                    .insert(event.id.0.clone(), (entry.seq, from.0.clone()));
+            }
+            EventBody::StateChanged {
+                node,
+                to,
+                reason,
+                evidence,
+                ..
+            } => {
+                self.changed.insert(event.id.0.clone(), self.changes.len());
+                self.changes.push(Change {
+                    seq: entry.seq,
+                    node: node.0.clone(),
+                    to: *to,
+                    reason: reason.clone(),
+                    evidence: evidence.iter().map(|id| id.0.clone()).collect(),
+                });
+            }
+            EventBody::Decision {
+                subject,
+                action,
+                resource: Some(resource),
+                verdict: sanitaire_schema::Verdict::Allow,
+                ..
+            } if action == "request_credential" => {
+                self.holdings
+                    .entry(subject.0.clone())
+                    .or_default()
+                    .insert(resource.0.clone());
+            }
+            EventBody::Released { node, .. } => {
+                self.holdings.remove(&node.0);
+            }
+            EventBody::RevocationRequested {
+                credential,
+                derived_from,
+                order,
+                cause,
+                ..
+            } => self.request(
+                entry,
+                &credential.0,
+                derived_from.as_ref(),
+                *order,
+                cause.as_ref(),
+            ),
+            EventBody::RevocationProbed {
+                credential,
+                probe,
+                observed,
+                verified,
+                live,
+                expires_ms,
+            } => {
+                self.probes
+                    .insert(event.id.0.clone(), (*verified, credential.0.clone()));
+                self.require_request(entry.seq, &credential.0, "probed");
+                if let Some(expires_ms) = expires_ms {
+                    self.expires.insert(credential.0.clone(), *expires_ms);
+                }
+                if *live {
+                    self.seen_live
+                        .insert(credential.0.clone(), (entry.seq, wall_ms));
+                }
+                if *verified && *live {
+                    self.problems.push(format!(
+                        "entry {}: a probe says {} is both dead and working",
+                        entry.seq, credential.0
+                    ));
+                } else if *verified {
+                    self.proofs
+                        .entry(credential.0.clone())
+                        .or_insert_with(|| Proof {
+                            wall_ms,
+                            probe: probe.clone(),
+                            observed: observed.clone(),
+                            event: event.id.clone(),
+                        });
+                }
+            }
+            EventBody::RevocationClosed {
+                credential,
+                outcome,
+                expires_ms,
+                detail,
+            } => {
+                self.require_request(entry.seq, &credential.0, "closed");
+                if let Some(expires_ms) = expires_ms {
+                    self.expires.insert(credential.0.clone(), *expires_ms);
+                }
+                if *outcome == Unproven::Expired
+                    && expires_ms.is_none_or(|expires_ms| wall_ms < expires_ms)
+                {
+                    self.problems.push(format!(
+                        "entry {}: {} is said to have expired before its expiry",
+                        entry.seq, credential.0
+                    ));
+                    return;
+                }
+                self.closed
+                    .insert(credential.0.clone(), (entry.seq, *outcome, detail.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn require_request(&mut self, seq: u64, credential: &str, what: &str) {
+        if !self.requested.contains_key(credential) {
+            self.problems.push(format!(
+                "entry {seq}: {credential} is {what} before its revocation is requested"
+            ));
+        }
+    }
+
+    fn request(
+        &mut self,
+        entry: &LogEntry,
+        credential: &str,
+        derived_from: Option<&NodeId>,
+        order: u32,
+        cause: Option<&EventId>,
+    ) {
+        let wall_ms = entry.event.hlc.wall_ms;
+        if order == 0 || self.batches.is_empty() {
+            self.batches.push(Batch {
+                seq: entry.seq,
+                wall_ms,
+                cause: cause.cloned(),
+                credentials: Vec::new(),
+            });
+            if let Some(cause) = cause
+                && !self
+                    .changed
+                    .get(&cause.0)
+                    .is_some_and(|&at| is_fenced(self.changes[at].to))
+            {
+                self.problems.push(format!(
+                    "entry {}: the cause {} is not a state change that fences a node",
+                    entry.seq, cause.0
+                ));
+            }
+        }
+        let batch = self.batches.len();
+        let Some(current) = self.batches.last_mut() else {
+            return;
+        };
+        if current.cause.as_ref() != cause {
+            self.problems.push(format!(
+                "entry {}: {credential} has another cause than the rest of its batch",
+                entry.seq
+            ));
+        }
+        if self.requested.contains_key(credential) {
+            self.problems
+                .push(format!("{credential} is requested twice"));
+            return;
+        }
+        current.credentials.push(credential.to_owned());
+        self.requested.insert(
+            credential.to_owned(),
+            Requested {
+                seq: entry.seq,
+                wall_ms,
+                derived_from: derived_from.map(|node| node.0.clone()),
+                batch,
+            },
+        );
+    }
+
+    /// What became of a credential whose revocation was requested.
+    fn revoked(&self, credential: &str) -> Option<Revoked> {
+        let request = self.requested.get(credential)?;
+        let brokered = credential.starts_with(BROKER_CREDENTIALS);
+        let proof = self.proofs.get(credential);
+        let expires_ms = self.expires.get(credential).copied();
+        let seen_live = self.seen_live.get(credential);
+        // Seen working after it was closed: it is not closed any more.
+        let closed = self
+            .closed
+            .get(credential)
+            .filter(|(seq, ..)| seen_live.is_none_or(|(live, _)| live < seq));
+        let outcome = match (proof, closed) {
+            (Some(_), _) => Outcome::ProvenDead,
+            (None, Some((_, Unproven::Expired, _))) => Outcome::Expired,
+            (None, Some((_, Unproven::CannotRevoke, _))) => Outcome::CannotRevoke,
+            (None, None) if brokered => Outcome::Open,
+            (None, None) => Outcome::NotIssued,
+        };
+        let zombie_ms = proof.map(|proof| proof.wall_ms.saturating_sub(request.wall_ms));
+        Some(Revoked {
+            credential: credential.to_owned(),
+            derived_from: request.derived_from.clone(),
+            brokered,
+            outcome,
+            requested_ms: request.wall_ms,
+            verified_by: proof.map(|proof| (proof.probe.clone(), proof.observed.clone())),
+            zombie_ms,
+            window_ms: match outcome {
+                Outcome::ProvenDead => zombie_ms,
+                Outcome::Expired => {
+                    expires_ms.map(|expires_ms| expires_ms.saturating_sub(request.wall_ms))
+                }
+                _ => None,
+            },
+            seen_live_ms: seen_live.map(|(_, wall_ms)| wall_ms.saturating_sub(request.wall_ms)),
+            expires_ms,
+            dead_after_expiry: proof
+                .zip(expires_ms)
+                .is_some_and(|(proof, expires_ms)| proof.wall_ms >= expires_ms),
+            closed: closed
+                .filter(|_| proof.is_none())
+                .map(|(_, _, detail)| detail.clone()),
+        })
+    }
+
+    fn revocations(&self, credentials: &[String]) -> Vec<Revoked> {
+        credentials
+            .iter()
+            .filter_map(|credential| self.revoked(credential))
+            .collect()
+    }
+
+    fn incident(&self, batch: &Batch) -> Incident {
+        Incident {
+            seq: batch.seq,
+            requested_ms: batch.wall_ms,
+            cause: batch.cause.as_ref().and_then(|cause| self.cause(&cause.0)),
+            credentials: batch.credentials.clone(),
+        }
+    }
+
+    /// The last change of `node` before entry `seq`, optionally only one to exposed.
+    fn last_change(&self, node: &str, seq: u64, exposed: bool) -> Option<&Change> {
+        self.changes
+            .iter()
+            .rev()
+            .filter(|change| change.seq < seq && change.node == node)
+            .find(|change| !exposed || change.to == Seiqr::Exposed)
+    }
+
+    /// The state change `event`, followed back along the edges that carried the exposure to the
+    /// source nothing had exposed.
+    fn cause(&self, event: &str) -> Option<Cause> {
+        let fence = &self.changes[*self.changed.get(event)?];
+        let mut source = None;
+        let mut patient_zero = None;
+        let mut change = Some(fence);
+        while let Some(current) = change {
+            // Infected or quarantined: it was exposed earlier, if at all.
+            let Some(exposure) = (if current.to == Seiqr::Exposed {
+                Some(current)
+            } else {
+                self.last_change(&current.node, current.seq, true)
+            }) else {
+                break;
+            };
+            if self.kinds.get(&exposure.node) == Some(&NodeKind::Agent) {
+                patient_zero = Some(exposure.node.clone());
+            }
+            let Some((seq, from)) = exposure.evidence.iter().find_map(|id| self.edges.get(id))
+            else {
+                break;
+            };
+            source = Some(from.clone());
+            // Each step goes back to an earlier entry, so this ends.
+            change = self
+                .last_change(from, (*seq).min(exposure.seq), false)
+                .filter(|change| is_fenced(change.to));
+        }
+        Some(Cause {
+            event: event.to_owned(),
+            node: fence.node.clone(),
+            to: fence.to,
+            reason: fence.reason.clone(),
+            source,
+            patient_zero,
+        })
+    }
+
+    /// Nodes other than credentials that are exposed, infected or quarantined at the end.
+    fn fenced(&self) -> Vec<String> {
+        let mut compartments: BTreeMap<&str, Seiqr> = BTreeMap::new();
+        for change in &self.changes {
+            compartments.insert(&change.node, change.to);
+        }
+        compartments
+            .into_iter()
+            .filter(|(node, compartment)| {
+                is_fenced(*compartment) && self.kinds.get(*node) != Some(&NodeKind::Credential)
+            })
+            .map(|(node, _)| node.to_owned())
+            .collect()
+    }
+
+    /// The probes that proved an incident's credentials dead, in request order.
+    fn proving(&self, credentials: &[String]) -> Vec<EventId> {
+        credentials
+            .iter()
+            .filter_map(|credential| self.proofs.get(credential))
+            .map(|proof| proof.event.clone())
+            .collect()
+    }
+
+    /// Checks the order and the closure of the revoked set, and that no fenced holder was missed.
+    fn check_invariants(&mut self) {
+        for (parent, child) in &self.derives {
+            let Some(parent_request) = self.requested.get(parent) else {
+                continue;
+            };
+            match self.requested.get(child) {
+                None => self.problems.push(format!(
+                    "{child} was derived from {parent}, which was revoked, but was never revoked itself (INV-4)"
+                )),
+                // Across batches a child may come first: its own holder was fenced earlier.
+                Some(child_request)
+                    if child_request.batch == parent_request.batch
+                        && child_request.seq < parent_request.seq =>
+                {
+                    self.problems.push(format!(
+                        "{child} was requested before its parent {parent} in the same batch (§8.2)"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for holder in self.fenced() {
+            for credential in self.holdings.get(&holder).into_iter().flatten() {
+                let high = self
+                    .sensitivity
+                    .get(credential)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|level| level == Sensitivity::High);
+                if high && !self.requested.contains_key(credential) {
+                    self.problems.push(format!(
+                        "{holder} is fenced but still holds {credential}, whose revocation was never requested (INV-1)"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Every revocation a log requests, in request order, and what became of each.
+#[must_use]
+pub fn revocations(entries: &[LogEntry]) -> Vec<Revoked> {
+    let replay = Replay::of(entries);
+    replay
+        .batches
+        .iter()
+        .flat_map(|batch| replay.revocations(&batch.credentials))
+        .collect()
+}
+
+/// Every incident in a log, oldest first.
+#[must_use]
+pub fn incidents(entries: &[LogEntry]) -> Vec<Incident> {
+    let replay = Replay::of(entries);
+    replay
+        .batches
+        .iter()
+        .map(|batch| replay.incident(batch))
+        .collect()
 }
 
 /// Checks a receipt using nothing but its contents and the pinned checkpoint key, in hex, as
@@ -106,10 +659,7 @@ struct Requested {
 pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
     let receipt = &bundle.receipt;
     let checkpoint = &receipt.checkpoint;
-    let mut problems = Vec::new();
-    if bundle.format != FORMAT {
-        problems.push(format!("format {:?} is not {FORMAT:?}", bundle.format));
-    }
+    let mut problems: Vec<String> = format_problem(&bundle.format).into_iter().collect();
     let key = evidence::parse_public_key(&bundle.checkpoint_key);
     let key_id = key.as_ref().map(evidence::key_id).unwrap_or_default();
     // Who signed it is the point: without a trusted key, a forger could re-sign a doctored log
@@ -147,265 +697,115 @@ pub fn verify(bundle: &Bundle, pinned: Option<&str>) -> Verification {
         problems.extend(evidence::verify_checkpoint(checkpoint, entries, key));
     }
 
-    // Replay what the receipt's claims rest on.
-    let mut sensitivity: BTreeMap<String, Option<Sensitivity>> = BTreeMap::new();
-    let mut kinds: BTreeMap<String, NodeKind> = BTreeMap::new();
-    let mut derives: Vec<(String, String)> = Vec::new();
-    let mut compartments: BTreeMap<String, Seiqr> = BTreeMap::new();
-    let mut holdings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut requested: BTreeMap<String, Requested> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut verified: BTreeMap<String, (u64, u64, String, String, EventId)> = BTreeMap::new();
-    let mut events: BTreeMap<String, (bool, String)> = BTreeMap::new();
-    let mut batch = 0;
-    for entry in entries {
-        let event = &entry.event;
-        match &event.body {
-            EventBody::NodeRegistered {
-                node,
-                kind,
-                sensitivity: level,
-                ..
-            } => {
-                sensitivity.insert(node.0.clone(), *level);
-                kinds.insert(node.0.clone(), *kind);
+    let mut replay = Replay::of(entries);
+    replay.check_invariants();
+    problems.append(&mut replay.problems);
+
+    // What the receipt says about its incident must be what the log says.
+    let fenced = replay.fenced();
+    if receipt.exposed.iter().map(|node| &node.0).ne(&fenced) {
+        problems.push("the receipt's exposed set is not the log's".to_owned());
+    }
+    let incident = replay
+        .batches
+        .iter()
+        .map(|batch| replay.incident(batch))
+        .find(|incident| incident.id(&bundle.session) == receipt.incident);
+    match &incident {
+        None => problems.push(format!(
+            "the receipt is about {}, which is not in its log",
+            receipt.incident
+        )),
+        Some(incident) => {
+            let patient_zero = incident
+                .cause
+                .as_ref()
+                .and_then(|cause| cause.patient_zero.as_ref());
+            if receipt.patient_zero.as_ref().map(|node| &node.0) != patient_zero {
+                problems.push(format!(
+                    "the receipt names {} as patient zero, but its log shows {}",
+                    receipt
+                        .patient_zero
+                        .as_ref()
+                        .map_or("nobody", |node| &node.0),
+                    patient_zero.map_or("nobody", String::as_str)
+                ));
             }
-            EventBody::EdgeRecorded {
-                from,
-                to,
-                kind: EdgeKind::Derives,
-                ..
-            } => derives.push((from.0.clone(), to.0.clone())),
-            EventBody::StateChanged { node, to, .. } => {
-                compartments.insert(node.0.clone(), *to);
-            }
-            EventBody::Decision {
-                subject,
-                action,
-                resource: Some(resource),
-                verdict: sanitaire_schema::Verdict::Allow,
-                ..
-            } if action == "request_credential" => {
-                holdings
-                    .entry(subject.0.clone())
-                    .or_default()
-                    .insert(resource.0.clone());
-            }
-            EventBody::Released { node, .. } => {
-                holdings.remove(&node.0);
-            }
-            EventBody::RevocationRequested {
-                credential,
-                derived_from,
-                order: position,
-                ..
-            } => {
-                if *position == 0 {
-                    batch += 1;
-                }
-                if requested.contains_key(&credential.0) {
-                    problems.push(format!("{} is requested twice", credential.0));
-                    continue;
-                }
-                order.push(credential.0.clone());
-                requested.insert(
-                    credential.0.clone(),
-                    Requested {
-                        seq: entry.seq,
-                        wall_ms: event.hlc.wall_ms,
-                        derived_from: derived_from.as_ref().map(|node| node.0.clone()),
-                        batch,
-                    },
-                );
-            }
-            EventBody::RevocationProbed {
-                credential,
-                probe,
-                observed,
-                verified: true,
-            } => {
-                events.insert(event.id.0.clone(), (true, credential.0.clone()));
-                match requested.get(&credential.0) {
-                    None => problems.push(format!(
-                        "entry {}: {} is probed before its revocation is requested",
-                        entry.seq, credential.0
+            for id in &receipt.probes {
+                match replay.probes.get(&id.0) {
+                    None => problems.push(format!("probe {} is not in the log", id.0)),
+                    Some((false, credential)) => problems.push(format!(
+                        "probe {} of {credential} did not verify its revocation",
+                        id.0
                     )),
-                    Some(_) => {
-                        verified.entry(credential.0.clone()).or_insert((
-                            entry.seq,
-                            event.hlc.wall_ms,
-                            probe.clone(),
-                            observed.clone(),
-                            event.id.clone(),
+                    Some((true, credential)) if !incident.credentials.contains(credential) => {
+                        problems.push(format!(
+                            "probe {} is of {credential}, which is not part of the incident",
+                            id.0
                         ));
                     }
+                    Some((true, _)) => {}
                 }
             }
-            EventBody::RevocationProbed { credential, .. } => {
-                events.insert(event.id.0.clone(), (false, credential.0.clone()));
-            }
-            _ => {}
         }
     }
 
-    for id in &receipt.probes {
-        match events.get(&id.0) {
-            Some((true, _)) => {}
-            Some((false, credential)) => problems.push(format!(
-                "probe {} of {credential} did not verify its revocation",
-                id.0
-            )),
-            None => problems.push(format!("probe {} is not in the log", id.0)),
-        }
-    }
-
-    for (parent, child) in &derives {
-        let Some(parent_request) = requested.get(parent) else {
-            continue;
-        };
-        match requested.get(child) {
-            None => problems.push(format!(
-                "{child} was derived from {parent}, which was revoked, but was never revoked itself (INV-4)"
-            )),
-            // Across batches a child may come first: its own holder was fenced earlier.
-            Some(child_request)
-                if child_request.batch == parent_request.batch
-                    && child_request.seq < parent_request.seq =>
-            {
-                problems.push(format!(
-                    "{child} was requested before its parent {parent} in the same batch (§8.2)"
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-
-    let fenced: Vec<String> = compartments
+    let own: &[String] = incident
+        .as_ref()
+        .map_or(&[], |incident| incident.credentials.as_slice());
+    let revocations = replay.revocations(own);
+    let unproven = |revoked: &&Revoked| revoked.outcome != Outcome::ProvenDead;
+    let unverified = revocations
         .iter()
-        .filter(|(node, compartment)| {
-            matches!(
-                compartment,
-                Seiqr::Exposed | Seiqr::Infected | Seiqr::Quarantined
-            ) && kinds.get(*node) != Some(&NodeKind::Credential)
-        })
-        .map(|(node, _)| node.clone())
+        .filter(unproven)
+        .map(|revoked| revoked.credential.clone())
         .collect();
-    for holder in &fenced {
-        for credential in holdings.get(holder).into_iter().flatten() {
-            let high = sensitivity
-                .get(credential)
-                .copied()
-                .flatten()
-                .is_none_or(|level| level == Sensitivity::High);
-            if high && !requested.contains_key(credential) {
-                problems.push(format!(
-                    "{holder} is fenced but still holds {credential}, whose revocation was never requested (INV-1)"
-                ));
-            }
-        }
-    }
-
-    let mut unverified = Vec::new();
-    let mut rotate = Vec::new();
-    let revocations = order
+    let rotate = revocations
         .iter()
-        .map(|credential| {
-            let request = &requested[credential];
-            let brokered = credential.starts_with(BROKER_CREDENTIALS);
-            let proof = verified.get(credential);
-            if proof.is_none() {
-                if brokered {
-                    unverified.push(credential.clone());
-                } else {
-                    rotate.push(credential.clone());
-                }
-            }
-            Revoked {
-                credential: credential.clone(),
-                derived_from: request.derived_from.clone(),
-                brokered,
-                verified_by: proof
-                    .map(|(_, _, probe, observed, _)| (probe.clone(), observed.clone())),
-                zombie_ms: proof.map(|(_, wall_ms, ..)| wall_ms.saturating_sub(request.wall_ms)),
-            }
-        })
+        .filter(|revoked| matches!(revoked.outcome, Outcome::CannotRevoke | Outcome::NotIssued))
+        .map(|revoked| revoked.credential.clone())
+        .collect();
+    let elsewhere = replay
+        .batches
+        .iter()
+        .flat_map(|batch| replay.revocations(&batch.credentials))
+        .filter(|revoked| !own.contains(&revoked.credential))
+        .filter(|revoked| unproven(&revoked))
         .collect();
     Verification {
         problems,
         key_id,
+        incident,
         revocations,
         unverified,
         rotate,
+        elsewhere,
         fenced,
     }
 }
 
-/// The receipt for a sealed session log: the agents fenced in it, and the probes that verified
-/// each brokered revocation.
+/// The receipt for one incident in a ledger's sealed log.
 #[must_use]
-pub fn build(session: &str, sealed: sanitaire_guard::ops::SealedLog) -> Bundle {
-    build_for(
-        session,
-        sealed,
-        sanitaire_guard::engine::main_agent(session),
-    )
-}
-
-/// The receipt for any ledger's sealed log ([`build`] for a session), naming `fallback` as
-/// patient zero if no agent in the log was fenced.
-#[must_use]
-pub fn build_for(
-    ledger: &str,
+pub fn build(
+    session: &str,
     sealed: sanitaire_guard::ops::SealedLog,
-    fallback: String,
+    incident: &Incident,
 ) -> Bundle {
-    let session = ledger;
-    let mut compartments: BTreeMap<String, Seiqr> = BTreeMap::new();
-    let mut first_fenced: Option<String> = None;
-    let mut verified: BTreeMap<String, EventId> = BTreeMap::new();
-    for entry in &sealed.entries {
-        match &entry.event.body {
-            EventBody::StateChanged { node, to, .. } => {
-                compartments.insert(node.0.clone(), *to);
-                if first_fenced.is_none()
-                    && matches!(to, Seiqr::Exposed | Seiqr::Infected | Seiqr::Quarantined)
-                {
-                    first_fenced = Some(node.0.clone());
-                }
-            }
-            EventBody::RevocationProbed {
-                credential,
-                verified: true,
-                ..
-            } if credential.0.starts_with(BROKER_CREDENTIALS) => {
-                verified
-                    .entry(credential.0.clone())
-                    .or_insert_with(|| entry.event.id.clone());
-            }
-            _ => {}
-        }
-    }
-    let exposed = compartments
-        .iter()
-        .filter(|(_, compartment)| {
-            matches!(
-                compartment,
-                Seiqr::Exposed | Seiqr::Infected | Seiqr::Quarantined
-            )
-        })
-        .map(|(node, _)| NodeId(node.clone()))
-        .collect();
-    let seq = sealed.checkpoint.seq;
+    let replay = Replay::of(&sealed.entries);
     Bundle {
         format: FORMAT.to_owned(),
         session: session.to_owned(),
         receipt: Receipt {
-            incident: format!("revocation:{session}:{seq}"),
-            patient_zero: NodeId(first_fenced.unwrap_or(fallback)),
-            exposed,
+            incident: incident.id(session),
+            patient_zero: incident
+                .cause
+                .as_ref()
+                .and_then(|cause| cause.patient_zero.clone())
+                .map(NodeId),
+            exposed: replay.fenced().into_iter().map(NodeId).collect(),
             cut: Vec::new(),
             actions: Vec::new(),
-            probes: verified.into_values().collect(),
+            probes: replay.proving(&incident.credentials),
             policy_hash: sealed.policy_hash,
             checkpoint: sealed.checkpoint,
         },

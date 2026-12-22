@@ -157,6 +157,30 @@ fn the_timeline_and_files_views_read_the_log_and_the_ledger() {
 }
 
 #[test]
+fn a_log_with_an_entry_it_cannot_read_is_refused_not_shown_with_a_hole() {
+    let (_root, mut app) = demo_app();
+    let key = app.selected_view().unwrap().key.clone();
+    let log = app.env.store().session_dir(&key).join("log.jsonl");
+    let mut text = std::fs::read_to_string(&log).unwrap();
+    // Half an entry at the end is one being written, not a problem.
+    std::fs::write(&log, format!("{text}{{\"seq\":")).unwrap();
+    let now = app.now_ms;
+    app.refresh_at(now);
+    press(&mut app, "3");
+    assert!(screen(&app).contains("susceptible → exposed"));
+    text.push_str("{\"type\":\"from_the_future\"}\n");
+    std::fs::write(&log, text).unwrap();
+    app.refresh_at(now);
+    let shown = screen(&app);
+    assert!(
+        shown.contains("cannot be read") && !shown.contains("susceptible → exposed"),
+        "{shown}"
+    );
+    press(&mut app, "4");
+    assert!(screen(&app).contains("unknown: the evidence log cannot be read"));
+}
+
+#[test]
 fn approving_takes_the_number_on_screen_and_binds_to_one_call() {
     let (_root, mut app) = demo_app();
     let key = app.selected_view().unwrap().key.clone();

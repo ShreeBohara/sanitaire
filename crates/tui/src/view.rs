@@ -16,7 +16,7 @@ use sanitaire_guard::session::Agent;
 use sanitaire_schema::Seiqr;
 
 use crate::app::{App, Dialog, Focus, Tab, plural};
-use crate::data::{SessionView, Tone, ago, short, trim_reason};
+use crate::data::{SessionView, Standing, Tone, ago, short, trim_reason};
 use crate::theme::{Theme, compromised, glyph, word};
 
 /// Draws one frame.
@@ -523,7 +523,11 @@ fn overview(view: &SessionView, app: &App, theme: Theme, width: usize) -> Vec<Li
                 stats.denied,
                 stats.asked,
                 stats.approved,
-                if entries == 1 { "1 entry".to_owned() } else { format!("{entries} entries") },
+                match app.detail.as_ref().and_then(|detail| detail.log_problem.as_ref()) {
+                    Some(_) => "an unknown number of entries".to_owned(),
+                    None if entries == 1 => "1 entry".to_owned(),
+                    None => format!("{entries} entries"),
+                },
             ),
             muted(theme),
         )],
@@ -594,6 +598,19 @@ fn timeline(app: &App, theme: Theme, width: usize) -> Vec<Line<'static>> {
     let Some(detail) = &app.detail else {
         return Vec::new();
     };
+    if let Some(problem) = &detail.log_problem {
+        return flow(
+            Vec::new(),
+            vec![Span::styled(
+                format!(
+                    "The evidence log cannot be read, so none of it is shown: {problem}. A newer version of Sanitaire may have written it."
+                ),
+                Style::new().fg(theme.refused()),
+            )],
+            0,
+            width,
+        );
+    }
     let entries = if detail.log_entries == 1 {
         "1 entry".to_owned()
     } else {
@@ -715,7 +732,16 @@ fn files(view: &SessionView, app: &App, theme: Theme, width: usize) -> Vec<Line<
         .as_ref()
         .map(|detail| detail.revocations.as_slice())
         .unwrap_or_default();
-    if revocations.is_empty() {
+    let unreadable = app
+        .detail
+        .as_ref()
+        .is_some_and(|detail| detail.log_problem.is_some());
+    if unreadable {
+        lines.push(Line::styled(
+            "  unknown: the evidence log cannot be read",
+            Style::new().fg(theme.refused()),
+        ));
+    } else if revocations.is_empty() {
         lines.push(Line::styled("  none", muted(theme)));
     }
     for credential in revocations {
@@ -737,15 +763,17 @@ fn files(view: &SessionView, app: &App, theme: Theme, width: usize) -> Vec<Line<
     if !brokered.is_empty() {
         lines.push(Line::raw(""));
         lines.push(section("Revoked by the broker".to_owned(), theme));
-        for (credential, verified) in brokered {
-            let (mark, color, note) = if *verified {
-                ("  ✓ ", theme.good(), "· a probe showed it dead")
-            } else {
-                (
+        for (credential, standing) in brokered {
+            let (mark, color, note) = match standing {
+                Standing::Dead => ("  ✓ ", theme.good(), "· a probe showed it dead".to_owned()),
+                Standing::Unproven(why) => {
+                    ("  ● ", theme.refused(), format!("· not proven dead: {why}"))
+                }
+                Standing::Open => (
                     "  ◌ ",
                     theme.waiting(),
-                    "· not verified yet: sanitaire broker verify",
-                )
+                    "· not verified yet: sanitaire broker verify".to_owned(),
+                ),
             };
             lines.extend(flow(
                 vec![Span::styled(mark, Style::new().fg(color))],

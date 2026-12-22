@@ -230,6 +230,38 @@ async fn each_caller_gets_its_own_credential_and_loses_it_when_exposed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn callers_exposed_at_once_get_a_receipt_each_naming_themselves() {
+    let (gateway, bao) = start(&[]).await;
+    for caller in [MAILER, OTHER] {
+        gateway.tool("vault", caller, "read_note", json!({})).await;
+    }
+    assert_eq!(bao.live_tokens(), 2);
+    tokio::join!(
+        gateway.tool("web", MAILER, "fetch_page", json!({})),
+        gateway.tool("web", OTHER, "fetch_page", json!({})),
+    );
+    eventually("both receipts are written", || {
+        receipts(gateway.home.path()).len() == 2
+    })
+    .await;
+    let mut named: Vec<String> = receipts(gateway.home.path())
+        .into_iter()
+        .map(|bundle| {
+            let holder = bundle.receipt.patient_zero.clone().unwrap().0;
+            let verification = verify(&bundle, Some(&bundle.checkpoint_key));
+            assert!(verification.complete(), "{verification:?}");
+            let cause = verification.incident.unwrap().cause.unwrap();
+            assert_eq!(cause.node, holder);
+            holder
+        })
+        .collect();
+    named.sort();
+    let mut both = vec![MAILER.to_owned(), OTHER.to_owned()];
+    both.sort();
+    assert_eq!(named, both);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_low_sensitivity_credential_survives_exposure() {
     let bao = MockBao::start();
     let url = bao.server.url.clone();

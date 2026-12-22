@@ -142,6 +142,14 @@ class RecordProbeOp(BaseModel):
     """
     The credential probed; its revocation must have been requested.
     """
+    expires_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+    """
+    live: bool | None = None
+    """
+    Whether the observation shows it still works. Not both.
+    """
     observed: str
     """
     Observed result, e.g. `401`.
@@ -515,6 +523,11 @@ class RevocationRequested(BaseModel):
     """
     Secret backend that performed the revocation.
     """
+    cause: str | None = None
+    """
+    The `state_changed` event whose fence requested it (§4.3). Absent when an operator or a
+    broker asked for it, whatever the log shows just before.
+    """
     credential: str
     """
     Credential or grant being revoked.
@@ -541,6 +554,16 @@ class RevocationProbed(BaseModel):
     credential: str
     """
     Credential probed.
+    """
+    expires_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    When its issuer said it expires, in milliseconds since the Unix epoch, if it does. A
+    credential first seen dead after this may have expired rather than been revoked.
+    """
+    live: bool | None = None
+    """
+    Whether the observation shows it still works. Neither this nor `verified` when the
+    probe could not tell, e.g. for a network error.
     """
     observed: str
     """
@@ -784,6 +807,21 @@ class SpecVersion(StrEnum):
     field_0_1 = "0.1"
 
 
+class Unproven(StrEnum):
+    """
+    Why work on a revocation ended without proof (§8.3).
+    """
+
+    expired = "expired"
+    """
+    It passed the expiry its issuer set, and no probe has seen it dead.
+    """
+    cannot_revoke = "cannot_revoke"
+    """
+    Its issuer has no way to revoke it: a person must rotate it.
+    """
+
+
 class BooleanType(BaseModel):
     """
     `true` or `false`.
@@ -948,6 +986,33 @@ class ContainOp(BaseModel):
     target: str
     """
     Node contained.
+    """
+
+
+class CloseRevocationOp(BaseModel):
+    """
+    Record that work on a revocation ended without proof (§8.3).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    credential: str
+    """
+    The credential; its revocation must have been requested.
+    """
+    detail: str
+    """
+    What was and was not established, for a person.
+    """
+    expires_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+    """
+    op: Literal["close_revocation"]
+    outcome: Unproven
+    """
+    Why nothing more can be done.
     """
 
 
@@ -1285,6 +1350,34 @@ class ContainmentAction(BaseModel):
     type: Literal["containment_action"]
 
 
+class RevocationClosed(BaseModel):
+    """
+    Work on a revocation ended without a probe showing the credential dead (§8.3). It is not
+    proof, and changes no state: containment stays incomplete.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    credential: str
+    """
+    The credential, whose revocation was requested.
+    """
+    detail: str
+    """
+    What was and was not established, for a person.
+    """
+    expires_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+    """
+    outcome: Unproven
+    """
+    Why nothing more can be done.
+    """
+    type: Literal["revocation_closed"]
+
+
 class Delegated(BaseModel):
     """
     Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`
@@ -1448,9 +1541,9 @@ class Receipt(BaseModel):
     """
     Incident identifier.
     """
-    patient_zero: str
+    patient_zero: str | None = None
     """
-    Origin of the outbreak.
+    Origin of the outbreak. Absent when nothing was exposed: an operator asked.
     """
     policy_hash: str
     """
@@ -1841,6 +1934,7 @@ type EventBody = (
     | ContainmentAction
     | RevocationRequested
     | RevocationProbed
+    | RevocationClosed
     | Delegated
     | DelegationRevoked
     | Released
@@ -2025,6 +2119,7 @@ type ApiRequest = (
     | DerivationClosureOp
     | RevokeOp
     | RecordProbeOp
+    | CloseRevocationOp
     | CheckpointOp
     | LogOp
     | VerifyLogOp

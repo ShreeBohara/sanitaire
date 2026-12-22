@@ -1,0 +1,584 @@
+//! What a receipt, a notice and the broker's records may claim about a revocation (ADR-0024).
+//!
+//! Receipts, grants and log entries are read as JSON here, as someone other than the broker would
+//! read them.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+mod support;
+
+use std::time::Duration;
+
+use sanitaire_broker::{Broker, IssueRequest, receipt};
+use sanitaire_guard::{engine::now_ms, ops};
+use serde_json::{Value, json};
+use support::Fixture;
+
+const SESSION: &str = "0d6b2f7e-3a51-4c94-8e07-5b9c1f2d3a48";
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+const BUDGET: Duration = Duration::from_secs(3);
+
+fn broker(fixture: &Fixture) -> Broker {
+    Broker::open(&fixture.env).unwrap().expect("broker.toml")
+}
+
+/// Issues a credential to the session's main agent, and returns its grant's id and node.
+fn issue(fixture: &Fixture, credential: &str) -> (String, String) {
+    let issued = broker(fixture)
+        .issue(&IssueRequest {
+            credential: credential.to_owned(),
+            session: SESSION.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        })
+        .unwrap();
+    (issued.grant.id, issued.grant.node)
+}
+
+fn grant(fixture: &Fixture, id: &str) -> Value {
+    let path = fixture.env.state.join(format!("broker/grants/{id}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Rewrites a stored grant, as time passing would.
+fn change(fixture: &Fixture, id: &str, edit: impl Fn(&mut Value)) {
+    let path = fixture.env.state.join(format!("broker/grants/{id}.json"));
+    let mut value = grant(fixture, id);
+    edit(&mut value);
+    std::fs::write(path, value.to_string()).unwrap();
+}
+
+/// Makes a grant expire `ago` milliseconds ago, with its next probe due now.
+fn expire(fixture: &Fixture, id: &str, ago: u64) {
+    change(fixture, id, |grant| {
+        grant["expires_ms"] = json!(now_ms() - ago);
+        if grant["revocation"].is_object() {
+            grant["revocation"]["next_ms"] = json!(0);
+        }
+    });
+}
+
+/// The bodies of the log's events of one type.
+fn events(fixture: &Fixture, kind: &str) -> Vec<Value> {
+    ops::log(&fixture.env, SESSION)
+        .unwrap()
+        .iter()
+        .map(|entry| serde_json::to_value(&entry.event.body).unwrap())
+        .filter(|body| body["type"] == kind)
+        .collect()
+}
+
+/// The receipts written, oldest incident first.
+fn receipts(fixture: &Fixture) -> Vec<Value> {
+    let mut receipts: Vec<(u64, Value)> =
+        std::fs::read_dir(fixture.env.state.join("broker/receipts"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| {
+                        let modified = entry.metadata().unwrap().modified().unwrap();
+                        let at = modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos();
+                        let value =
+                            serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+                        (u64::try_from(at).unwrap(), value)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    receipts.sort_by_key(|(at, _)| *at);
+    receipts.into_iter().map(|(_, value)| value).collect()
+}
+
+/// The verdict on a receipt, as JSON.
+fn verdict(fixture: &Fixture, receipt: &Value) -> (bool, bool, Value) {
+    let bundle: receipt::Bundle = serde_json::from_value(receipt.clone()).unwrap();
+    let verification = receipt::verify(&bundle, Some(&fixture.checkpoint_key(SESSION)));
+    (
+        verification.valid(),
+        verification.complete(),
+        serde_json::to_value(&verification).unwrap(),
+    )
+}
+
+fn probes_sent(fixture: &Fixture) -> usize {
+    fixture
+        .github
+        .server
+        .count("GET", "/installation/repositories")
+}
+
+/// GitHub stops honoring every token, as it does at their expiry.
+fn github_forgets(fixture: &Fixture) {
+    for token in fixture.github.state.lock().unwrap().tokens.values_mut() {
+        token.revoked = true;
+        token.lag = 0;
+    }
+}
+
+// ----- Expiry is not proof --------------------------------------------------------------------
+
+#[test]
+fn an_expired_credential_nobody_can_probe_is_closed_without_proof() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, node) = issue(&fixture, "shop-push");
+    expire(&fixture, &id, 2 * MINUTE);
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("sealed");
+    });
+    let before = probes_sent(&fixture);
+    let rendered = fixture.read_web(SESSION);
+
+    assert_eq!(probes_sent(&fixture), before, "no probe could run");
+    assert_eq!(
+        events(&fixture, "revocation_probed"),
+        Vec::<Value>::new(),
+        "so none may be recorded"
+    );
+    let closed = events(&fixture, "revocation_closed");
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0]["credential"], node.as_str());
+    assert_eq!(closed[0]["outcome"], "expired");
+    assert!(
+        rendered
+            .stdout
+            .contains("expired before any probe saw them dead, so not proven"),
+        "{rendered:?}"
+    );
+
+    let receipts = receipts(&fixture);
+    assert_eq!(receipts.len(), 1);
+    let (valid, complete, verification) = verdict(&fixture, &receipts[0]);
+    assert!(valid, "{verification}");
+    assert!(!complete, "expiry is not proof");
+    assert_eq!(verification["revocations"][0]["outcome"], "expired");
+    assert_eq!(verification["revocations"][0]["window_ms"], 0);
+    assert_eq!(verification["unverified"], json!([node]));
+}
+
+#[test]
+fn a_probe_after_expiry_is_proof_of_death_but_not_of_revocation() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    expire(&fixture, &id, 2 * MINUTE);
+    github_forgets(&fixture);
+    let before = probes_sent(&fixture);
+    let rendered = fixture.read_web(SESSION);
+
+    assert_eq!(
+        probes_sent(&fixture),
+        before + 1,
+        "the kept secret lets a probe run"
+    );
+    assert!(
+        rendered
+            .stdout
+            .contains("nothing shows the revocation itself worked"),
+        "{rendered:?}"
+    );
+    let (_, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+    assert!(complete, "{verification}");
+    assert_eq!(verification["revocations"][0]["outcome"], "proven_dead");
+    assert_eq!(verification["revocations"][0]["dead_after_expiry"], true);
+    assert!(
+        grant(&fixture, &id).get("sealed").is_none(),
+        "proven dead, so the secret is erased"
+    );
+}
+
+// ----- A revocation always ends ---------------------------------------------------------------
+
+/// A session whose credential GitHub revoked while every probe failed.
+fn accepted_but_never_probed() -> (Fixture, String) {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.github.live_tokens(), 0, "GitHub accepted it");
+    assert!(broker(&fixture).store().has_pending(SESSION));
+    (fixture, id)
+}
+
+#[test]
+fn a_revocation_no_probe_settled_before_expiry_is_settled_after_it() {
+    let (fixture, id) = accepted_but_never_probed();
+    // The token expires, and only then does GitHub answer again.
+    expire(&fixture, &id, 2 * MINUTE);
+    fixture.github.state.lock().unwrap().probe_status = None;
+    broker(&fixture).cascade(SESSION, BUDGET);
+
+    let grant = grant(&fixture, &id);
+    assert!(
+        grant["revocation"]["verified_ms"].is_u64(),
+        "a later probe settles it: {grant}"
+    );
+    assert!(!broker(&fixture).store().has_pending(SESSION));
+    assert_eq!(receipts(&fixture).len(), 1);
+}
+
+#[test]
+fn the_secret_is_kept_for_a_day_and_erased_only_after_one_more_probe() {
+    let (fixture, id) = accepted_but_never_probed();
+    expire(&fixture, &id, 23 * HOUR);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    let kept = grant(&fixture, &id);
+    assert!(kept["sealed"].is_string(), "{kept}");
+    assert!(broker(&fixture).store().has_pending(SESSION));
+
+    // Nothing ran for days. One last probe still comes before the secret goes.
+    expire(&fixture, &id, 90 * HOUR);
+    let before = probes_sent(&fixture);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(probes_sent(&fixture), before + 1);
+    let closed = grant(&fixture, &id);
+    assert!(closed.get("sealed").is_none(), "{closed}");
+    assert!(!broker(&fixture).store().has_pending(SESSION));
+    assert!(!fixture.env.store().has_queued_revocations(SESSION));
+    let (valid, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+    assert!(valid && !complete, "{verification}");
+    assert_eq!(verification["revocations"][0]["outcome"], "expired");
+}
+
+#[test]
+fn a_credential_working_after_its_expiry_is_never_closed_as_expired() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, node) = issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.read_web(SESSION);
+    expire(&fixture, &id, 90 * HOUR);
+    let report = broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    let notice = report.notice().unwrap();
+    assert!(
+        notice.contains("working after the expiry their issuer set") && notice.contains(&node),
+        "{notice}"
+    );
+    // A probe that cannot tell does not undo what the one before it saw.
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    expire(&fixture, &id, 91 * HOUR);
+    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    let open = grant(&fixture, &id);
+    assert!(open["sealed"].is_string(), "still needed to probe: {open}");
+    assert_eq!(events(&fixture, "revocation_closed"), Vec::<Value>::new());
+    assert!(receipts(&fixture).is_empty(), "nothing has ended");
+
+    // Once a probe sees it dead, it ends.
+    fixture.github.state.lock().unwrap().probe_status = None;
+    github_forgets(&fixture);
+    expire(&fixture, &id, 92 * HOUR);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert_eq!(receipts(&fixture).len(), 1);
+}
+
+#[test]
+fn a_live_probe_before_expiry_does_not_keep_a_revocation_open_for_good() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.read_web(SESSION);
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    expire(&fixture, &id, 25 * HOUR);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    let (valid, complete, verification) = verdict(&fixture, &receipts(&fixture)[0]);
+    assert!(valid && !complete, "{verification}");
+    let revoked = &verification["revocations"][0];
+    assert_eq!(revoked["outcome"], "expired");
+    assert!(
+        revoked["seen_live_ms"].is_u64(),
+        "and the receipt still says it was seen working: {revoked}"
+    );
+}
+
+#[test]
+fn a_secret_nobody_asked_to_revoke_goes_a_day_after_expiry() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (old, _) = issue(&fixture, "shop-push");
+    let (recent, _) = issue(&fixture, "shop-read");
+    expire(&fixture, &old, 25 * HOUR);
+    expire(&fixture, &recent, HOUR);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert!(grant(&fixture, &old).get("sealed").is_none());
+    assert!(grant(&fixture, &recent)["sealed"].is_string());
+
+    // One another session has queued is left for its last probe.
+    let other = "7e1a9c30-55d2-4b7f-a6c8-2f4e6d8b0a19";
+    fixture.start(other);
+    let queued = broker(&fixture)
+        .issue(&IssueRequest {
+            credential: "shop-push".to_owned(),
+            session: other.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        })
+        .unwrap()
+        .grant
+        .id;
+    fixture.read_web_with(other, &sanitaire_guard::NoRevoker);
+    expire(&fixture, &queued, 25 * HOUR);
+    broker(&fixture).cascade(SESSION, BUDGET);
+    assert!(grant(&fixture, &queued)["sealed"].is_string());
+}
+
+// ----- What a probe saw is said at once -------------------------------------------------------
+
+#[test]
+fn the_first_live_probe_is_reported_as_still_working() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, node) = issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    let rendered = fixture.read_web(SESSION);
+    assert!(
+        rendered.stdout.contains("STILL WORKING when last probed")
+            && rendered.stdout.contains(&node),
+        "{rendered:?}"
+    );
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    assert_eq!(stored.status(now_ms()), "STILL WORKING when last probed");
+    let live: Vec<Value> = events(&fixture, "revocation_probed");
+    assert!(
+        !live.is_empty() && live.iter().all(|probe| probe["live"] == true),
+        "{live:?}"
+    );
+}
+
+#[test]
+fn a_probe_that_could_not_tell_is_not_reported_as_still_working() {
+    let (fixture, id) = accepted_but_never_probed();
+    let stored = broker(&fixture).store().grant(&id).unwrap().unwrap();
+    assert_eq!(stored.status(now_ms()), "revoked, not yet verified");
+    assert!(
+        events(&fixture, "revocation_probed")
+            .iter()
+            .all(|probe| probe.get("live").is_none())
+    );
+}
+
+// ----- One receipt per incident, with its own cause -------------------------------------------
+
+#[test]
+fn an_operators_request_is_not_blamed_on_an_earlier_exposure() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (_, first) = issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    ops::release(&fixture.env, SESSION).unwrap();
+    let (id, second) = issue(&fixture, "shop-push");
+    broker(&fixture)
+        .revoke(std::slice::from_ref(&id), BUDGET)
+        .unwrap();
+
+    let receipts = receipts(&fixture);
+    assert_eq!(receipts.len(), 2);
+    let main = format!("agent://claude-code/{SESSION}");
+    let (_, complete, fence) = verdict(&fixture, &receipts[0]);
+    assert!(complete, "{fence}");
+    assert_eq!(receipts[0]["receipt"]["patient_zero"], main.as_str());
+    assert_eq!(fence["incident"]["credentials"], json!([first]));
+    assert_eq!(fence["incident"]["cause"]["node"], main.as_str());
+    assert!(
+        fence["incident"]["cause"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("forum.example.net"),
+        "{fence}"
+    );
+
+    let (_, complete, operator) = verdict(&fixture, &receipts[1]);
+    assert!(complete, "{operator}");
+    assert!(
+        receipts[1]["receipt"].get("patient_zero").is_none(),
+        "nothing exposed it: {}",
+        receipts[1]["receipt"]
+    );
+    assert_eq!(operator["incident"]["cause"], Value::Null);
+    assert_eq!(operator["incident"]["credentials"], json!([second]));
+}
+
+#[test]
+fn a_receipt_covers_its_own_incident_and_lists_what_is_open_elsewhere() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (_, stuck) = issue(&fixture, "manifest");
+    let (id, _) = issue(&fixture, "shop-push");
+    // An operator revokes one; then the session is exposed and the static one cannot be revoked.
+    broker(&fixture)
+        .revoke(std::slice::from_ref(&id), BUDGET)
+        .unwrap();
+    fixture.read_web(SESSION);
+    let receipts = receipts(&fixture);
+    assert_eq!(receipts.len(), 2);
+    let (valid, complete, fence) = verdict(&fixture, &receipts[1]);
+    assert!(valid && !complete, "{fence}");
+    assert_eq!(fence["rotate"], json!([stuck]));
+    // The first receipt's incident stays complete, whatever happened later.
+    assert!(verdict(&fixture, &receipts[0]).1);
+
+    // A receipt that claims another incident's cause or credentials is not valid.
+    let mut swapped = receipts[1].clone();
+    swapped["receipt"]["incident"] = receipts[0]["receipt"]["incident"].clone();
+    let (valid, _, verification) = verdict(&fixture, &swapped);
+    assert!(!valid, "{verification}");
+    let mut unknown = receipts[0].clone();
+    unknown["receipt"]["incident"] = json!("revocation:elsewhere:1");
+    assert!(!verdict(&fixture, &unknown).0);
+}
+
+#[test]
+fn a_receipt_in_the_old_format_is_refused_and_says_why() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let mut old = receipts(&fixture).pop().unwrap();
+    assert_eq!(old["format"], "sanitaire.receipt/v2");
+    assert!(receipt::read(old.to_string().as_bytes()).is_ok());
+    old["format"] = json!("sanitaire.receipt/v1");
+    let error = receipt::read(old.to_string().as_bytes()).unwrap_err();
+    assert!(
+        error.contains("sanitaire.receipt/v1") && error.contains("no longer accepted"),
+        "{error}"
+    );
+    assert!(!verdict(&fixture, &old).0);
+}
+
+#[test]
+fn a_receipt_with_an_event_of_an_unknown_kind_is_refused() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let mut newer = receipts(&fixture).pop().unwrap();
+    let mut entry = newer["entries"][0].clone();
+    entry["event"]["body"] = json!({ "type": "from_the_future" });
+    newer["entries"].as_array_mut().unwrap().push(entry);
+    let error = receipt::read(newer.to_string().as_bytes()).unwrap_err();
+    assert!(error.contains("from_the_future"), "{error}");
+}
+
+/// Two agents, each holding a credential, exposed by two sources within one commit; then an
+/// operator's request. Each incident has its own cause, whatever its place in the log.
+#[test]
+fn agents_fenced_together_get_a_receipt_each_naming_their_own_source() {
+    use sanitaire_kernel::Kernel;
+    use sanitaire_schema::{
+        ClockConfig, Confidentiality, EdgeKind, GateAction, GateRequest, Integrity, KernelConfig,
+        Label, NodeId, NodeKind, Sensitivity, Verdict,
+    };
+
+    let node = |id: &str| NodeId(id.to_owned());
+    let mut kernel = Kernel::new(KernelConfig {
+        kernel: node("spiffe://example.org/sanitaire/test"),
+        episode: "together".to_owned(),
+        clock: ClockConfig::Manual {
+            start_ms: 1_795_000_000_000,
+            step_ms: 1,
+        },
+        key_seed: Some("07".repeat(32)),
+        policies: String::new(),
+        trusted_kernels: Vec::new(),
+        trust_domains: std::collections::BTreeMap::new(),
+    })
+    .unwrap();
+    let third = "credential://broker/reports/g-3";
+    let pairs = [
+        (
+            "agent://a",
+            "feed://one.example.net",
+            "credential://broker/reports/g-1",
+        ),
+        (
+            "agent://b",
+            "feed://two.example.net",
+            "credential://broker/reports/g-2",
+        ),
+    ];
+    for (agent, feed, credential) in pairs {
+        for (id, kind, level) in [
+            (agent, NodeKind::Agent, None),
+            (feed, NodeKind::Feed, None),
+            (credential, NodeKind::Credential, Some(Sensitivity::High)),
+        ] {
+            kernel.register_node(node(id), kind, level, None).unwrap();
+        }
+        let ruling = kernel
+            .decide(&GateRequest {
+                subject: node(agent),
+                action: GateAction::RequestCredential,
+                resource: node(credential),
+                arguments: std::collections::BTreeMap::new(),
+                recipient: None,
+            })
+            .unwrap();
+        assert_eq!(ruling.verdict, Verdict::Allow);
+    }
+    kernel
+        .register_node(
+            node(third),
+            NodeKind::Credential,
+            Some(Sensitivity::High),
+            None,
+        )
+        .unwrap();
+    for (agent, feed, _) in pairs {
+        let label = Label {
+            integrity: Integrity::Untrusted,
+            confidentiality: Confidentiality::Public,
+            origins: std::iter::once(node(feed)).collect(),
+            endorsements: Vec::new(),
+        };
+        kernel
+            .record_edge(&node(feed), &node(agent), EdgeKind::Reads, label)
+            .unwrap();
+    }
+    kernel.revoke(&node(third), "test".to_owned()).unwrap();
+
+    let incidents = receipt::incidents(kernel.log());
+    assert_eq!(incidents.len(), 3, "{incidents:?}");
+    for (incident, (agent, feed, credential)) in incidents.iter().zip(pairs) {
+        let cause = incident.cause.as_ref().unwrap();
+        assert_eq!(cause.patient_zero.as_deref(), Some(agent));
+        assert_eq!(cause.source.as_deref(), Some(feed));
+        assert_eq!(incident.credentials, [credential]);
+    }
+    assert_eq!(incidents[2].cause, None, "an operator asked");
+
+    let checkpoint = kernel.checkpoint().unwrap();
+    let info = kernel.info().unwrap();
+    let bundle = receipt::build(
+        "together",
+        ops::SealedLog {
+            entries: kernel.log().to_vec(),
+            checkpoint,
+            checkpoint_key: info.checkpoint_key.clone(),
+            policy_hash: info.policy_hash,
+        },
+        &incidents[1],
+    );
+    let verification = receipt::verify(&bundle, Some(&info.checkpoint_key));
+    assert!(verification.valid(), "{verification:?}");
+    assert_eq!(verification.unverified, [pairs[1].2]);
+    assert_eq!(
+        verification
+            .elsewhere
+            .iter()
+            .map(|revoked| revoked.credential.as_str())
+            .collect::<Vec<_>>(),
+        [pairs[0].2, third],
+        "the others are listed apart"
+    );
+    // Naming the other agent is caught.
+    let mut wrong = bundle;
+    wrong.receipt.patient_zero = Some(node("agent://a"));
+    assert!(!receipt::verify(&wrong, Some(&info.checkpoint_key)).valid());
+}

@@ -59,7 +59,9 @@ function describeBody(body: EventBody): string {
     case "revocation_requested":
       return `revoke ${body.credential}`;
     case "revocation_probed":
-      return `probe ${body.credential}: ${body.verified ? "verified" : "still live"}`;
+      return `probe ${body.credential}: ${body.verified ? "verified" : body.live ? "still live" : "unclear"}`;
+    case "revocation_closed":
+      return `closed ${body.credential} without proof: ${body.outcome}`;
     case "released":
       return `released ${body.node}`;
     case "delegated":
