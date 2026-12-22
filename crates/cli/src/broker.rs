@@ -381,7 +381,8 @@ fn revoke(env: &Env, grants: &[String]) -> Result<()> {
 }
 
 /// Fails unless the logs of the reported sessions show every revocation in them proven dead,
-/// whoever did the work, and nothing went wrong.
+/// whoever did the work, nothing is left to do, and nothing went wrong. A log that was deleted or
+/// cut back no longer shows what is still pending.
 fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Result<()> {
     let mut unproven = 0;
     for report in reports {
@@ -389,6 +390,10 @@ fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Resul
     }
     if unproven > 0 {
         bail!("{unproven} credential(s) not proven dead");
+    }
+    let pending: usize = reports.iter().map(|report| report.pending.len()).sum();
+    if pending > 0 {
+        bail!("{pending} revocation(s) still open, though the log does not show it");
     }
     if reports.iter().any(|report| !report.errors.is_empty()) {
         bail!("something went wrong; see the errors above");
