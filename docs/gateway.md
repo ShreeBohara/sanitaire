@@ -326,11 +326,12 @@ broker = "reports"
 - **Presented for that caller only.** The gateway puts it in the header on all of that caller's
   requests to the server, session streams and endings included, and on no one else's. The caller
   never sees it. The gateway issues a new one shortly before the old one expires.
-- **Revoked with proof.** When the caller reads something untrusted, the fence requests revocation
+- **Revoked, and probed.** When the caller reads something untrusted, the fence requests revocation
   of every high-sensitivity credential it holds. The gateway stops presenting them at once. The
-  broker revokes each one and probes it until a probe sees it dead, recording every probe in the
-  gateway's evidence log. Once nothing is pending, it writes a receipt under
-  `~/.sanitaire/broker/receipts/` that verifies offline:
+  broker revokes each one and probes it until a probe sees it dead or it expires, recording every
+  probe in the gateway's evidence log. Once every revocation of that caller's fence has ended, it
+  writes a receipt under `~/.sanitaire/broker/receipts/`. The receipt names the caller and the
+  source that exposed it, says which credentials were proven dead, and verifies offline:
 
   ```bash
   sanitaire broker receipt verify --key "$(sanitaire guard key)" ~/.sanitaire/broker/receipts/gateway_default-<seq>.json

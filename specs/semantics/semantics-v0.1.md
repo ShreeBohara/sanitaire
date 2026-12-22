@@ -100,8 +100,9 @@ A **time-respecting path** is a sequence of edges `e₁ … eₖ` with `eᵢ.to 
 
 The kernel records `Event`s: an envelope (`spec`, `id`, `episode`, `hlc`, `actor`) plus a typed `body`
 (`node_registered`, `edge_recorded`, `state_changed`, `decision`, `endorsement_granted`,
-`containment_action`, `revocation_requested`, `revocation_probed`, `released`). Events are immutable;
-a correction is a new event.
+`containment_action`, `revocation_requested`, `revocation_probed`, `revocation_closed`, `released`).
+Events are immutable; a correction is a new event. A reader that meets a kind it does not know MUST
+refuse the log rather than skip the entry.
 
 An **episode** is the unit within which exposure is monotone, typically one task or session for a
 set of nodes. A node that is released (§9) starts a new episode for itself.
@@ -455,6 +456,9 @@ When a holder holds a credential and one derived from it, the derived one is req
 parent's closure, after it, wherever its identifier sorts. Across batches a child may come first,
 because its own holder was fenced earlier.
 
+A request made by a fence names the `state_changed` event that caused it, as `cause`. A request made
+by an operator or a broker has no cause. The cause is evidence only: no decision reads it.
+
 ### 8.3 Verification
 
 A revocation is **verified** only when a probe shows the credential no longer works: the API
@@ -467,6 +471,19 @@ A probe that fails for a live credential would verify every revocation. Examples
 needing a permission the credential lacks, and a call the backend answers regardless of revocation,
 such as AWS `sts:GetCallerIdentity`, which succeeds even under an explicit deny. An issuer whose
 probe cannot see a fresh credential live must not issue it.
+
+A probe event says whether the credential was seen dead (`verified`), seen working (`live`), or
+neither. A probe that did not run MUST NOT be recorded. An expiry is not a probe: it is the issuer's
+promise.
+
+A revocation can **close without proof**. That is a `revocation_closed` event, with one of two
+outcomes:
+- `expired`: the issuer's expiry passed, and no probe saw the credential dead. It MUST NOT be
+  recorded before that expiry, or once a probe has seen the credential working after it.
+- `cannot_revoke`: the backend has no revocation, so the credential must be rotated.
+
+Closing changes no compartment and no decision, and does not make a revocation verified. A verified
+probe recorded later still does.
 
 - A revocation still unverified after `N` attempts escalates: rotate the parent and alert.
 - **Containment is complete only when every revocation has a `revocation_probed` event with
@@ -525,7 +542,8 @@ replayed for another position, time, key or protocol. `key_id` is `ed25519:` fol
 ### 10.3 Receipts
 
 When an incident closes, the kernel emits a `Receipt` containing:
-- patient zero, the exposed set and the cut;
+- patient zero (absent when an operator asked, since nothing was exposed), the exposed set and the
+  cut;
 - the containment actions and the revocation probes;
 - the hash of the policy in force;
 - a covering checkpoint.
@@ -538,9 +556,14 @@ A verifier checks that:
 A **revocation receipt** (Phase 4) carries the holder's whole log up to the checkpoint, so it can
 be checked offline with nothing but the signing key. Its cut and actions are empty, because the
 fence revokes without containing anything. The verifier also checks INV-4 and the batch order of
-§8.2 from the log's `derives` edges, and INV-1 for every agent left in E, I or Q. Revocations of
-credentials no issuer can probe (a key file the agent read) are reported for rotation rather than
-as verified.
+§8.2 from the log's `derives` edges, and INV-1 for every agent left in E, I or Q.
+
+It covers one **incident**: one batch of §8.2. Its cause is read from the batch's `cause`, followed
+back along the evidence to the untrusted source and the first agent exposed. Each credential of the
+incident has one outcome: proven dead, expired, cannot be revoked, not issued by the broker, or open.
+The receipt is **complete** only if all of them are proven dead. A credential no issuer can probe (a
+key file the agent read) is therefore reported for rotation, and leaves the receipt incomplete.
+Revocations outside the incident are reported apart.
 
 ## 11. Invariants
 

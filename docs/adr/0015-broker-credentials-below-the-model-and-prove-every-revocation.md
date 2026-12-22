@@ -3,7 +3,8 @@ title: "ADR-0015: Broker credentials below the model, and prove every revocation
 description: The broker issues short-lived credentials only to clean holders, revokes a holder's whole derivation closure when it is fenced, and counts a revocation only when a probe that could tell live from dead shows it dead.
 ---
 
-**Status:** accepted · 2026-11-19
+**Status:** accepted · 2026-11-19. Amended by ADR-0024: what counts as proof, one receipt per incident, and how
+long a secret is kept.
 
 ## Context
 Phase 3's guard keeps credentials away from exposed sessions, but only for credentials it sees
