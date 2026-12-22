@@ -7,7 +7,7 @@
         "file": ".github/workflows/gemini-dispatch.yml",
         "line": 3
       },
-      "message": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke runs when a trusted account comments (`issue_comment`), with secrets `GCP_SA_KEY`, `MAINTAINER_PAT`. Gemini CLI is exposed to `pull_request_target` and can comment as the account behind `ADK_BOT_PAT`, so an injection there becomes a command here. This is the Google ADK chain.",
+      "message": "Gemini CLI in .github/workflows/gemini-dispatch.yml › invoke runs when a trusted account comments (`issue_comment`), with secrets `GCP_SA_KEY`, `MAINTAINER_PAT`. Gemini CLI is exposed to `pull_request_target` and can comment as the account behind `ADK_BOT_PAT`, so an injection there becomes a command here, as in the Google ADK attack.",
       "name": "agent-to-agent-escalation",
       "path": [
         {
@@ -298,6 +298,12 @@
     "high": 2,
     "low": 0,
     "medium": 2
+  },
+  "suppressed_summary": {
+    "critical": 0,
+    "high": 0,
+    "low": 0,
+    "medium": 0
   },
   "tool": "sanitaire",
   "version": "0.0.0"

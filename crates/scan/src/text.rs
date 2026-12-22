@@ -4,7 +4,7 @@
 //! names, messages built from them) is escaped before it reaches the terminal, so a hostile
 //! repository cannot inject terminal escape sequences or forge extra lines of output.
 
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 
 use crate::report::{Report, rule};
 
@@ -29,7 +29,8 @@ pub fn escape(text: &str) -> Cow<'_, str> {
     )
 }
 
-/// The report as plain text: one block per finding, then a summary line.
+/// The report as plain text: one block per finding, then what was suppressed or not
+/// followed, then a summary.
 #[must_use]
 pub fn render(report: &Report) -> String {
     let mut out = String::new();
@@ -65,25 +66,71 @@ pub fn render(report: &Report) -> String {
         }
         let _ = writeln!(out, "  fix:  {}\n", rule(finding.rule).help);
     }
-    for error in &report.errors {
+    for accepted in &report.suppressed {
+        let finding = &accepted.finding;
         let _ = writeln!(
             out,
-            "ERROR    could not analyze {}: {}\n",
-            escape(&error.file),
-            escape(&error.message)
+            "SUPPRESSED {} {} ({})  {}:{}:{}\n  reason: {}\n",
+            finding.rule,
+            finding.name,
+            finding.severity.name(),
+            escape(&finding.location.file),
+            finding.location.line,
+            finding.location.column,
+            escape(&accepted.reason),
         );
     }
-    let count = |name: &str| report.summary.get(name).copied().unwrap_or_default();
-    let _ = writeln!(
+    for note in &report.notes {
+        let _ = writeln!(
+            out,
+            "NOTE     {}:{}  {}",
+            escape(&note.location.file),
+            note.location.line,
+            escape(&note.message),
+        );
+    }
+    if !report.notes.is_empty() {
+        out.push('\n');
+    }
+    let total = |counts: &BTreeMap<&str, usize>| {
+        ["critical", "high", "medium", "low"]
+            .map(|name| format!("{} {name}", counts.get(name).copied().unwrap_or_default()))
+            .join(", ")
+    };
+    let _ = write!(
         out,
-        "{} critical, {} high, {} medium, {} low in {} files",
-        count("critical"),
-        count("high"),
-        count("medium"),
-        count("low"),
-        report.files_scanned,
+        "{} in {} files",
+        total(&report.summary),
+        report.files_scanned
     );
+    if !report.suppressed.is_empty() {
+        let _ = write!(
+            out,
+            "; {} suppressed ({})",
+            report.suppressed.len(),
+            total(&report.suppressed_summary)
+        );
+    }
+    out.push('\n');
+    if report.unread() > 0 {
+        let _ = writeln!(
+            out,
+            "INCOMPLETE: {} could not be analyzed, so this is not a clean result",
+            files(report.unread())
+        );
+    }
+    if report.files_scanned == 0 {
+        let _ = writeln!(
+            out,
+            "Nothing to analyze: no workflows, agent settings or MCP configurations here. Is this \
+             the root of a repository?"
+        );
+    }
     out
+}
+
+fn files(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

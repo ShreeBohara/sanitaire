@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::report::{Location, RULES, Report, Severity};
+use crate::report::{Finding, Location, RULES, Report, Severity};
 
 fn level(severity: Severity) -> &'static str {
     match severity {
@@ -30,6 +30,36 @@ fn physical(location: &Location) -> Value {
             "region": { "startLine": location.line, "startColumn": location.column },
         }
     })
+}
+
+fn result(finding: &Finding) -> Value {
+    let rule_index = RULES
+        .iter()
+        .position(|rule| rule.id == finding.rule)
+        .unwrap_or_default();
+    let mut result = json!({
+        "ruleId": finding.rule,
+        "ruleIndex": rule_index,
+        "level": level(finding.severity),
+        "message": { "text": finding.message },
+        "locations": [physical(&finding.location)],
+        "properties": { "severity": finding.severity },
+    });
+    let steps = finding
+        .path
+        .iter()
+        .filter_map(|hop| {
+            hop.location.as_ref().map(|location| {
+                let mut step = physical(location);
+                step["message"] = json!({ "text": hop.label });
+                json!({ "location": step })
+            })
+        })
+        .collect::<Vec<_>>();
+    if steps.len() >= 2 {
+        result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
+    }
+    result
 }
 
 /// The report as a SARIF 2.1.0 log.
@@ -62,39 +92,39 @@ pub fn to_sarif(report: &Report) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    let results = report
-        .findings
-        .iter()
-        .map(|finding| {
-            let rule_index = RULES
-                .iter()
-                .position(|rule| rule.id == finding.rule)
-                .unwrap_or_default();
-            let mut result = json!({
-                "ruleId": finding.rule,
-                "ruleIndex": rule_index,
-                "level": level(finding.severity),
-                "message": { "text": finding.message },
-                "locations": [physical(&finding.location)],
-                "properties": { "severity": finding.severity },
-            });
-            let steps = finding
-                .path
-                .iter()
-                .filter_map(|hop| {
-                    hop.location.as_ref().map(|location| {
-                        let mut step = physical(location);
-                        step["message"] = json!({ "text": hop.label });
-                        json!({ "location": step })
-                    })
-                })
-                .collect::<Vec<_>>();
-            if steps.len() >= 2 {
-                result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
-            }
+    let mut results = report.findings.iter().map(result).collect::<Vec<_>>();
+    if !report.suppressed.is_empty() {
+        // An empty list says a result is not suppressed. SARIF wants it on all results or none.
+        for result in &mut results {
+            result["suppressions"] = json!([]);
+        }
+        results.extend(report.suppressed.iter().map(|accepted| {
+            let mut result = result(&accepted.finding);
+            result["suppressions"] = json!([{
+                "kind": "external",
+                "status": "accepted",
+                "justification": accepted.reason,
+            }]);
             result
+        }));
+    }
+    let errors = report.errors.iter().map(|error| {
+        json!({
+            "level": "error",
+            "message": { "text": format!("Could not analyze {}: {}", error.file, error.message) },
+            "locations": [{ "physicalLocation": {
+                "artifactLocation": { "uri": error.file, "uriBaseId": "%SRCROOT%" },
+            }}],
         })
-        .collect::<Vec<_>>();
+    });
+    let notes = report.notes.iter().map(|note| {
+        json!({
+            "level": "note",
+            "message": { "text": note.message },
+            "locations": [physical(&note.location)],
+        })
+    });
+    let notifications = errors.chain(notes).collect::<Vec<_>>();
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -106,6 +136,10 @@ pub fn to_sarif(report: &Report) -> Value {
                     "rules": rules,
                 }
             },
+            "invocations": [{
+                "executionSuccessful": report.unread() == 0,
+                "toolExecutionNotifications": notifications,
+            }],
             "originalUriBaseIds": { "%SRCROOT%": { "uri": "./" } },
             "results": results,
         }],

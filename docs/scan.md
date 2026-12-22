@@ -23,6 +23,9 @@ sanitaire scan . --format json                     # findings plus a merged atta
 | `--fail-on LEVEL` | Exit with status 1 if any finding is at least `low`, `medium`, `high` (default) or `critical`; `none` never fails |
 | `--exclude PREFIX` | Leave out a path prefix, relative to the repository (repeatable) |
 
+The exit status is 0 only if nothing at or above `--fail-on` was found and every file could be
+analyzed. A file that could not be analyzed fails the scan at every level but `none`.
+
 This repository scans itself on every push (the `scan` job in `ci.yml`) and uploads the SARIF
 report to code scanning. A packaged GitHub Action and a pre-commit hook will follow once release
 binaries are published.
@@ -31,45 +34,127 @@ binaries are published.
 
 | Rule | Severity | Finds | Based on |
 |---|---|---|---|
-| SAN101 `agent-on-untrusted-trigger` | medium | An agent on an event any GitHub user can cause (`issues`, `issue_comment`, `discussion`, `discussion_comment`, `pull_request_target`, `workflow_run`) | Clinejection |
+| SAN101 `agent-on-untrusted-trigger` | medium | An agent on an event any GitHub user can cause (`issues`, `issue_comment`, `discussion`, `discussion_comment`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment`, `workflow_run`), with no gate that stops them | Clinejection |
 | SAN102 `untrusted-text-in-agent-prompt` | high | Attacker-controlled event text (titles, bodies, comments, branch names) interpolated into an agent's prompt or command line, directly or through an environment variable | Clinejection |
 | SAN103 `exposed-agent-with-authority` | high, critical with a shell | Secrets or a write-scoped `GITHUB_TOKEN` within reach of an exposed agent | Claude Code Action secret exfiltration, Google ADK |
-| SAN104 `exposed-agent-with-shell` | high (medium if limited) | `Bash`, `--dangerously-skip-permissions`, `--yolo` and similar for an exposed agent | Clinejection |
-| SAN105 `cache-poisoning-path` | critical | An exposed agent with a shell, in the default branch's cache scope, while a workflow holding secrets restores caches | Clinejection |
-| SAN106 `agent-to-agent-escalation` | critical | A privileged agent that obeys comments from trusted accounts, plus an exposed agent that can comment as one | Google ADK |
+| SAN104 `exposed-agent-with-shell` | high (medium if limited) | `Bash`, `--dangerously-skip-permissions`, `--yolo` and similar for an exposed agent. Commands that only read or label, such as `gh issue view`, do not count | Clinejection |
+| SAN105 `cache-poisoning-path` | critical (high if the shell is limited) | An exposed agent with a shell, in the default branch's cache scope, while a workflow holding secrets restores caches | Clinejection |
+| SAN106 `agent-to-agent-escalation` | critical | A privileged agent that obeys comments or labels from trusted accounts, plus an exposed agent that can write them as one | Google ADK |
 | SAN107 `long-lived-publish-token` | medium | Package publishing with a long-lived registry token instead of OIDC trusted publishing | Clinejection |
 | SAN201 `claude-local-settings-committed` | medium | `.claude/settings.local.json` under version control | Apiiro |
 | SAN202 `secret-in-agent-config` | critical | Plaintext credentials in Claude Code settings or MCP configurations | Apiiro, infostealer reports |
 | SAN203 `permission-bypass` | medium | `bypassPermissions`, `Bash(*)`, `--dangerously-skip-permissions`, `--yolo` in settings, scripts or unattended CI agents | Agents deleting home directories in YOLO mode |
 | SAN204 `unpinned-mcp-server` | low | MCP servers launched from packages or images without a pinned version | Supply-chain compromises of CI tools |
+| SAN301 `file-not-analyzed` | high, fails at every level | A workflow, agent setting, MCP configuration or suppression file that could not be read or parsed | A clean result must mean the files were read |
 
 ## How paths are built
 
-- **Exposure.** An agent is exposed when its workflow runs on an untrusted event and its job is not
-  gated on `github.event.comment.author_association`. Agents are recognized by action
-  (`anthropics/claude-code-action`, `openai/codex-action`, `google-github-actions/run-gemini-cli`,
-  `actions/ai-inference` and others) and by non-interactive CLI calls (`claude -p`, `codex exec`,
-  `gemini -p`, `aider`, `opencode run`, ...).
+- **Agents.** An agent is recognized by its action (`anthropics/claude-code-action`,
+  `openai/codex-action`, `google-github-actions/run-gemini-cli`, `actions/ai-inference` and others,
+  forks included), by the command that starts it (`claude -p`, `codex exec`, `gemini -p`,
+  `copilot -p`, `aider`, `opencode run` and others), or by the agent library a script imports.
+  Commands are read as a shell reads them, so the spelling does not matter:
+  - package runners (`npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `uvx`), a path to the program, and
+    wrappers such as `timeout`, `env`, `sudo`, `docker run` and `bash -c`;
+  - continued lines, quotes, here-documents, substitutions and variables the workflow sets.
+- **Scripts.** A step is followed into the repository's own files: shell, Python and JavaScript
+  scripts and what they import, `package.json` scripts, Makefiles, justfiles, local actions and
+  local reusable workflows, with matrix values filled in. A step that runs something the scanner
+  can tell it did not follow gets a `not followed` note.
+- **Exposure.** An agent is exposed when its workflow runs on an untrusted event and no gate stops
+  an account without write access. The gates it recognizes, in the `if:` of the job, the step or a
+  calling workflow:
+  - a label: `types: [labeled]`, best with `github.event.label.name == 'run-agent'`. A label that
+    an issue template applies is no gate, since anyone can open an issue with it. Neither is
+    `contains(github.event.issue.labels.*.name, …)` on events that anyone can cause later;
+  - `author_association` of whoever caused the event, compared with `OWNER`, `MEMBER` or
+    `COLLABORATOR`;
+  - a named `github.actor` that is not a bot, and pull requests from the repository itself.
+
+  Any other condition counts as no gate.
 - **Authority in reach.** The agent's own step always sees its inputs and environment. With a shell
   it sees every secret of its job, because code on the runner can read the runner's memory.
+  An agent limited to commands that only read or label is treated as having no shell.
   Model-provider keys are reported separately from authority: leaking one costs money but grants
   nothing over the repository.
 - **Cache scope.** Untrusted events run in the default branch's context, so code they run can write
   cache entries that scheduled and release workflows restore.
 - **Agent-to-agent.** Events created with `GITHUB_TOKEN` never start workflows, so an agent can only
-  trigger another workflow by commenting with a personal access token or an app token. The scanner
-  pairs such agents with privileged agents that obey comments.
+  trigger another workflow by commenting or labeling with a personal access token or an app token.
+  The scanner pairs such agents with privileged agents that obey comments or labels.
 
-Every finding carries its path in the kernel's vocabulary (`feed://`, `agent://`, `ci_cache://`,
-`credential://`), plus the authority reachable at the end of it. The JSON report merges every path
-into one attack graph. SARIF output renders each path as a code flow, so GitHub can show the steps.
+SAN101 to SAN106 carry their path in the kernel's vocabulary (`feed://`, `agent://`,
+`ci_cache://`, `credential://`), plus the authority reachable at the end of it. The other rules are
+about one place, not a path, and carry only its location. The JSON report merges every path into one
+attack graph. SARIF output renders each path as a code flow, so GitHub can show the steps.
+
+## Files that could not be analyzed
+
+A file the scanner could not analyze is a SAN301 finding, never a pass:
+- the text report ends with `INCOMPLETE`, and the exit status is 1 unless `--fail-on none`;
+- the JSON report lists it under `errors`;
+- the SARIF report has a result, an error under `toolExecutionNotifications`, and
+  `executionSuccessful: false`.
+
+Credentials in such a file are still found, because they are searched for in its text. JSON with
+comments and trailing commas, which VS Code and others accept, is read like any other. A symbolic
+link that leaves the repository is not read, and is reported the same way.
+
+Notes are weaker. They name scripts a step runs that the scanner did not follow. They do not change
+the exit status, because most workflows run some program that is not in the repository. Read them
+before you trust a clean result.
+
+## Accepting a finding
+
+Write it in `.sanitaire-scan.yml` at the root of the repository:
+
+```yaml
+suppress:
+  - rule: SAN101
+    file: .github/workflows/triage.yml
+    reason: It only adds labels, with a read-only token and no secrets.
+```
+
+- `reason` is required. An entry without one is not applied, and the file becomes a SAN301 finding.
+- `contains` is optional: text the finding's message must contain, to accept one of several. Without
+  it, an entry also covers findings of that rule that appear in the file later.
+- A suppressed finding no longer affects the exit status. It stays in every format with its reason,
+  and has its own count. In SARIF it carries a `suppressions` entry.
+- An entry that matches nothing gets a note, so that it can be removed.
+
+Whoever can change this file can silence the scanner. Review changes to it like changes to a
+workflow.
 
 ## Limits
 
-- The analysis is syntactic. It does not expand reusable workflows, composite actions or matrix
-  values, and it cannot see an organization's default token permissions (it reports an unset
-  `permissions:` block as possibly writable).
-- An agent that becomes exposed only at runtime is invisible statically: for example, one triggered
-  by `push` that reads issues through a tool. That is what [`sanitaire guard`](/docs/guard) covers.
-- It is not a general secret scanner or Actions linter. Run gitleaks and zizmor too (this
-  repository does); they cover template injection, unpinned actions and leaked secrets everywhere.
+A clean result means that no rule matched in what was read. It does not mean the repository is safe.
+
+What it does not see:
+- **Other repositories.** A reusable workflow elsewhere gets a note. An action elsewhere does not,
+  unless it is a known agent or takes a prompt and a model key.
+- **Values set at run time.** A command built from a step's output, `GITHUB_ENV`, a download or a
+  file written earlier in the job is not followed. Where the command itself shows this, it gets a
+  note.
+- **Some local files.** Taskfiles and other task runners get a note. A program in a compiled
+  language gets none, and a file over 4 MiB is not read.
+- **Agents it does not know**, and calls to a model's API without an agent.
+- **Gates it does not know.** A check in an earlier job or step, such as a permission lookup, is not
+  recognized. The agent is reported as exposed; accept the finding with a reason.
+- **Labels that another workflow applies.** A labeler that runs on anyone's pull request makes a
+  label gate worthless.
+- **An agent that edits files.** Without a shell it can still change a script that a later step runs.
+- **Settings and CI together.** Permissions in the repository's `.claude/settings.json` are reported
+  on their own, not added to the agents that CI starts.
+- **GitHub's own settings**: default token permissions (an unset `permissions:` block is reported as
+  possibly writable), environments and branch protection.
+- **What happens at run time.** An agent started by `push` that reads issues through a tool is
+  exposed, and looks safe here. That is what [`sanitaire guard`](/docs/guard) covers.
+
+It is not a general secret scanner or Actions linter:
+- A password in a command is found after `--password`, in `PGPASSWORD` and `MYSQL_PWD`, and after the
+  short option of programs known to read one (`mysql`, `sshpass`, `docker login` and a few others).
+  Another program's `-p` is not reported.
+- Run gitleaks and zizmor too (this repository does). They cover template injection, unpinned actions
+  and leaked secrets everywhere.
+- Directories of dependencies and build output (`node_modules`, `target`, `vendor` and the like) are
+  not searched for settings.

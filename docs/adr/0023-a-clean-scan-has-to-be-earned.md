@@ -1,0 +1,48 @@
+---
+title: "ADR-0023: A clean scan has to be earned"
+description: The scanner reads commands as a shell does and follows them into the repository's own files. What it could not analyze fails the scan, what it did not follow is a note, and accepting a finding takes a written reason and keeps it in the counts.
+---
+
+**Status:** accepted · 2026-12-21
+
+## Context
+- **False all-clears are the worst result a scanner can give.** An audit found that the scanner knew
+  `claude -p` on one line and nothing else. The same agent started through `npx`, or with a line
+  continuation, gave no finding and exit status 0. So did an MCP configuration with a comment in it,
+  whose plaintext token was dropped with the file.
+- **False alarms cost the same trust.** Every option that starts with `-p` counted as a password, in
+  the guard and the gateway too. Any agent with a tool list was told as the Clinejection attack.
+- **Advice must work.** The scanner recommended a label gate and then did not recognize it, and no
+  finding could be accepted.
+
+## Decision
+- **Read commands, do not match lines.** A small, tolerant shell reader yields the commands a script
+  runs. Wrappers are peeled off until a program is left, and a table says which programs are agents.
+  - A full shell parser was considered. Scripts in workflows hold `${{ }}` expressions, PowerShell and
+    cmd, which strict parsers reject, and a rejected script would again be a gap.
+  - The reader has fixed bounds on nesting, words and commands, since repositories are hostile input.
+- **Follow what is in the repository.** Scripts, package scripts, recipes, local actions and local
+  reusable workflows are read. No link leads out of the repository.
+- **Three outcomes, not two.**
+  - A file the scanner is responsible for and could not analyze is a finding, SAN301. It counts as
+    critical for `--fail-on`, because it could hold anything. A separate exit status was considered;
+    scripts that only test for failure would treat it the same, and a finding also reaches code
+    scanning.
+  - A script that was not followed is a note. Failing on those would fail most repositories, and a
+    check that always fails is turned off.
+  - Everything else is read.
+- **Gates are parsed, and unknown ones do not count.** An `if:` is evaluated for one question: can an
+  account without write access make it true? A condition that does not parse leaves the job exposed.
+- **An agent's story matches what it can do.** Only an agent that can run any command is told as
+  critical cache poisoning. One limited to some commands is high, and one that can only read or label
+  is treated as having no shell.
+- **Suppression is one file with a required reason.** `.sanitaire-scan.yml` names the rule and the
+  file. Comments in place were considered; JSON has none. Suppressed findings stay in every format
+  and in the counts.
+
+## Consequences
+- Repositories that passed may now fail. That is the point.
+- The tables of agents, wrappers and read-only commands need upkeep. A missing entry is a missed
+  agent, so `docs/scan.md` says that a clean result is not proof.
+- A password after an unknown program's `-p` is no longer found. gitleaks covers more there.
+- Whoever can edit the suppression file can silence the scanner, as with any file in the repository.
