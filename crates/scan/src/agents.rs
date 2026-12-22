@@ -476,7 +476,7 @@ const GH_RECORDS: &[(&str, &[&str])] = &[
         "pr",
         &[
             "view", "list", "status", "diff", "checks", "comment", "edit", "review", "close",
-            "reopen", "ready", "merge",
+            "reopen", "ready",
         ],
     ),
     ("label", &["list", "create", "edit", "delete", "clone"]),
@@ -504,7 +504,25 @@ fn is_read_only(scope: &str) -> bool {
         .unwrap_or(scope);
     let words = command.split_whitespace().collect::<Vec<_>>();
     match words.as_slice() {
-        ["gh", "api", ..] => !command.ends_with('*'),
+        // `gh api` can change anything the token may, so only one exact GET counts as reading.
+        ["gh", "api", rest @ ..] => {
+            command == scope
+                && !scope.contains('*')
+                && !rest.contains(&"graphql")
+                && !rest.iter().any(|word| {
+                    [
+                        "-X",
+                        "-f",
+                        "-F",
+                        "--method",
+                        "--field",
+                        "--raw-field",
+                        "--input",
+                    ]
+                    .iter()
+                    .any(|flag| word.starts_with(flag))
+                })
+        }
         ["gh", noun, verb, ..] => GH_RECORDS.iter().any(|(known, verbs)| {
             noun == known && verbs.contains(&verb.strip_suffix('*').unwrap_or(verb))
         }),
@@ -866,7 +884,7 @@ mod tests {
             "gh issue view *",
             "gh issue view*",
             "gh label list",
-            "gh api:*",
+            "gh api repos/o/r/issues",
             "cat:*",
             "jq",
         ] {
@@ -876,6 +894,13 @@ mod tests {
             "gh:*",
             "gh *",
             "gh issue:*",
+            "gh api:*",
+            "gh api *",
+            "gh api repos/o/r/issues:*",
+            "gh api -XPUT repos/o/r/contents/x",
+            "gh api repos/o/r/dispatches -f event_type=x",
+            "gh api graphql",
+            "gh pr merge:*",
             "gh extension install:*",
             "gh pr checkout:*",
             "gh run download:*",

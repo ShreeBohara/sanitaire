@@ -36,8 +36,13 @@ const MAINTAINER_ACTIVITY: &[&str] = &[
 pub struct TemplateLabels(pub Vec<String>);
 
 impl TemplateLabels {
+    /// Stands for the labels of a template that could not be read: it may apply any label.
+    pub const UNKNOWN: &str = "*";
+
     fn has(&self, label: &str) -> bool {
-        self.0.iter().any(|known| known.eq_ignore_ascii_case(label))
+        self.0
+            .iter()
+            .any(|known| known == Self::UNKNOWN || known.eq_ignore_ascii_case(label))
     }
 }
 
@@ -242,6 +247,10 @@ fn is_actor(name: &str) -> bool {
 /// How deep parentheses and negations may nest.
 const MAX_NESTING: usize = 64;
 
+/// The longest condition read, in tokens. `a || a || …` nests once for each, and a deep tree could
+/// exhaust the stack. A longer one counts as no gate.
+const MAX_TOKENS: usize = 1_000;
+
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
@@ -306,6 +315,9 @@ impl Parser {
             at: 0,
             depth: 0,
         };
+        if parser.tokens.len() > MAX_TOKENS {
+            return None;
+        }
         let expr = parser.or()?;
         (parser.at == parser.tokens.len()).then_some(expr)
     }
@@ -384,9 +396,10 @@ impl Parser {
                 }
                 // `github.event['label'].name` is `github.event.label.name`.
                 while self.take("[") {
-                    let Some(Expr::Text(key)) = self.primary() else {
+                    let Some(Token::Text(key)) = self.tokens.get(self.at).cloned() else {
                         return None;
                     };
+                    self.at += 1;
                     if !self.take("]") {
                         return None;
                     }
@@ -546,6 +559,13 @@ mod tests {
     fn hostile_conditions_stay_bounded() {
         assert!(exposed("issues", &[], &"(".repeat(100_000)));
         assert!(exposed("issues", &[], &"!".repeat(100_000)));
+        assert!(exposed("issues", &[], &"a[".repeat(100_000)));
+        assert!(exposed("issues", &[], &"a||".repeat(100_000)));
+        assert!(exposed(
+            "issues",
+            &[],
+            &format!("false{}", "&&false".repeat(100_000))
+        ));
         assert!(exposed("issues", &[], "'unterminated"));
     }
 }

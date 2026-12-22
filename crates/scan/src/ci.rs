@@ -18,7 +18,10 @@ struct Exposed<'a> {
     job: &'a Job,
     step: &'a Step,
     agent: AgentUse,
+    /// The first trigger that anyone can cause.
     trigger: &'a Trigger,
+    /// The first of those that runs in the default branch's cache scope.
+    cache_trigger: Option<&'a Trigger>,
 }
 
 /// Every condition a step runs under: its job's and its own.
@@ -176,14 +179,21 @@ pub fn analyze(workflows: &[Workflow], labels: &TemplateLabels) -> Vec<Finding> 
                 // trusted account can be steered is what SAN106 looks for.
                 let open = untrusted
                     .iter()
-                    .find(|trigger| gate::anyone_can_start(trigger, conditions(job, step), labels));
-                match open {
+                    .copied()
+                    .filter(|trigger| {
+                        gate::anyone_can_start(trigger, conditions(job, step), labels)
+                    })
+                    .collect::<Vec<_>>();
+                match open.first().copied() {
                     Some(trigger) => exposed.push(Exposed {
                         workflow,
                         job,
                         step,
                         agent,
                         trigger,
+                        cache_trigger: open.into_iter().find(|trigger| {
+                            !PULL_REQUEST_CACHE_TRIGGERS.contains(&trigger.event.as_str())
+                        }),
                     }),
                     None => trusted_agent(workflow, job, step, &agent, &mut findings),
                 }
@@ -243,6 +253,7 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
         step,
         agent,
         trigger,
+        cache_trigger: _,
     } = exposed;
     let feed = feed_hop(workflow, trigger);
     let me = agent_hop(workflow, job, step, agent);
@@ -356,9 +367,9 @@ fn exposed_agent(exposed: &Exposed<'_>, findings: &mut Vec<Finding>) {
 /// SAN105: an exposed agent that can run code can poison caches that a privileged job restores.
 /// Writing the cache takes code on the runner, so reading commands are not enough.
 fn cache_poisoning(exposed: &Exposed<'_>, workflows: &[&Workflow], findings: &mut Vec<Finding>) {
-    if PULL_REQUEST_CACHE_TRIGGERS.contains(&exposed.trigger.event.as_str()) {
+    let Some(trigger) = exposed.cache_trigger else {
         return;
-    }
+    };
     let (means, verdict, severity) = match &exposed.agent.shell {
         Shell::Unrestricted(_) => (
             "with a shell".to_owned(),
@@ -388,7 +399,7 @@ fn cache_poisoning(exposed: &Exposed<'_>, workflows: &[&Workflow], findings: &mu
                 list(&secrets)
             };
             let path = vec![
-                feed_hop(exposed.workflow, exposed.trigger),
+                feed_hop(exposed.workflow, trigger),
                 agent_hop(exposed.workflow, exposed.job, exposed.step, &exposed.agent),
                 Hop {
                     node: "ci_cache://github/actions-cache/default-branch".to_owned(),
@@ -405,7 +416,7 @@ fn cache_poisoning(exposed: &Exposed<'_>, workflows: &[&Workflow], findings: &mu
                         "{} runs on `{}` {means}, in the default branch's cache scope. {verdict} \
                          the Actions cache that {} › {} restores while holding {held}{}.",
                         describe(&exposed.agent),
-                        exposed.trigger.event,
+                        trigger.event,
                         victim_workflow.path,
                         victim.id,
                         if severity == Severity::Critical {

@@ -663,6 +663,9 @@ impl<'a> Tracer<'a> {
         }
         let mut vars = vars.clone();
         let script = shell::read(source, &mut vars);
+        if script.cut_short {
+            self.skip(file.unwrap_or(source), "too large to read all of it");
+        }
         let context = Context {
             file,
             assigned: script.assigned,

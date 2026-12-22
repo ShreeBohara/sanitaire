@@ -457,6 +457,34 @@ fn an_agent_that_cannot_run_code_is_not_told_as_clinejection() {
     assert!(text::render(&free).contains("Clinejection"));
 }
 
+#[test]
+fn a_pull_request_trigger_does_not_hide_the_cache_path() {
+    // Reviews run in the pull request's own cache scope, issues in the default branch's. The order
+    // they are written in must not matter.
+    let agent = cached_agent("Bash").replace(
+        "on:\n  issues:",
+        "on:\n  pull_request_review: {}\n  issues:",
+    );
+    let report = repository(
+        "trigger-order",
+        &[
+            (".github/workflows/triage.yml", &agent),
+            (".github/workflows/release.yml", RELEASE),
+        ],
+    );
+    assert_eq!(severity(&report, "SAN105"), Some(Severity::Critical));
+}
+
+#[test]
+fn workflows_that_call_each_other_stay_bounded() {
+    let calls = (0..12)
+        .map(|index| format!("  j{index}: {{ uses: ./.github/workflows/a.yml }}\n"))
+        .collect::<String>();
+    let workflow = format!("on: [issues, workflow_call]\njobs:\n{calls}");
+    let report = repository("recursive", &[(".github/workflows/a.yml", &workflow)]);
+    assert!(text::render(&report).contains("too deeply or too often"));
+}
+
 // Defect 5: following the advice did not clear the finding, and nothing else did either.
 
 #[test]
@@ -526,6 +554,12 @@ fn a_label_that_an_issue_template_applies_is_no_gate() {
             ".github/ISSUE_TEMPLATE/bug.md",
             "---\nname: Bug\nlabels: triage, bug\n---\nHi\n",
         ),
+        (
+            ".github/ISSUE_TEMPLATE/bom.yml",
+            "\u{feff}name: Bug\nlabels: [bug]\nbody: []\n",
+        ),
+        // One that cannot be read may apply any label.
+        (".github/ISSUE_TEMPLATE/broken.yml", "labels: [bug"),
     ]
     .iter()
     .enumerate()

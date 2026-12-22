@@ -66,7 +66,8 @@ binaries are published.
   calling workflow:
   - a label: `types: [labeled]`, best with `github.event.label.name == 'run-agent'`. A label that
     an issue template applies is no gate, since anyone can open an issue with it. Neither is
-    `contains(github.event.issue.labels.*.name, …)` on events that anyone can cause later;
+    `contains(github.event.issue.labels.*.name, …)` on events that anyone can cause later. If a
+    template cannot be read, no label counts as a gate on issues and discussions;
   - `author_association` of whoever caused the event, compared with `OWNER`, `MEMBER` or
     `COLLABORATOR`;
   - a named `github.actor` that is not a bot, and pull requests from the repository itself.
@@ -75,6 +76,7 @@ binaries are published.
 - **Authority in reach.** The agent's own step always sees its inputs and environment. With a shell
   it sees every secret of its job, because code on the runner can read the runner's memory.
   An agent limited to commands that only read or label is treated as having no shell.
+  `gh api` counts as reading only when one exact address is allowed, because it can also write.
   Model-provider keys are reported separately from authority: leaking one costs money but grants
   nothing over the repository.
 - **Cache scope.** Untrusted events run in the default branch's context, so code they run can write
@@ -137,6 +139,8 @@ What it does not see:
   note.
 - **Some local files.** Taskfiles and other task runners get a note. A program in a compiled
   language gets none, and a file over 4 MiB is not read.
+  Scripts and workflows that grow too large, or call each other too deeply, are read in part and get
+  a note.
 - **Agents it does not know**, and calls to a model's API without an agent.
 - **Gates it does not know.** A check in an earlier job or step, such as a permission lookup, is not
   recognized. The agent is reported as exposed; accept the finding with a reason.

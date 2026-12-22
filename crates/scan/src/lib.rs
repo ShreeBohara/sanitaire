@@ -261,15 +261,17 @@ fn read(root: &Path, path: &Path) -> (String, Option<String>) {
     }
 }
 
-/// The labels that issue and discussion templates apply.
-fn template_labels(root: &Path, files: &[PathBuf]) -> TemplateLabels {
+/// The labels that issue and discussion templates apply. A template that cannot be read may apply
+/// any label, so it is noted and no label counts as a gate.
+fn template_labels(root: &Path, files: &[PathBuf], notes: &mut Vec<Note>) -> TemplateLabels {
     let mut labels = Vec::new();
     for path in files {
         let name = relative(root, path).to_ascii_lowercase();
         if !(name.contains("issue_template") || name.contains("discussion_template")) {
             continue;
         }
-        let (text, _) = read(root, path);
+        let (text, problem) = read(root, path);
+        let text = text.trim_start_matches('\u{feff}');
         // A Markdown template keeps its settings between two `---` lines.
         let settings = if name.ends_with(".md") {
             text.trim_start()
@@ -277,10 +279,25 @@ fn template_labels(root: &Path, files: &[PathBuf]) -> TemplateLabels {
                 .and_then(|rest| rest.split("\n---").next())
                 .unwrap_or_default()
         } else {
-            &text
+            text
         };
-        let Ok(settings) = yaml::parse(settings) else {
-            continue;
+        let settings = match problem.map_or_else(|| yaml::parse(settings), Err) {
+            Ok(settings) => settings,
+            Err(message) => {
+                labels.push(TemplateLabels::UNKNOWN.to_owned());
+                notes.push(Note {
+                    location: Location {
+                        file: relative(root, path),
+                        line: 1,
+                        column: 1,
+                    },
+                    message: format!(
+                        "this template could not be read ({message}), so it may apply any label \
+                         and no label counts as a gate on issues and discussions"
+                    ),
+                });
+                continue;
+            }
         };
         if let Some(node) = settings.get("labels") {
             let listed = node.items().iter().filter_map(yaml::Node::text);
@@ -380,7 +397,7 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
             });
         }
     }
-    let labels = template_labels(root, &walk.files);
+    let labels = template_labels(root, &walk.files, &mut collected.notes);
     collected.findings.extend(ci::analyze(&workflows, &labels));
 
     let tracked = Tracked::new(root);

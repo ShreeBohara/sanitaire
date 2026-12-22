@@ -39,6 +39,12 @@ const MAX_CALLS: usize = 6;
 /// How many steps a workflow may grow to when the actions and workflows it calls are included.
 const MAX_STEPS: usize = 5_000;
 
+/// How many jobs a workflow may grow to, for the same reason.
+const MAX_JOBS: usize = 1_000;
+
+/// How much text a caller's values may add to one text.
+const MAX_FILLED: usize = 256 * 1024;
+
 /// How many combinations of `matrix` values are tried.
 const MAX_MATRIX: usize = 16;
 
@@ -442,6 +448,7 @@ fn fill(text: &str, context: &str, values: &BTreeMap<String, String>) -> String 
     if !text.contains(context) || values.is_empty() {
         return text.to_owned();
     }
+    let mut added = 0;
     EXPRESSION
         .replace_all(text, |captures: &regex::Captures<'_>| {
             let inner = captures[1].trim();
@@ -450,7 +457,12 @@ fn fill(text: &str, context: &str, values: &BTreeMap<String, String>) -> String 
                 .and_then(|rest| rest.strip_prefix('.'))
                 .and_then(|name| values.get(name))
             {
-                return value.clone();
+                added += value.len();
+                return if added <= MAX_FILLED {
+                    value.clone()
+                } else {
+                    captures[0].to_owned()
+                };
             }
             format!("${{{{ {} }}}}", fill_bare(inner, context, values))
         })
@@ -459,9 +471,17 @@ fn fill(text: &str, context: &str, values: &BTreeMap<String, String>) -> String 
 
 /// The same inside an expression, where the value has to be an expression too.
 fn fill_bare(inner: &str, context: &str, values: &BTreeMap<String, String>) -> String {
+    let mut added = 0;
     REFERENCE
         .replace_all(inner, |captures: &regex::Captures<'_>| {
-            match values.get(&captures[2]).filter(|_| &captures[1] == context) {
+            let value = values
+                .get(&captures[2])
+                .filter(|_| &captures[1] == context)
+                .filter(|value| {
+                    added += value.len();
+                    added <= MAX_FILLED
+                });
+            match value {
                 Some(value) => {
                     let trimmed = value.trim();
                     match trimmed
@@ -822,9 +842,11 @@ impl Workflow {
         };
         let called = uses.strip_prefix("./").and_then(|path| workflows.get(path));
         let steps = out.iter().map(|job| job.steps.len()).sum::<usize>();
-        let Some(called) = called.filter(|_| depth < MAX_CALLS && steps < MAX_STEPS) else {
+        let Some(called) =
+            called.filter(|_| depth < MAX_CALLS && steps < MAX_STEPS && out.len() < MAX_JOBS)
+        else {
             let why = if called.is_some() {
-                "reusable workflows call each other too deeply"
+                "reusable workflows call each other too deeply or too often"
             } else if uses.starts_with("./") {
                 "that reusable workflow is not in this repository"
             } else {

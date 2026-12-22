@@ -18,6 +18,9 @@ const MAX_WORD: usize = 64 * 1024;
 /// The most commands read from one script, for the same reason.
 const MAX_COMMANDS: usize = 20_000;
 
+/// The most text that variables may add to one script in all. Past it they stay as written.
+const MAX_EXPANDED: usize = 4 * 1024 * 1024;
+
 /// Variables with known values. A plain variable has one item; an array has any number.
 pub type Vars = BTreeMap<String, Vec<String>>;
 
@@ -42,6 +45,10 @@ pub struct Script {
     /// Every value it assigns to a variable. When branches assign different values, only the last
     /// is substituted, so whoever looks for dangerous flags should look here too.
     pub assigned: Vec<String>,
+    /// Whether a limit was reached, so that some of the script was not read.
+    pub cut_short: bool,
+    /// How much text variables have added so far.
+    expanded: usize,
 }
 
 /// Reads `source`. `vars` holds the variables known at its start, and is updated with those the
@@ -144,6 +151,8 @@ impl<'a> Reader<'a> {
         let word = self.word.get_or_insert_default();
         if word.len() + text.len() <= MAX_WORD {
             word.push_str(text);
+        } else {
+            self.out.cut_short = true;
         }
     }
 
@@ -154,6 +163,7 @@ impl<'a> Reader<'a> {
     fn run(mut self) {
         while let Some(c) = self.peek(0) {
             if self.out.commands.len() >= MAX_COMMANDS {
+                self.out.cut_short = true;
                 break;
             }
             match c {
@@ -309,7 +319,11 @@ impl<'a> Reader<'a> {
                         .unwrap_or(1);
                     let items = self.vars.get(name).cloned().unwrap_or_default();
                     let items = items.get(from.max(1) - 1..).unwrap_or_default();
-                    self.insert_items(items, quoted);
+                    if self.may_expand(items) {
+                        self.insert_items(items, quoted);
+                    } else {
+                        self.push(&raw);
+                    }
                 }
                 _ => self.insert(name, &raw, quoted),
             }
@@ -372,9 +386,22 @@ impl<'a> Reader<'a> {
     /// Inserts a variable's value, or `raw` if it is not known.
     fn insert(&mut self, name: &str, raw: &str, quoted: bool) {
         match self.vars.get(name).cloned() {
-            Some(items) => self.insert_items(&items, quoted),
-            None => self.push(raw),
+            Some(items) if self.may_expand(&items) => self.insert_items(&items, quoted),
+            _ => self.push(raw),
         }
+    }
+
+    /// Counts what `items` would add, and says whether the script may still grow that much.
+    fn may_expand(&mut self, items: &[String]) -> bool {
+        // Each item also costs a word.
+        let size = items.iter().map(|item| item.len() + 32).sum::<usize>();
+        let fits = self.out.expanded + size <= MAX_EXPANDED;
+        if fits {
+            self.out.expanded += size;
+        } else {
+            self.out.cut_short = true;
+        }
+        fits
     }
 
     fn insert_items(&mut self, items: &[String], quoted: bool) {
@@ -536,7 +563,10 @@ impl<'a> Reader<'a> {
         let mut items = Vec::new();
         if self.depth < MAX_NESTING {
             let mut vars = self.vars.clone();
-            let mut inside = Script::default();
+            let mut inside = Script {
+                expanded: self.out.expanded,
+                ..Script::default()
+            };
             // Line breaks separate an array's items, not commands.
             Reader::new(
                 &inner.replace('\n', " "),
@@ -545,6 +575,8 @@ impl<'a> Reader<'a> {
                 self.depth + 1,
             )
             .run();
+            self.out.expanded = inside.expanded;
+            self.out.cut_short |= inside.cut_short;
             let last = inside.commands.pop();
             // Substitutions inside the array are commands; its own items come last.
             self.out.commands.extend(inside.commands);
@@ -580,6 +612,8 @@ impl<'a> Reader<'a> {
     /// Ends the command. The next one reads from it if `pipes`.
     fn end_command(&mut self, pipes: bool) {
         self.end_word();
+        // An escape at the very end moves past it.
+        self.at = self.at.min(self.chars.len());
         self.redirect = Redirect::None;
         let bodies = std::mem::take(&mut self.pending);
         if !bodies.is_empty() {
@@ -816,8 +850,29 @@ mod tests {
             "\\".to_owned(),
             "$'\\".to_owned(),
             "x=(".repeat(300),
+            "cat <<EOF\\".to_owned(),
+            "cat <<EOF \"\\".to_owned(),
+            "cat <<EOF $(\\".to_owned(),
+            "cat <<EOF `\\".to_owned(),
         ] {
             let _ = read(&text, &mut Vars::new());
         }
+        for doubling in [
+            format!(
+                "A=(xxxxxxxx y)\n{}",
+                "A=(\"${A[@]}\" \"${A[@]}\")\n".repeat(60)
+            ),
+            format!("A=(xxxxxxxx y)\n{}", "A=($A ${A[@]:0} $A)\n".repeat(60)),
+            format!("A=x\nif x; then\n{}fi", "A+=($A $A)\n".repeat(60)),
+        ] {
+            let mut vars = Vars::new();
+            let script = read(&doubling, &mut vars);
+            let size = vars["A"].iter().map(String::len).sum::<usize>();
+            assert!(size <= MAX_EXPANDED, "{size}");
+            assert!(script.expanded <= MAX_EXPANDED);
+            assert!(script.cut_short);
+        }
+        assert!(read(&":\n".repeat(MAX_COMMANDS + 1), &mut Vars::new()).cut_short);
+        assert!(!read("A=x\necho $A", &mut Vars::new()).cut_short);
     }
 }
