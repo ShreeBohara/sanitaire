@@ -327,6 +327,18 @@ fn a_secret_nobody_asked_to_revoke_goes_a_day_after_expiry() {
     expire(&fixture, &queued, 25 * HOUR);
     broker(&fixture).cascade(SESSION, BUDGET);
     assert!(grant(&fixture, &queued)["sealed"].is_string());
+
+    // `broker verify` does the same, although no session has anything to revoke.
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (old, _) = issue(&fixture, "shop-push");
+    let (recent, _) = issue(&fixture, "shop-read");
+    expire(&fixture, &old, 25 * HOUR);
+    expire(&fixture, &recent, HOUR);
+    let reports = broker(&fixture).cascade_all(BUDGET);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(grant(&fixture, &old).get("sealed").is_none());
+    assert!(grant(&fixture, &recent)["sealed"].is_string());
 }
 
 // ----- What a probe saw is said at once -------------------------------------------------------

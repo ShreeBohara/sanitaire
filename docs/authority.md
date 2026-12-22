@@ -402,15 +402,16 @@ relevant is missing.
 
 ## Secrets the broker keeps
 
-As few as possible, and only while revocation needs them. OpenBao revocations go by accessor, so
-the broker keeps no OpenBao secret at all. A GitHub installation token can only be revoked with
-itself, so it is kept, sealed with ChaCha20-Poly1305 under a key derived from the guard's key seed
-and bound to its grant. It is erased once a probe sees the token dead. Otherwise it goes 24 hours
-after the token expires, when an expired token is worth nothing to a thief, and never before one last
-probe if its revocation was requested. It stays longer if a probe saw the token working after its
-expiry, or if the broker does not run to erase it. The grant files are mode 600 in a mode-700 directory. Sealing protects copies of the store, such as backups and
-sync, not a process that can read the key seed. As with the guard's logs, the sandbox must keep
-agents out of the state directory.
+As few as possible, and only while revocation needs them. OpenBao revocations go by accessor, so the
+broker keeps no OpenBao secret at all. A GitHub installation token can only be revoked with itself,
+so it is kept, sealed with ChaCha20-Poly1305 under a key derived from the guard's key seed and bound
+to its grant. It is erased once a probe sees the token dead. Otherwise it goes 24 hours after the
+token expires, when an expired token is worth nothing to a thief, and never before one last probe if
+its revocation was requested. It stays longer if a probe saw the token working after its expiry, or
+if the broker does not run to erase it. It does whenever a session has something to revoke, and on
+every `sanitaire broker verify`. The grant files are mode 600 in a mode-700 directory. Sealing
+protects copies of the store, such as backups and sync, not a process that can read the key seed. As
+with the guard's logs, the sandbox must keep agents out of the state directory.
 
 These choices follow two broker failures. A breach of Composio's broker exposed more than ten
 thousand stored credentials, so the broker stores as few secrets as possible, for as short a time
