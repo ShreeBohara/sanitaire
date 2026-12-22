@@ -486,6 +486,24 @@ fn workflows_that_call_each_other_stay_bounded() {
 }
 
 #[test]
+fn a_long_name_is_not_copied_into_every_step() {
+    let name = "n".repeat(100_000);
+    let workflow = format!(
+        "on: issues\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - name: {name}\n        uses: ./act\n"
+    );
+    let steps = "    - { shell: bash, run: ls }\n".repeat(200);
+    let action = format!("runs:\n  using: composite\n  steps:\n{steps}");
+    let report = repository(
+        "long-name",
+        &[
+            (".github/workflows/a.yml", &workflow),
+            ("act/action.yml", &action),
+        ],
+    );
+    assert!(text::render(&report).contains("too much to read all of it"));
+}
+
+#[test]
 fn inputs_that_grow_too_large_are_noted() {
     // Each of 200 steps repeats a long input 100 times.
     let value = "x".repeat(20_000);

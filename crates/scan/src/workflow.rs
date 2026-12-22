@@ -101,6 +101,17 @@ pub enum Permissions {
 }
 
 impl Permissions {
+    /// How much text it holds.
+    fn size(&self) -> usize {
+        match self {
+            Self::Scopes(scopes) => scopes
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum(),
+            _ => 0,
+        }
+    }
+
     fn parse(node: Option<&Node>) -> Self {
         let Some(node) = node else {
             return Self::Unspecified;
@@ -720,14 +731,15 @@ fn include_step(
         return;
     }
     let outer = step.clone();
-    let inherited = size(&outer.env, &outer.conditions);
+    // Everything each inner step gets a copy of.
+    let inherited = size(&outer.env, &outer.conditions) + outer.label().len() + path.len();
     out.push(step);
     for mut inner in runs
         .and_then(|runs| runs.get("steps"))
         .map(steps)
         .unwrap_or_default()
     {
-        if !budget.take(inherited) {
+        if *total > MAX_STEPS || !budget.take(inherited) {
             not_followed.push((
                 at,
                 format!("{uses}: it includes too much to read all of it"),
@@ -895,7 +907,14 @@ impl Workflow {
         let Some(called) = local
             .filter(|_| depth < MAX_CALLS && steps < MAX_STEPS && out.len() < MAX_JOBS)
             .filter(|called| {
-                let inherited = size(&called.env, &job.conditions);
+                // Everything each of its jobs gets a copy of.
+                let inherited = size(&called.env, &job.conditions)
+                    + job.id.len()
+                    + called.path.len()
+                    + job.permissions.as_ref().map_or(0, Permissions::size)
+                    + called.permissions.size()
+                    + called.directory.as_ref().map_or(0, String::len)
+                    + called.shell.as_ref().map_or(0, String::len);
                 budget.take(called.size + called.jobs.len() * inherited)
             })
         else {
