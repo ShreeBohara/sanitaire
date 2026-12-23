@@ -1563,3 +1563,44 @@ fn a_secret_counts_as_left_whatever_command_puts_it_in_a_file() {
     let report = repository("left-by-script", &files);
     assert_eq!(severity(&report, "SAN103"), Some(Severity::High));
 }
+
+#[test]
+fn a_quoted_here_document_is_text_unless_something_runs_it() {
+    let step = |run: &str| format!("run: |\n  {}", run.replace('\n', "\n  "));
+    for (index, run) in [
+        "cat > reply.md <<'END'\nComment `/gemini review` or run `claude -p fix`.\nEND\n\
+         gh pr comment 1 --body-file reply.md",
+        "cat <<\"END\" > reply.md\nRun $(claude -p fix) yourself.\nEND\ngh pr comment 1 -F reply.md",
+        "TEXT=$(cat <<\\END\nMade with `claude -p`\nEND\n)\ngh pr create -t x --body \"$TEXT\"",
+        "gh pr create -t x --body \"$(cat <<'END'\nMade with `claude -p`\nEND\n)\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("quoted-text-{index}"), &issue_steps(&[&step(run)]));
+        assert_eq!(rules(&report), Vec::<&str>::new(), "{run}");
+    }
+    for (index, run) in [
+        "bash <<'END'\nx=$(claude -p hi)\nEND",
+        "cat <<'END' | sh\nx=`claude -p hi`\nEND",
+        "sudo -u ci bash -s <<'END'\nclaude -p hi\nEND",
+        "bash -c \"$(cat <<'END'\nclaude -p hi\nEND\n)\"",
+        "eval \"$(cat <<'END'\nx=$(claude -p hi)\nEND\n)\"",
+        "cat > go.sh <<'END'\nx=`claude -p hi`\nEND\nbash go.sh",
+        "tee go <<'END'\nx=$(claude -p hi)\nEND\nchmod +x go\n./go",
+        "cat > list.txt <<'END'\nx=`claude -p hi`\nEND\nsh list.txt",
+        "python3 <<'END'\nimport os\nos.system('claude -p hi')\nEND",
+        // Without quotes the shell itself runs it.
+        "cat > reply.md <<END\nRun `claude -p fix`.\nEND",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("quoted-run-{index}"), &issue_steps(&[&step(run)]));
+        assert!(rules(&report).contains(&"SAN101"), "{run}");
+    }
+    // One step writes it and a later one runs it.
+    let write = step("cat > go.sh <<'END'\nx=$(claude -p hi)\nEND");
+    let report = with_workflow("quoted-later", &issue_steps(&[&write, "run: sh go.sh"]));
+    assert!(rules(&report).contains(&"SAN101"));
+}

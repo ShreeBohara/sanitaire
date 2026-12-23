@@ -255,6 +255,8 @@ enum Redirect {
     HereString,
     HereDocument {
         strip_tabs: bool,
+        /// Whether its delimiter is quoted, so that its body is plain text.
+        quoted: bool,
     },
 }
 
@@ -274,7 +276,7 @@ struct Reader<'a> {
     word: Option<String>,
     redirect: Redirect,
     /// Here-documents whose bodies start on the next line: delimiter, and whether to strip tabs.
-    pending: Vec<(String, bool)>,
+    pending: Vec<(String, bool, bool)>,
     /// How many `if`, `case` and loops are open. What they assign may or may not happen.
     branches: usize,
     /// Whether this is `PowerShell`.
@@ -954,9 +956,21 @@ impl<'a> Reader<'a> {
         let (redirect, length) = if self.starts_with("<<<") {
             (Redirect::HereString, 3)
         } else if self.starts_with("<<-") {
-            (Redirect::HereDocument { strip_tabs: true }, 3)
+            (
+                Redirect::HereDocument {
+                    strip_tabs: true,
+                    quoted: false,
+                },
+                3,
+            )
         } else if self.starts_with("<<") {
-            (Redirect::HereDocument { strip_tabs: false }, 2)
+            (
+                Redirect::HereDocument {
+                    strip_tabs: false,
+                    quoted: false,
+                },
+                2,
+            )
         } else if self.peek(0) == Some('<') {
             (Redirect::Input, 1)
         } else if self.starts_with(">>") || self.starts_with(">&") || self.starts_with(">|") {
@@ -964,8 +978,30 @@ impl<'a> Reader<'a> {
         } else {
             (Redirect::Output, 1)
         };
-        self.redirect = redirect;
         self.at += length;
+        self.redirect = match redirect {
+            Redirect::HereDocument { strip_tabs, .. } => Redirect::HereDocument {
+                strip_tabs,
+                quoted: self.quote_ahead(),
+            },
+            other => other,
+        };
+    }
+
+    /// Whether any part of the next word is quoted. A backslash at the end of a line only joins it
+    /// to the next one.
+    fn quote_ahead(&self) -> bool {
+        let rest = &self.chars[self.at..];
+        let word = rest.iter().position(|c| !matches!(c, ' ' | '\t'));
+        let word = &rest[word.unwrap_or(rest.len())..];
+        word.iter()
+            .enumerate()
+            .take_while(|(_, c)| !(c.is_whitespace() || ";|&<>()".contains(**c)))
+            .any(|(at, c)| match c {
+                '"' | '\'' => true,
+                '\\' => word.get(at + 1).is_some_and(|next| *next != '\n'),
+                _ => false,
+            })
     }
 
     /// Whether the word before a `(` is `NAME=` or `NAME+=`, which opens an array.
@@ -1034,7 +1070,9 @@ impl<'a> Reader<'a> {
             Redirect::Output => self.command.outputs.push(word),
             Redirect::Input => self.command.stdin_file = Some(word),
             Redirect::HereString => self.command.stdin = Some(word),
-            Redirect::HereDocument { strip_tabs } => self.pending.push((word, strip_tabs)),
+            Redirect::HereDocument { strip_tabs, quoted } => {
+                self.pending.push((word, strip_tabs, quoted))
+            }
         }
     }
 
@@ -1052,8 +1090,8 @@ impl<'a> Reader<'a> {
                 self.at += 1;
             }
             let line_end = self.at;
-            for (delimiter, strip_tabs) in bodies {
-                self.command.stdin = Some(self.here_document(&delimiter, strip_tabs));
+            for (delimiter, strip_tabs, quoted) in bodies {
+                self.command.stdin = Some(self.here_document(&delimiter, strip_tabs, quoted));
             }
             let body_end = self.at;
             self.chars.drain(line_end..body_end);
@@ -1128,13 +1166,15 @@ impl<'a> Reader<'a> {
 
     /// Reads a here-document's body. `at` is at the line break before it, and ends at the one
     /// after its delimiter.
-    fn here_document(&mut self, delimiter: &str, strip_tabs: bool) -> String {
+    fn here_document(&mut self, delimiter: &str, strip_tabs: bool, quoted: bool) -> String {
         let (body, closed) = self.document_lines(delimiter, strip_tabs);
         if !closed {
             self.left_open("a here-document");
         }
-        // Substitutions in the body run too, whatever reads it.
-        self.substitutions(&body);
+        // Substitutions in the body run too, whatever reads it, unless the delimiter is quoted.
+        if !quoted {
+            self.substitutions(&body);
+        }
         body
     }
 
@@ -1233,7 +1273,14 @@ mod tests {
         );
         assert_eq!(script.commands[1].words, ["echo", "done"]);
         assert_eq!(script.commands[2].words, ["ls"]);
-        assert_eq!(commands("cat <<EOF\n$(claude -p x)\nEOF")[0][0], "claude");
+        for unquoted in ["EOF", " EOF", "-EOF", "\\\nEOF"] {
+            let script = format!("cat <<{unquoted}\n$(claude -p x)\nEOF");
+            assert_eq!(commands(&script)[0][0], "claude", "{script}");
+        }
+        for quoted in ["'EOF'", "\"EOF\"", " \\EOF", "-'EOF'", "E\"O\"F"] {
+            let script = format!("cat <<{quoted}\n$(claude -p x) `claude -p y`\nEOF");
+            assert_eq!(commands(&script), [["cat"]], "{script}");
+        }
     }
 
     #[test]
