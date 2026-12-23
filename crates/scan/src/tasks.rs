@@ -330,8 +330,8 @@ impl<'j> Tasks<'j> {
                 found.push(Launch {
                     system: system.map(|system| SYSTEMS[system].1),
                     windows,
-                    is_helper: false,
                     line,
+                    ..Launch::default()
                 });
             }
         }

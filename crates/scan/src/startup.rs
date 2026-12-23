@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     config::{self, ConfigKind},
-    follow::Repo,
+    follow::{self, Repo},
     json::{Json, Lines},
     launch::{Launch, launches, plain, servers, words},
     report::{Finding, Location, Note, Severity},
     shown::{self, name},
     signs::{self, Place, When},
     tasks::{Tasks, names, runs_itself},
+    variables::Variables,
 };
 
 /// What these products ask before anything here runs.
@@ -92,6 +93,8 @@ impl File<'_> {
 /// The search for commands in all settings of a repository.
 pub struct Startup<'r> {
     repo: &'r Repo,
+    /// The files with an editor's settings, by their paths in lower case.
+    editors: BTreeMap<String, String>,
     approvals: BTreeMap<String, Approvals>,
     /// The last one, until it is clear whether there is a `tasks.json` beside it.
     editor: Option<Editor>,
@@ -103,30 +106,48 @@ pub struct Startup<'r> {
     pub notes: Vec<Note>,
 }
 
-/// A hook of any agent, with its event and matcher.
+/// A hook of any agent.
 struct Hook<'j> {
     event: &'j str,
-    matcher: Option<&'j str>,
+    /// The matcher of the group that it is in, if it is in one.
+    group: Option<&'j str>,
     at: usize,
     launches: Vec<Launch>,
 }
 
+/// When an agent runs a hook.
+enum Moment {
+    /// As it is started, in words.
+    Start(&'static str),
+    /// Later. But others that read the same settings know no matcher for this event.
+    Unclear,
+    Later,
+}
+
 impl Hook<'_> {
-    /// When an agent runs it as it is started, in words. None if that is only later.
-    fn opening(&self) -> Option<&'static str> {
-        // `clear` and `compact` are for a session that runs already.
-        let later = |matcher: &str| {
-            let mut names = matcher.split(['|', ',']).map(str::trim);
-            names.all(|name| ["clear", "compact"].contains(&name))
+    fn moment(&self, product: &str) -> Moment {
+        // The matchers of a session that runs already.
+        let (moment, later): (_, &[&str]) = match self.event.to_ascii_lowercase().as_str() {
+            "sessionstart" => ("when a session starts", &["clear", "compact"]),
+            "instructionsloaded" => (
+                "when it loads its instructions",
+                &["compact", "nested_traversal", "path_glob_match"],
+            ),
+            "workspaceopen" => ("when the folder is opened", &[]),
+            _ => return Moment::Later,
         };
-        if self.matcher.is_some_and(later) {
-            return None;
-        }
-        match self.event.to_ascii_lowercase().as_str() {
-            "sessionstart" => Some("when a session starts"),
-            "instructionsloaded" => Some("when it loads its instructions"),
-            "workspaceopen" => Some("when the folder is opened"),
-            _ => None,
+        // Only these two have matchers for such events, and only for a group of hooks.
+        let knows_matchers = ["Claude Code", "Gemini CLI"].contains(&product);
+        let is_later = self.group.is_some_and(|matcher| {
+            let mut names = matcher.split(['|', ',']).map(str::trim);
+            names.all(|name| later.contains(&name))
+        });
+        if !knows_matchers || !is_later {
+            Moment::Start(moment)
+        } else if product == "Claude Code" && self.event.eq_ignore_ascii_case("SessionStart") {
+            Moment::Unclear
+        } else {
+            Moment::Later
         }
     }
 }
@@ -136,15 +157,15 @@ fn hooks(settings: &Json) -> Vec<Hook<'_>> {
     let mut found = Vec::new();
     for (event, groups) in settings.get("hooks").into_iter().flat_map(Json::entries) {
         let mut open = vec![(groups, None)];
-        while let Some((entry, matcher)) = open.pop() {
-            let matcher = entry.text_of("matcher").or(matcher);
-            open.extend(entry.items().iter().rev().map(|item| (item, matcher)));
-            open.extend(entry.get("hooks").map(|inner| (inner, matcher)));
+        while let Some((entry, group)) = open.pop() {
+            open.extend(entry.items().iter().rev().map(|item| (item, group)));
+            let own = Some(entry.text_of("matcher").unwrap_or_default());
+            open.extend(entry.get("hooks").map(|inner| (inner, group.or(own))));
             let launches = launches(entry);
             if !launches.is_empty() {
                 found.push(Hook {
                     event,
-                    matcher,
+                    group,
                     at: entry.at,
                     launches,
                 });
@@ -152,6 +173,14 @@ fn hooks(settings: &Json) -> Vec<Hook<'_>> {
         }
     }
     found
+}
+
+/// The values that were put in last and may be commands themselves. A quote in another one could
+/// hide them.
+fn forms(variables: &mut Variables<'_>) -> impl Iterator<Item = Launch> {
+    let values = std::mem::take(&mut variables.values).into_iter();
+    let values = values.filter(|value| value.trim().contains(' '));
+    values.map(|value| Launch::everywhere(value).form())
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -164,17 +193,28 @@ fn list(items: impl IntoIterator<Item = String>) -> String {
 }
 
 impl<'r> Startup<'r> {
-    /// Starts a search in the files of `repo`.
-    #[must_use]
-    pub fn new(repo: &'r Repo) -> Self {
+    /// Starts a search in the files of `repo`. `editors` are those with an editor's settings.
+    pub fn new(repo: &'r Repo, editors: impl IntoIterator<Item = String>) -> Self {
+        let editors = editors.into_iter();
         Self {
             repo,
+            editors: editors
+                .map(|path| (path.to_ascii_lowercase(), path))
+                .collect(),
             approvals: BTreeMap::new(),
             editor: None,
             unread: Vec::new(),
             findings: Vec::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// The file with the settings of the editor for a folder. Some systems see no difference
+    /// between `.vscode` and `.VSCode`.
+    fn beside(&self, folder: &str) -> Option<String> {
+        let path = follow::join(folder, ".vscode/settings.json")?;
+        let known = self.editors.get(&path.to_ascii_lowercase());
+        Some(known.cloned().unwrap_or(path))
     }
 
     /// Searches one file. `tracked` says whether it is under version control: personal settings
@@ -236,7 +276,8 @@ impl<'r> Startup<'r> {
             directory: editor.directory,
             seen: BTreeSet::new(),
         };
-        self.tasks(file, &editor.tasks);
+        let variables = Variables::new(None, Some(path.clone()), self.repo);
+        self.tasks(file, &editor.tasks, variables);
         self.unread
             .extend(self.spent().map(|problem| (path, problem)));
     }
@@ -270,14 +311,18 @@ impl<'r> Startup<'r> {
             ConfigKind::Copilot { .. } => {
                 self.hooks(file, &settings, "GitHub Copilot", TRUSTED);
             }
-            ConfigKind::Mcp => self.mcp(file, &settings),
+            ConfigKind::Mcp => {
+                let editor = self.beside(&file.directory);
+                self.mcp(file, &settings, Variables::new(None, editor, self.repo));
+            }
             ConfigKind::Tasks => {
                 let mut settings = settings.expanded(None)?;
                 if let Some(editor) = self.editor.take() {
                     settings = editor.tasks.merged(&settings);
                     file.editor = Some((editor.path, editor.lines));
                 }
-                self.tasks(file, &settings);
+                let editor = self.beside(&file.directory);
+                self.tasks(file, &settings, Variables::new(None, editor, self.repo));
             }
             ConfigKind::Editor => {
                 let settings = settings.expanded(Some("tasks"))?;
@@ -320,7 +365,8 @@ impl<'r> Startup<'r> {
             };
             BTreeSet::append(&mut signs, &mut signs::find(&launch.line, &place));
         }
-        if launches.is_empty() || (when != When::Opening && signs.is_empty()) {
+        let mut shown = launches.iter().filter(|launch| !launch.is_form).peekable();
+        if shown.peek().is_none() || (when != When::Opening && signs.is_empty()) {
             return;
         }
         let severity = if signs.is_empty() {
@@ -330,7 +376,7 @@ impl<'r> Startup<'r> {
         };
         let verdict = signs.iter().map(|sign| format!(". It {sign}"));
         let verdict = verdict.collect::<String>();
-        let commands = launches.iter().map(|launch| {
+        let commands = shown.map(|launch| {
             let system = launch.system.map(|system| format!("on {system} "));
             let command = shown::command(&launch.line, launch.is_helper);
             format!("{}{command}", system.unwrap_or_default())
@@ -348,13 +394,24 @@ impl<'r> Startup<'r> {
     fn hooks(&mut self, file: &mut File<'_>, settings: &Json, product: &str, asked: &str) {
         let mut later: BTreeMap<String, usize> = BTreeMap::new();
         for hook in hooks(settings) {
-            if let Some(moment) = hook.opening() {
-                let what = format!("{product} runs this hook {moment}, {asked}");
-                self.report(file, hook.at, &what, When::Opening, &hook.launches, None);
-            } else {
-                let event = format!("`{}`", name(hook.event));
-                let what = format!("{product} runs this hook at {event}");
-                self.report(file, hook.at, &what, When::Later, &hook.launches, None);
+            let event = format!("`{}`", name(hook.event));
+            let (what, when) = match hook.moment(product) {
+                Moment::Start(moment) => (
+                    format!("{product} runs this hook {moment}, {asked}"),
+                    When::Opening,
+                ),
+                Moment::Unclear => (
+                    format!(
+                        "{product} runs this hook only when a session is cleared or compacted, but \
+                         Cursor, GitHub Copilot and Grok Build also read this file, know no such \
+                         limit, and may run it when a session starts"
+                    ),
+                    When::Opening,
+                ),
+                Moment::Later => (format!("{product} runs this hook at {event}"), When::Later),
+            };
+            self.report(file, hook.at, &what, when, &hook.launches, None);
+            if when == When::Later {
                 *later.entry(event).or_default() += 1;
             }
         }
@@ -421,8 +478,8 @@ impl<'r> Startup<'r> {
             if let Some(entry) = settings.get(group).and_then(|group| group.get(key)) {
                 let what =
                     format!("Gemini CLI runs the command in `{group}.{key}` {moment}, {TRUSTED}");
-                let launch = [Launch::everywhere(plain(entry))];
-                self.report(file, entry.at, &what, when, &launch, None);
+                let launches = Launch::text(plain(entry));
+                self.report(file, entry.at, &what, when, &launches, None);
             }
         }
         let servers = settings.get("mcpServers").into_iter();
@@ -436,7 +493,7 @@ impl<'r> Startup<'r> {
     /// The MCP servers in a file that several agents may read. Claude Code asks about each, unless
     /// its settings approve it. Others only ask for trust in the folder, which gets a note. They
     /// differ in the key that the servers have, and VS Code also takes an `.mcp.json` without one.
-    fn mcp(&mut self, file: &mut File<'_>, settings: &Json) {
+    fn mcp(&mut self, file: &mut File<'_>, settings: &Json, mut variables: Variables<'_>) {
         let is_claudes = file.path.to_ascii_lowercase().ends_with(".mcp.json");
         let mut others = BTreeSet::new();
         let mut first = None;
@@ -477,6 +534,13 @@ impl<'r> Startup<'r> {
                 others.insert(own);
                 first = first.or(Some(at));
             }
+            // This is what VS Code runs. The others run what is above.
+            if let Some(entry) = variables.filled(entry) {
+                let what = format!("This command starts the MCP server `{server}`");
+                let mut launches = launches(&entry);
+                launches.extend(forms(&mut variables));
+                self.report(file, entry.at, &what, When::Later, &launches, None);
+            }
         }
         let (servers, them, their) = match others.len() {
             0 => return,
@@ -487,11 +551,18 @@ impl<'r> Startup<'r> {
                 "Their commands were",
             ),
         };
+        let unknown = variables.unknown.map(|setting| {
+            let setting = name(&setting);
+            format!(
+                ". This scan did not find the setting `{setting}`, which is a part of a command"
+            )
+        });
         self.notes.push(Note {
             location: file.locate(first.unwrap_or_default()),
             message: format!(
                 "Some agents start the {servers} in this file without asking about {them}. {their} \
-                 only searched for signs of an attack"
+                 only searched for signs of an attack{}",
+                unknown.unwrap_or_default()
             ),
         });
     }
@@ -515,26 +586,37 @@ impl<'r> Startup<'r> {
     /// A workspace file: tasks, and settings that may hold more tasks and MCP servers.
     fn workspace(&mut self, file: &mut File<'_>, settings: &Json) -> Result<(), String> {
         let inner = settings.get("settings");
-        let below = inner.map(|inner| inner.expanded(Some("tasks")));
-        let below = below.transpose()?;
-        let below = below.as_ref().and_then(|below| below.get("tasks"));
+        let below = |key| {
+            let below = inner.map(|inner| inner.expanded(Some(key))).transpose()?;
+            Ok::<_, String>(below.as_ref().and_then(|below| below.get(key)).cloned())
+        };
         let own = settings.get("tasks").map(|own| own.expanded(None));
-        let tasks = match (below, own.transpose()?) {
+        let tasks = match (below("tasks")?, own.transpose()?) {
             (Some(below), Some(own)) => Some(below.merged(&own)),
-            (below, own) => own.or_else(|| below.cloned()),
+            (below, own) => own.or(below),
         };
         if let Some(tasks) = tasks {
-            self.tasks(file, &tasks);
+            // They run in the first folder.
+            let folder = settings.get("folders").map(Json::items).unwrap_or_default();
+            let folder = folder.first().and_then(|folder| folder.text_of("path"));
+            let folder = follow::join(&file.directory, folder.unwrap_or("."));
+            let editor = folder.and_then(|folder| self.beside(&folder));
+            self.tasks(file, &tasks, Variables::new(inner, editor, self.repo));
         }
-        if let Some(servers) = inner.and_then(|inner| inner.get("mcp")) {
-            self.mcp(file, servers);
+        if let Some(servers) = below("mcp")? {
+            self.mcp(file, &servers, Variables::new(inner, None, self.repo));
         }
         Ok(())
     }
 
     /// The tasks that VS Code runs when a folder is opened, and those that these depend on.
-    fn tasks(&mut self, file: &mut File<'_>, settings: &Json) {
-        let tasks = Tasks::new(settings, self.repo);
+    fn tasks(&mut self, file: &mut File<'_>, settings: &Json, mut variables: Variables<'_>) {
+        let filled = variables.filled(settings);
+        let tasks = Tasks::new(filled.as_ref().unwrap_or(settings), self.repo);
+        let written = Tasks::new(settings, self.repo);
+        let by_place = filled.iter().flat_map(|_| &written.all);
+        let by_place = by_place.map(|task| (task.at, *task));
+        let by_place = by_place.collect::<BTreeMap<_, _>>();
         // Several may have the same name. Each is looked at when the first one depends on it.
         let mut by_name: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for task in &tasks.all {
@@ -555,7 +637,13 @@ impl<'r> Startup<'r> {
                 }
                 let own = name(&tasks.label(task));
                 let what = format!("VS Code runs the task `{own}` {moment}, {ALLOWED}{because}");
-                let launches = tasks.launches(task);
+                let mut launches = tasks.launches(task);
+                // VS Code takes some settings only from the person, so the values may be others.
+                if let Some(task) = by_place.get(&task.at) {
+                    launches.extend(written.launches(task).into_iter().map(Launch::form));
+                    variables.filled(task);
+                    launches.extend(forms(&mut variables));
+                }
                 let is_hidden = tasks.is_hidden(task);
                 let hidden =
                     is_hidden.then_some("shows up neither in the list of tasks nor on the screen");
@@ -647,7 +735,7 @@ mod tests {
         );
         let repo = Repo::default();
         repo.spend(1000 * 1024 * 1024);
-        let mut startup = Startup::new(&repo);
+        let mut startup = Startup::new(&repo, []);
         let problem = startup.analyze(".vscode/tasks.json", &text, ConfigKind::Tasks, || true);
         assert!(problem.is_some_and(|problem| problem.contains("more work than one scan does")));
         assert!(startup.findings.len() < 10);

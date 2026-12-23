@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::{
     agents, follow,
+    json::Json,
+    launch,
     report::{Finding, Location, Note, Severity},
     secrets,
 };
@@ -405,32 +407,32 @@ pub fn analyze(
     if kind == ConfigKind::CursorRule {
         return (findings, None);
     }
-    let document = match parse_json(text) {
-        Ok(document) => document,
-        Err(message) => return (findings, Some(message)),
-    };
-    match kind {
+    let problem = match kind {
         ConfigKind::ClaudeSettings { .. } => {
-            claude_permissions(path, text, &document, &mut findings);
+            let found = parse_json(text);
+            found.map(|document| claude_permissions(path, text, &document, &mut findings))
+        }
+        ConfigKind::PackageJson => {
+            let found = parse_json(text);
+            found.map(|document| package_scripts(path, text, &document, &mut findings))
         }
         ConfigKind::Mcp | ConfigKind::Gemini => {
-            mcp_servers(
-                path,
-                text,
-                &document,
-                kind == ConfigKind::Mcp,
-                &mut findings,
-            );
+            let alone = kind == ConfigKind::Mcp;
+            let found = Json::parse(text);
+            found.map(|document| mcp_servers(path, text, &document, alone, &mut findings))
         }
-        ConfigKind::Workspace => {
-            if let Some(servers) = document.pointer("/settings/mcp") {
+        ConfigKind::Workspace => Json::parse(text).and_then(|document| {
+            let settings = document.get("settings");
+            let settings = settings.map(|settings| settings.expanded(Some("mcp")));
+            let settings = settings.transpose()?;
+            if let Some(servers) = settings.as_ref().and_then(|settings| settings.get("mcp")) {
                 mcp_servers(path, text, servers, false, &mut findings);
             }
-        }
-        ConfigKind::PackageJson => package_scripts(path, text, &document, &mut findings),
-        _ => {}
-    }
-    (findings, None)
+            Ok(())
+        }),
+        _ => parse_json(text).map(|_| ()),
+    };
+    (findings, problem.err())
 }
 
 fn claude_permissions(path: &str, text: &str, document: &Value, findings: &mut Vec<Finding>) {
@@ -459,23 +461,15 @@ fn claude_permissions(path: &str, text: &str, document: &Value, findings: &mut V
 }
 
 /// `alone` says whether the file may also list servers without a key around them.
-fn mcp_servers(path: &str, text: &str, document: &Value, alone: bool, findings: &mut Vec<Finding>) {
+fn mcp_servers(path: &str, text: &str, document: &Json, alone: bool, findings: &mut Vec<Finding>) {
     let mut seen = BTreeSet::new();
     let groups = ["mcpServers", "servers"].map(|key| document.get(key));
-    let groups = groups.into_iter().flatten().filter_map(Value::as_object);
-    // An older format has the server's settings in `config`.
-    let servers = groups.flatten().flat_map(|(name, server)| {
-        let settings = [Some(server), server.get("config")];
-        let settings = settings.into_iter().flatten();
-        settings.map(move |server| (name, server))
-    });
-    let alone = document.as_object().filter(|_| alone);
-    for (name, server) in servers.chain(alone.into_iter().flatten()) {
-        let command = server["command"].as_str().unwrap_or_default();
-        let args = server["args"]
-            .as_array()
-            .map(|args| args.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
+    let servers = groups.into_iter().flatten().flat_map(launch::servers);
+    let alone = document.entries().iter().filter(|_| alone);
+    for (name, server) in servers.chain(alone.map(|(name, server)| (name, server))) {
+        let command = server.text_of("command").unwrap_or_default();
+        let args = server.get("args").map(Json::items).unwrap_or_default();
+        let args = args.iter().filter_map(Json::text).collect::<Vec<_>>();
         let message = unpinned(command, &args);
         let message = message.map(|problem| format!("MCP server `{name}` {problem}."));
         if let Some(message) = message.filter(|message| seen.insert(message.clone())) {

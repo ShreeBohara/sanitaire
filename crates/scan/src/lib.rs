@@ -37,6 +37,7 @@ pub mod startup;
 pub mod suppress;
 mod tasks;
 pub mod text;
+mod variables;
 pub mod versions;
 pub mod workflow;
 pub mod yaml;
@@ -537,7 +538,11 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
     });
     // With a limit of its own: workflows cannot use up the work that is left for settings.
     let repo = Repo::new(root, Vec::new());
-    let mut startup = Startup::new(&repo);
+    let editors = settings.iter().filter_map(|(_, name, kind)| {
+        let is_editor = *kind == config::ConfigKind::Editor;
+        is_editor.then(|| name.clone())
+    });
+    let mut startup = Startup::new(&repo, editors.collect::<Vec<_>>());
     for (path, name, kind) in settings {
         let (text, problem) = read(root, &path);
         if problem.is_none() && !config::matters(kind, &text) {
