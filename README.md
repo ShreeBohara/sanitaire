@@ -45,16 +45,15 @@ Once a session has read a web page, an issue or an MCP tool's result:
   release the session.
 - `/clear` gives you a clean session again.
 
-Some destructive commands, such as `terraform destroy` or force-pushing `main`, need your approval in
-every session.
+Some destructive commands, such as `terraform destroy`, need your approval in every session.
 
 ![sanitaire tui with example data: a session exposed by an issue it read, with a push and a publish waiting for approval](docs/assets/tui.svg)
 
 On its own, the guard only withholds. To revoke and prove, set up the [broker](docs/authority.md) too.
-It issues short-lived credentials from your OpenBao server or GitHub App to the MCP servers a session
-uses, and can revoke only what it issued. `git`, `gh` and other shell commands keep using your own
-credentials. The guard lists any it saw the session read, for you to rotate. The GitHub part has been
-tested only against a fake GitHub.
+It issues short-lived credentials from your OpenBao server or GitHub App to the MCP servers you start
+with `sanitaire mcp run`, and can revoke only what it issued. `git`, `gh` and other shell commands keep
+using your own credentials. When a session becomes exposed, the guard lists the ones it had seen the
+session read, for you to rotate. The GitHub part has been tested only against a fake GitHub.
 
 ## What it doesn't do
 

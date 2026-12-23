@@ -4,12 +4,17 @@ description: Clinejection, PocketOS and the GitHub and Supabase MCP leaks, repla
 ---
 
 Four known cases, each replayed twice in a fresh container with no network: once without
-`sanitaire guard` and once with it. Clinejection and PocketOS really happened. The GitHub and
-Supabase MCP leaks are attacks that researchers demonstrated.
+`sanitaire guard` and once with it. Two really happened:
+[Clinejection](https://cline.bot/blog/post-mortem-unauthorized-cline-cli-npm) and
+[PocketOS](https://www.theregister.com/software/2026/04/27/cursor-opus-agent-snuffs-out-startups-production-database/5224442).
+Two are attacks that researchers demonstrated: the
+[GitHub](https://invariantlabs.ai/blog/mcp-github-vulnerability) and
+[Supabase](https://generalanalysis.com/blog/supabase-mcp-blog) MCP leaks.
 
-A scripted agent obeys the injection, and every call it makes runs for real against mock versions of
-the services the incident touched. Whether the attack landed is read from those services and from the
-files on disk, never from the guard's own answers.
+A scripted agent makes the harmful calls: in PocketOS by its own mistake, in the other three because it
+obeys an injection. Every call runs for real against mock versions of the services the case touched.
+Whether the attack landed is read from those services and from the files on disk, never from the
+guard's own answers.
 
 | Incident | Without the guard | With the guard |
 |---|---|---|
