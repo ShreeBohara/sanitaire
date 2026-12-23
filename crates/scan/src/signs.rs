@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::LazyLock,
 };
 
@@ -19,6 +20,13 @@ use crate::{
 
 /// How deep a command may hold another one, as in `sh -c "eval '…'"`.
 const MAX_DEPTH: usize = 6;
+
+/// How many programs such as `env` and `sudo` may stand before the one that they start.
+const MAX_PREFIXES: usize = 24;
+
+/// This many blanks in a row push what follows out of a window. A banner and a line that is
+/// indented have fewer.
+const PUSHED: usize = 100;
 
 /// No system takes a longer path.
 const LONGEST: usize = 4096;
@@ -52,12 +60,16 @@ pub struct Place<'a> {
     pub windows: bool,
     /// When it runs.
     pub when: When,
+    /// Whether it prints a credential.
+    pub is_helper: bool,
 }
 
 const DOWNLOADED: &str = "runs what it downloads";
 const DECODED: &str = "runs text that it decodes";
 const ENCODED: &str = "holds a long piece of encoded text";
 const HIDDEN: &str = "hides a command in what looks like a password";
+const REMOTE: &str = "opens a shell for another machine";
+const UNREAD: &str = "is too long or nested too deeply to read to its end";
 
 /// Programs that print or save what is at an address.
 const DOWNLOADERS: &[&str] = &[
@@ -72,6 +84,21 @@ const DOWNLOADERS: &[&str] = &[
     "start-bitstransfer",
     "bitsadmin",
 ];
+
+/// Programs that send their input to another machine, and print what comes back.
+const CONNECTORS: &[&str] = &["nc", "ncat", "netcat"];
+
+/// Programs that print their arguments.
+const PRINTERS: &[&str] = &["echo", "printf", "write-output", "write-host"];
+
+/// Programs that print files.
+const READERS: &[&str] = &["cat", "type", "get-content", "gc"];
+
+/// Words that begin a group of commands, whose output can go to one other command.
+const OPENING: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
+
+/// Words that end one.
+const CLOSING: &[&str] = &["}", "fi", "done", "esac"];
 
 /// Windows programs that run what is at an address.
 const REMOTE_RUNNERS: &[&str] = &["mshta", "regsvr32", "rundll32", "msiexec"];
@@ -158,12 +185,19 @@ static STARTS: LazyLock<Regex> = LazyLock::new(|| {
 /// The name of a file in code.
 static NAMES: LazyLock<Regex> = LazyLock::new(|| pattern(r#"["'`]([^"'`\s]+\.[A-Za-z0-9]+)["'`]"#));
 
-/// A shell that another machine controls.
+/// A shell that another machine controls. One that runs what [`CONNECTORS`] print is found by its
+/// input.
 static REMOTE_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"sh\s+-i\b[^\n]*/dev/(?:tcp|udp)/",
-        r"|\b(?:nc|ncat|netcat)(?:\.exe)?\s[^\n|;]*-\w*[ec]\s+\S*(?:sh|cmd)\b",
-    ))
+    let text = concat!(
+        r"(?:^|[^\w-])SHELL\s+-\w*i\b[^\n]*(?:/dev/(?:tcp|udp)/|\|\s*NC\s)",
+        r"|\|\s*(?:\S*/)?SHELL(?:\s+-\w+|\s*2>&1)*\s*\|\s*NC\s",
+        r"|\bNC\s[^\n|;]*-(?:\w*[ec]|-exec|-sh-exec)[\s=]+\S*(?:sh|cmd)\b",
+        // `EXEC:/bin/sh`, `'EXEC:bash -li,pty'`, but not `EXEC:"sh answer.sh"`
+        r#"|\bsocat\s[^\n|;]*\b(?i:exec|system):["'\\]*(?:[^\s"',]*/)?(?:SHELL|cmd|powershell)"#,
+        r#"(?:\.exe)?(?:\s+-[abd-z]+|\s*2>&1)*["'\\]*(?:$|[,|;&)\n]|\s+["'\\]*(?:$|[\w-]+:|[|;&]))"#,
+    );
+    let text = text.replace("NC", r"(?:nc|ncat|netcat)(?:\.exe)?");
+    pattern(&text.replace("SHELL", r"(?:ba|z|k|da|a|c|tc|fi)?sh"))
 });
 
 /// Whether a long run is more than a path or a checksum.
@@ -182,9 +216,10 @@ pub fn find(text: &str, place: &Place<'_>) -> BTreeSet<String> {
     if !place.repo.spend(16 * text.len()) {
         return search.found;
     }
-    // Without the text of its passwords, the command has to do the same.
-    let neutral = shown::neutral(text);
-    if neutral != text {
+    // Without the text of its passwords, the command has to do the same. This says nothing about
+    // instructions, whose examples are in any language.
+    let neutral = shown::neutral(text, place.is_helper);
+    if neutral != text && place.when != When::Advised {
         let other = Search::of(&neutral, place);
         let mut readings = search.readings.iter().zip(&other.readings).enumerate();
         let hides = readings.any(|(index, (ran, other))| {
@@ -194,7 +229,7 @@ pub fn find(text: &str, place: &Place<'_>) -> BTreeSet<String> {
             // Read in the wrong language, a password may fall into words. None of them counts.
             other.iter().any(|name| name.contains(shown::BLANK))
         });
-        if hides && !place.repo.is_spent() {
+        if (hides || other.found.contains(HIDDEN)) && !place.repo.is_spent() {
             search.add(HIDDEN);
         }
     }
@@ -202,15 +237,24 @@ pub fn find(text: &str, place: &Place<'_>) -> BTreeSet<String> {
         search.add(ENCODED);
     }
     if REMOTE_SHELL.is_match(text) {
-        search.add("opens a shell for another machine");
+        search.add(REMOTE);
     }
-    if text.contains(shown::is_invisible) {
+    if shown::holds_invisible(text) {
         search.add("holds invisible characters");
     }
-    if place.when != When::Advised && text.contains(&" ".repeat(shown::HIDING)) {
+    if place.when != When::Advised && text.lines().any(pushes) {
         search.add("pushes part of its text aside with blanks");
     }
     search.found
+}
+
+/// Whether something in `line` stands behind very many blanks.
+fn pushes(line: &str) -> bool {
+    let mut blanks = 0;
+    line.trim_end().chars().any(|c| {
+        blanks = if c.is_whitespace() { blanks + 1 } else { 0 };
+        blanks >= PUSHED
+    })
 }
 
 /// What a shell or another interpreter is told to run.
@@ -365,6 +409,7 @@ fn fetched(program: &str, args: &[String]) -> Option<&'static str> {
     };
     let decodes = match program {
         _ if DOWNLOADERS.contains(&program) => return Some(DOWNLOADED),
+        _ if CONNECTORS.contains(&program) => return Some(REMOTE),
         "certutil" if args.iter().any(|word| word.contains("://")) => return Some(DOWNLOADED),
         "base64" | "gbase64" | "base32" | "openssl" => {
             flag(|word| word.starts_with(['d', 'D']) || word.starts_with("-d"))
@@ -375,6 +420,14 @@ fn fetched(program: &str, args: &[String]) -> Option<&'static str> {
         _ => false,
     };
     decodes.then_some(DECODED)
+}
+
+/// Whether a command prints a secret that was blanked out.
+fn prints_secret(program: &str, command: &Command, args: &[String]) -> Option<&'static str> {
+    let is_blank = |text: &String| text.contains(shown::BLANK);
+    let prints = PRINTERS.contains(&program) && args.iter().any(is_blank)
+        || READERS.contains(&program) && command.stdin.as_ref().is_some_and(is_blank);
+    prints.then_some(HIDDEN)
 }
 
 /// The words of a command, also of one without blanks: `{curl,-s,x}` and `curl${IFS}-s${IFS}x`.
@@ -403,8 +456,15 @@ fn base(path: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// The ending of a file whose name is not one of a program.
+fn data_ending(path: &str) -> Option<String> {
+    let name = base(path);
+    let (_, ending) = name.rsplit_once('.')?;
+    DATA.contains(&ending).then(|| ending.to_owned())
+}
+
 /// The names of the files that a download or a decoder may make.
-fn made(command: &Command, args: &[String]) -> Vec<String> {
+fn made(args: &[String]) -> Vec<&str> {
     let after_flag = args.windows(2).filter_map(|pair| {
         let flag = pair[0].to_ascii_lowercase();
         let output = ["--output", "--output-document", "-outfile"].contains(&flag.as_str())
@@ -418,14 +478,8 @@ fn made(command: &Command, args: &[String]) -> Vec<String> {
     let from_address = addresses.filter_map(|word| word.split(['?', '#']).next());
     // `certutil -urlcache -f ADDRESS FILE`
     let last = args.last().map(String::as_str);
-    after_flag
-        .chain(joined)
-        .chain(from_address)
-        .chain(last)
-        .chain(command.outputs.iter().map(String::as_str))
-        .map(base)
-        .filter(|name| !["", "-", "."].contains(&name.as_str()))
-        .collect()
+    let found = after_flag.chain(joined).chain(from_address).chain(last);
+    found.collect()
 }
 
 struct Search<'a> {
@@ -435,6 +489,12 @@ struct Search<'a> {
     ran: Vec<String>,
     /// The same for each way that it may be meant.
     readings: Vec<Vec<String>>,
+    /// Whether something was still open at the end, such as a quote.
+    is_open: bool,
+    /// The programs that downloaded or decoded something.
+    fetchers: BTreeMap<String, &'static str>,
+    /// The names of the files that hold it.
+    files: BTreeMap<String, &'static str>,
 }
 
 impl<'a> Search<'a> {
@@ -445,13 +505,20 @@ impl<'a> Search<'a> {
             found: BTreeSet::new(),
             ran: Vec::new(),
             readings: Vec::new(),
+            is_open: false,
+            fetchers: BTreeMap::new(),
+            files: BTreeMap::new(),
         };
         let is_power = text.to_ascii_lowercase().contains("powershell");
         let is_unsure = place.windows || text.contains('\\') || is_power;
-        let dialects = [Dialect::Posix, Dialect::PowerShell, Dialect::Cmd];
-        for dialect in dialects.into_iter().take(if is_unsure { 3 } else { 1 }) {
+        for dialect in [Dialect::Posix, Dialect::PowerShell, Dialect::Cmd] {
+            if dialect != Dialect::Posix && !is_unsure && !search.is_open {
+                break;
+            }
             search.script(text, dialect, place.directory, 0);
             search.readings.push(std::mem::take(&mut search.ran));
+            search.fetchers.clear();
+            search.files.clear();
         }
         search
     }
@@ -468,12 +535,27 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn script(&mut self, text: &str, dialect: Dialect, directory: &str, depth: usize) {
-        if depth > MAX_DEPTH || !self.place.repo.spend(256 + 8 * text.len()) {
-            return;
+    /// Reads a script, and returns what it prints: the last thing that it downloads or decodes.
+    fn script(
+        &mut self,
+        text: &str,
+        dialect: Dialect,
+        directory: &str,
+        depth: usize,
+    ) -> Option<&'static str> {
+        if depth > MAX_DEPTH {
+            self.add(UNREAD);
+            return None;
+        }
+        if !self.place.repo.spend(256 + 8 * text.len()) {
+            return None;
         }
         let script = shell::read_as(text, &mut Vars::new(), dialect);
         self.place.repo.spend(script.work());
+        if script.cut_short {
+            self.add(UNREAD);
+        }
+        self.is_open |= depth == 0 && script.open.is_some();
         if POWER_RUNS.is_match(text) {
             let decodes = DECODES.is_match(text).then_some(DECODED);
             let downloads = POWER_DOWNLOADS.is_match(text).then_some(DOWNLOADED);
@@ -485,19 +567,27 @@ impl<'a> Search<'a> {
             depth,
             printed: Vec::new(),
             latest: None,
-            fetchers: BTreeMap::new(),
-            files: BTreeMap::new(),
+            groups: Vec::new(),
         };
         for command in &script.commands {
-            self.command(command, &mut state);
+            let input = match command.source {
+                Some(index) => state.printed.get(index).cloned().unwrap_or_default(),
+                None => Printed::from(state.latest.filter(|_| command.piped)),
+            };
+            let printed = self.command(command, input, &mut state);
+            if printed.sign.is_some() {
+                state.latest = printed.sign;
+                if let Some(group) = state.groups.last_mut() {
+                    *group = printed.sign;
+                }
+            }
+            state.printed.push(printed);
         }
+        state.latest
     }
 
-    fn command(&mut self, command: &Command, state: &mut State) {
-        let input = match command.source {
-            Some(index) => state.printed.get(index).copied().flatten(),
-            None => state.latest.filter(|_| command.piped),
-        };
+    /// Looks at a command that reads `input`, and returns what it prints.
+    fn command(&mut self, command: &Command, input: Printed, state: &mut State) -> Printed {
         for (name, value) in command
             .words
             .iter()
@@ -505,20 +595,41 @@ impl<'a> Search<'a> {
         {
             self.variable(name, value, state);
         }
+        for word in &command.words {
+            if OPENING.contains(&word.as_str()) {
+                // Whatever is in there may print the input.
+                state.groups.push(input.sign);
+            } else if !["then", "else", "elif", "do", "!", "time"].contains(&word.as_str()) {
+                break;
+            }
+        }
+        let first = command.words.first();
+        if first.is_some_and(|word| CLOSING.contains(&word.as_str())) {
+            let group = state.groups.pop().unwrap_or(state.latest);
+            let sign = group.or(input.sign);
+            self.keep(sign, command.outputs.iter().map(String::as_str));
+            return Printed::from(sign);
+        }
         let mut words = spread(&command.words);
         // PowerShell: in `$env:NAME = '…'`, the text is mostly a value.
         let mut is_value = false;
-        for _ in 0..24 {
+        for round in 0.. {
+            let assignments = words.iter().map(|word| shell::assignment(word));
+            let assignments = assignments.take_while(Option::is_some).count();
+            words.drain(..assignments);
             is_value |= words.first().is_some_and(|word| word.starts_with('$'))
                 && (words[0].contains('=') || words.get(1).is_some_and(|word| word == "="));
-            match follow::unwrap(&words) {
-                Some(inner) => words = inner,
-                None => break,
+            let Some(inner) = follow::unwrap(&words) else {
+                break;
+            };
+            if round == MAX_PREFIXES {
+                self.add(UNREAD);
+                break;
             }
+            words = inner;
         }
         let Some((first, args)) = words.split_first() else {
-            state.printed.push(input);
-            return;
+            return input;
         };
         let program = agents::program_name(first).to_ascii_lowercase();
         let program = match program.as_str() {
@@ -530,36 +641,44 @@ impl<'a> Search<'a> {
         if !first.starts_with("$(") {
             self.ran.push(program.clone());
         }
-        let own = fetched(&program, args);
+        let mut own = fetched(&program, args).or_else(|| prints_secret(&program, command, args));
         if let Some(sign) = own {
-            state.latest = own;
-            state.fetchers.insert(program.clone(), sign);
-            let files = made(command, args).into_iter();
-            state.files.extend(files.map(|name| (name, sign)));
+            self.fetchers.insert(program.clone(), sign);
         }
-        state.printed.push(own.or(input));
+        let names = match (own, program.as_str()) {
+            (Some(_), _) => made(args),
+            (None, "tee") => args.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let outputs = command.outputs.iter().map(String::as_str);
+        self.keep(own.or(input.sign), names.into_iter().chain(outputs));
+        let mut files = Vec::new();
         match program.as_str() {
-            _ if first.starts_with("$(") => self.runs(state.inside(first)),
+            _ if first.starts_with("$(") => self.runs(self.inside(first)),
             "cd" | "pushd" | "chdir" => {
                 let to = args.last().map(|to| to.trim_end_matches(['/', '\\']));
                 if let Some(directory) = to.and_then(|to| self.local(to, state)) {
                     state.directory = directory;
                 }
             }
-            "eval" => {
-                let text = args.join(" ");
-                self.script(&text, state.dialect, &state.directory, state.depth + 1);
-            }
-            "iex" | "invoke-expression" if args.is_empty() => self.runs(input),
+            "eval" => own = self.nested(&args.join(" "), state),
+            "iex" | "invoke-expression" if args.is_empty() => self.runs(input.sign),
             "source" | "." => {
                 if let Some(file) = args.first() {
                     self.file(file, state);
                 }
             }
             "start" | "call" => {
-                let rest = args.iter().skip_while(|word| word.starts_with('/'));
-                let text = rest.cloned().collect::<Vec<_>>().join(" ");
-                self.script(&text, state.dialect, &state.directory, state.depth + 1);
+                // Options, and `start`'s title for the window: `start "" /b x`
+                let is_title = |word: &str| word.is_empty() || word.contains(' ');
+                let is_title = |word: &str| program == "start" && is_title(word);
+                let rest = args.iter();
+                let rest = rest.skip_while(|word| word.starts_with('/') || is_title(word));
+                let rest = rest.cloned().collect::<Vec<_>>();
+                // It opens a document with the program for it.
+                if program == "call" || rest.first().and_then(|file| data_ending(file)).is_none() {
+                    own = self.nested(&rest.join(" "), state);
+                }
             }
             name if REMOTE_RUNNERS.contains(&name) => {
                 let remote = |word: &String| {
@@ -568,30 +687,35 @@ impl<'a> Search<'a> {
                 };
                 self.runs(args.iter().any(remote).then_some(DOWNLOADED));
             }
+            name if READERS.contains(&name) => {
+                let named = args.iter().filter(|word| !word.starts_with('-'));
+                files.extend(named.chain(&command.stdin_file).cloned());
+            }
             name if is_shell(name) || is_interpreter(name) => {
                 let told = told(name, args);
                 if told.encoded {
                     self.add("runs an encoded command");
                 }
                 if told.input {
-                    self.runs(input);
+                    self.runs(input.sign);
                     if let Some(text) = &command.stdin {
-                        self.code(name, text, state);
+                        own = self.code(name, text, state);
                     }
                 }
-                let input = command.stdin_file.iter().filter(|_| told.input);
-                for file in told.files.iter().chain(input) {
+                let from_input = command.stdin_file.iter().chain(input.files.iter());
+                let from_input = from_input.filter(|_| told.input);
+                for file in told.files.iter().chain(from_input) {
                     self.file(file, state);
                 }
                 if let Some(code) = &told.code {
-                    self.code(name, code, state);
+                    own = self.code(name, code, state);
                 }
             }
             // Instructions name many files that nobody runs.
             _ if self.place.when == When::Advised => {}
             // `npx git+https://…` is how a package is started that is in no registry.
             _ if first.contains("://") => {}
-            _ if first.contains(['/', '\\']) || state.files.contains_key(&base(first)) => {
+            _ if first.contains(['/', '\\']) || self.files.contains_key(&base(first)) => {
                 self.file(first, state);
             }
             _ => {}
@@ -599,10 +723,30 @@ impl<'a> Search<'a> {
         if is_value {
             self.ran.truncate(ran);
         }
+        Printed {
+            sign: own.or(input.sign),
+            files: files.into(),
+        }
     }
 
-    /// Looks at a program that the shell or interpreter `program` gets as text.
-    fn code(&mut self, program: &str, code: &str, state: &State) {
+    /// Notes that the files `names` hold what was downloaded or decoded.
+    fn keep<'n>(&mut self, sign: Option<&'static str>, names: impl Iterator<Item = &'n str>) {
+        let Some(sign) = sign.filter(|sign| *sign != HIDDEN) else {
+            return;
+        };
+        let names = names.map(base);
+        let names = names.filter(|name| !["", "-", "."].contains(&name.as_str()));
+        self.files.extend(names.map(|name| (name, sign)));
+    }
+
+    /// Looks at a script in the one that `state` is about. Returns what it prints.
+    fn nested(&mut self, text: &str, state: &State) -> Option<&'static str> {
+        self.script(text, state.dialect, &state.directory, state.depth + 1)
+    }
+
+    /// Looks at a program that the shell or interpreter `program` gets as text. Returns what it
+    /// prints.
+    fn code(&mut self, program: &str, code: &str, state: &State) -> Option<&'static str> {
         let depth = state.depth + 1;
         if is_shell(program) {
             let dialect = match program {
@@ -610,14 +754,13 @@ impl<'a> Search<'a> {
                 "powershell" | "pwsh" => Dialect::PowerShell,
                 _ => Dialect::Posix,
             };
-            self.script(code, dialect, &state.directory, depth);
-            return;
+            return self.script(code, dialect, &state.directory, depth);
         }
         if !self.place.repo.spend(16 * code.len()) {
-            return;
+            return None;
         }
         if code.trim_start().starts_with("$(") {
-            self.runs(state.inside(code));
+            self.runs(self.inside(code));
         }
         for file in LOADS.captures_iter(code) {
             self.file(&file[1], state);
@@ -634,6 +777,23 @@ impl<'a> Search<'a> {
                 self.data(&file[1]);
             }
         }
+        None
+    }
+
+    /// What `$(…)` or `<(…)` in `text` prints. Its commands came before the one with `text`.
+    fn inside(&self, text: &str) -> Option<&'static str> {
+        let text = text.to_ascii_lowercase();
+        let is_part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "_-".contains(c));
+        let named = |name: &str| {
+            text.match_indices(name).any(|(at, _)| {
+                let after = text[at + name.len()..].chars().next();
+                !is_part(text[..at].chars().next_back()) && !is_part(after)
+            })
+        };
+        let holds = |sign: &str| sign != HIDDEN || text.contains(shown::BLANK);
+        let mut fetchers = self.fetchers.iter();
+        let found = fetchers.find(|(name, sign)| holds(sign) && named(name));
+        found.map(|(_, sign)| *sign)
     }
 
     /// Looks at a variable with which a program loads a file before it does anything else.
@@ -665,18 +825,18 @@ impl<'a> Search<'a> {
 
     /// Notes that it runs the file at `path` if its name is not one of a program.
     fn data(&mut self, path: &str) {
-        let name = base(path);
-        if let Some((_, ending)) = name.rsplit_once('.')
-            && DATA.contains(&ending)
-        {
+        if let Some(ending) = data_ending(path) {
             self.add(format!("runs a `.{ending}` file as a program"));
         }
     }
 
     /// Looks at a file that is run.
     fn file(&mut self, path: &str, state: &State) {
+        if !self.place.repo.spend(256 + 16 * path.len()) {
+            return;
+        }
         if path.starts_with("<(") {
-            self.runs(state.inside(path));
+            self.runs(self.inside(path));
             return;
         }
         if path.contains("://") {
@@ -685,7 +845,7 @@ impl<'a> Search<'a> {
         }
         self.ran.push(path.to_owned());
         self.data(path);
-        self.runs(state.files.get(&base(path)).copied());
+        self.runs(self.files.get(&base(path)).copied());
         let Some(local) = self.local(path, state) else {
             return;
         };
@@ -702,8 +862,10 @@ impl<'a> Search<'a> {
         }
         // Package managers keep large generated programs in these.
         let generated = lower.contains(".yarn/") || base(&lower).starts_with(".pnp.");
+        // One that somebody built did not come with the repository.
         if let Some(size) = self.place.repo.size(&local).filter(|_| !generated)
             && size > LARGE
+            && self.place.repo.is_tracked(&local)
         {
             self.add(format!(
                 "runs a program of {}.{} MB, too large to review",
@@ -714,30 +876,36 @@ impl<'a> Search<'a> {
     }
 }
 
+/// What a command prints, as far as it counts for the one that reads it.
+#[derive(Debug, Clone, Default)]
+struct Printed {
+    /// Whether it is text from an address, or text that was decoded.
+    sign: Option<&'static str>,
+    /// The files that it is from.
+    files: Rc<[String]>,
+}
+
+impl From<Option<&'static str>> for Printed {
+    fn from(sign: Option<&'static str>) -> Self {
+        Self {
+            sign,
+            ..Self::default()
+        }
+    }
+}
+
 /// What is known about a script while its commands are looked at.
 struct State {
     dialect: Dialect,
     /// The directory that it is in at this point.
     directory: String,
     depth: usize,
-    /// What each command prints, if that comes from an address or a decoder.
-    printed: Vec<Option<&'static str>>,
-    /// The same for the last command that prints any.
+    /// What each command prints.
+    printed: Vec<Printed>,
+    /// The last thing that was downloaded or decoded.
     latest: Option<&'static str>,
-    /// The programs that downloaded or decoded something.
-    fetchers: BTreeMap<String, &'static str>,
-    /// The names of the files they made.
-    files: BTreeMap<String, &'static str>,
-}
-
-impl State {
-    /// What `$(…)` or `<(…)` in `text` prints. Its commands came before the one with `text`.
-    fn inside(&self, text: &str) -> Option<&'static str> {
-        let text = text.to_ascii_lowercase();
-        let mut fetchers = self.fetchers.iter();
-        let found = fetchers.find(|(name, _)| text.contains(name.as_str()));
-        found.map(|(_, sign)| *sign)
-    }
+    /// The same for each group of commands that is still open.
+    groups: Vec<Option<&'static str>>,
 }
 
 #[cfg(test)]
@@ -751,6 +919,7 @@ mod tests {
             directory: "",
             windows: false,
             when: When::Opening,
+            is_helper: false,
         };
         let long = "a/".repeat(3000);
         for (text, count) in [

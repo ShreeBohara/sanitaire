@@ -370,18 +370,29 @@ pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
 /// and anything a detector matches.
 #[must_use]
 pub fn mask(text: &str) -> String {
-    mask_unless(text, |_, _| false)
+    mask_unless(text, |_| false, |_, _| false)
 }
 
-/// The same without the passwords that `keep` wants to see, given the text and their place.
-pub(crate) fn mask_unless(text: &str, keep: impl Fn(&str, Range<usize>) -> bool) -> String {
+/// The same without what has to stay: a user or a password in a URL for which `is_code`, and the
+/// other passwords that `keep` wants to see, given the text and their place.
+pub(crate) fn mask_unless(
+    text: &str,
+    is_code: impl Fn(&str) -> bool,
+    keep: impl Fn(&str, Range<usize>) -> bool,
+) -> String {
     let mut masked = String::new();
     let mut end = 0;
     for user in URL_USERINFO.captures_iter(text).filter_map(user) {
-        if !keep(text, user.clone()) {
-            masked.push_str(&text[end..user.start]);
+        masked.push_str(&text[end..user.start]);
+        end = user.end;
+        let mut parts = text[user].splitn(2, ':').collect::<Vec<_>>();
+        if parts.iter().any(|part| is_code(part)) {
+            for part in parts.iter_mut().filter(|part| !is_code(part)) {
+                *part = "***";
+            }
+            masked.push_str(&parts.join(":"));
+        } else {
             masked.push_str("***");
-            end = user.end;
         }
     }
     masked.push_str(&text[end..]);

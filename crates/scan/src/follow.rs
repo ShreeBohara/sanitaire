@@ -21,6 +21,7 @@ use crate::{
     reach::{self, Fate},
     secrets,
     shell::{self, Command, Dialect, Vars},
+    tracked::Tracked,
 };
 
 /// How many files deep a step is followed.
@@ -51,6 +52,8 @@ pub struct Repo {
     work: Cell<usize>,
     /// Every `package.json`, by path, for commands that run a script in several packages.
     packages: Vec<String>,
+    /// Which files are under version control.
+    tracked: Tracked,
 }
 
 /// Why a file was not read.
@@ -145,6 +148,20 @@ impl Repo {
     pub fn size(&self, path: &str) -> Option<u64> {
         self.spend(32 * LOOKUP);
         self.locate(path).map(|(_, size)| size)
+    }
+
+    /// Whether a file is under version control. A link says nothing about the file it leads to.
+    #[must_use]
+    pub fn is_tracked(&self, path: &str) -> bool {
+        let root = self.root.as_ref().and_then(|root| root.canonicalize().ok());
+        let Some(root) = root else {
+            return true;
+        };
+        let file = self.locate(path).map(|(file, _)| file);
+        let file = file.as_ref().and_then(|file| file.strip_prefix(&root).ok());
+        let file = file.map(|file| file.to_string_lossy().replace('\\', "/"));
+        self.tracked
+            .contains(&root, file.as_deref().unwrap_or(path))
     }
 
     fn load(&self, path: &str) -> Result<String, Unread> {

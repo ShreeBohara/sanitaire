@@ -38,18 +38,17 @@ pub mod startup;
 pub mod suppress;
 mod tasks;
 pub mod text;
+mod tracked;
 mod variables;
 pub mod versions;
 pub mod workflow;
 pub mod yaml;
 
 use std::{
-    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub use report::{Finding, RULES, Report, Severity};
@@ -103,69 +102,6 @@ impl Options {
             !prefix.is_empty() && (path == prefix || path.starts_with(&format!("{prefix}/")))
         })
     }
-}
-
-/// Which files are under version control. Without a `.git` directory at the root (as in a CI
-/// checkout, which contains only committed files) every file counts as tracked.
-///
-/// The answer comes from `git ls-files`, which reads the scanned repository's own `.git/config`.
-/// A hostile repository can configure commands there (`core.fsmonitor`, for one), so git runs
-/// only when a rule actually needs the answer, with the repository's command settings overridden
-/// and the system and global configuration ignored.
-struct Tracked {
-    root: PathBuf,
-    listed: OnceCell<Option<BTreeSet<String>>>,
-}
-
-impl Tracked {
-    fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_owned(),
-            listed: OnceCell::new(),
-        }
-    }
-
-    fn contains(&self, path: &str) -> bool {
-        self.listed
-            .get_or_init(|| list_tracked(&self.root))
-            .as_ref()
-            .is_none_or(|tracked| tracked.contains(path))
-    }
-}
-
-fn list_tracked(root: &Path) -> Option<BTreeSet<String>> {
-    if !root.join(".git").exists() {
-        return None;
-    }
-    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let output = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null_device)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "core.hooksPath=/nonexistent-sanitaire-hooks",
-        ])
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z", "--"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-    )
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -520,7 +456,6 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
 
     let names = walk.files.iter().map(|path| relative(root, path));
     collected.notes.extend(config::unread(names));
-    let tracked = Tracked::new(root);
     let mut settings = walk
         .files
         .iter()
@@ -550,7 +485,7 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
             continue;
         }
         collected.files_scanned += 1;
-        let is_tracked = || tracked.contains(&name);
+        let is_tracked = || repo.is_tracked(&name);
         let (found, error) = config::analyze(&name, &text, kind, is_tracked);
         collected.findings.extend(found);
         let unread = startup.analyze(&name, &text, kind, is_tracked);

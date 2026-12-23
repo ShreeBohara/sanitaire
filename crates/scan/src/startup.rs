@@ -363,6 +363,7 @@ impl<'r> Startup<'r> {
                 directory: &file.directory,
                 windows: launch.windows,
                 when,
+                is_helper: launch.is_helper,
             };
             BTreeSet::append(&mut signs, &mut signs::find(&launch.line, &place));
         }
@@ -648,12 +649,11 @@ impl<'r> Startup<'r> {
                 // VS Code takes some settings only from the person, so the values may be others.
                 if let Some(task) = by_place.get(&task.at) {
                     launches.extend(written.launches(task).into_iter().map(Launch::form));
-                    let own = if task.get("command").is_some() {
-                        task
-                    } else {
-                        &shared
-                    };
-                    launches.extend(forms(&mut variables, own));
+                    launches.extend(forms(&mut variables, task));
+                    // It may have one for some systems only.
+                    if task.get("command").is_none() {
+                        launches.extend(forms(&mut variables, &shared));
+                    }
                 }
                 let is_hidden = tasks.is_hidden(task);
                 let hidden =

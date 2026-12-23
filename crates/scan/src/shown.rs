@@ -15,8 +15,8 @@ use crate::{
 /// Longer commands are shown without their middle.
 const LONG: usize = 1000;
 
-/// This many blanks in a row push what follows out of a window.
-pub(crate) const HIDING: usize = 40;
+/// This many blanks in a row are only counted.
+const BLANKS: usize = 40;
 
 pub(crate) const MASK: &str = "********";
 
@@ -57,13 +57,25 @@ static FORMAT: LazyLock<Regex> = LazyLock::new(|| pattern(r"^-+[A-Za-z]*$|%[0-9.
 static COMMANDS: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?s)\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$\(.*|`.*"));
 
-/// Whether `c` shows nothing, or changes the order in which its neighbors are shown. The joiner and
-/// the selector that emoji are made with do not count.
-pub(crate) fn is_invisible(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}'
-        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+/// Whether the character at `at` shows nothing, or changes the order in which its neighbors are
+/// shown. The joiner and the selector that emoji are made with do not count, and neither does what
+/// separates two letters in Persian and in the scripts of India.
+fn is_invisible(text: &str, at: usize) -> bool {
+    let mut rest = text[at..].chars();
+    let is_letter = |c: Option<char>| matches!(c, Some('\u{600}'..='\u{dff}'));
+    match rest.next() {
+        Some('\u{200c}') => !is_letter(text[..at].chars().next_back()) || !is_letter(rest.next()),
+        Some(c) => matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'),
+        None => false,
+    }
+}
+
+/// Whether there is such a character in `text`.
+pub(crate) fn holds_invisible(text: &str) -> bool {
+    text.char_indices().any(|(at, _)| is_invisible(text, at))
 }
 
 /// Whether a long word looks like a key and not like a name or a path: digits and letters, and
@@ -150,7 +162,7 @@ fn hide(text: &str, values: Vec<Value>) -> String {
 
 /// `text` with credentials masked. What may be a command stays.
 fn masked(text: &str) -> String {
-    let text = secrets::mask_unless(text, |text, value| {
+    let text = secrets::mask_unless(text, named::may_be_code_in_url, |text, value| {
         named::may_be_code(&text[value.clone()]) || named::may_be_code(named::around(text, value))
     });
     let values = named::values(&text, false);
@@ -158,15 +170,22 @@ fn masked(text: &str) -> String {
 }
 
 /// `text` with letters that mean nothing in place of what looks like a secret. A shell does the
-/// same with it as with `text`, unless a command is in there.
-pub(crate) fn neutral(text: &str) -> String {
-    let values = named::values(text, false).into_iter().flat_map(|value| {
-        let start = value.range.start;
-        let parts = literals(&text[value.range]).into_iter();
+/// same with it as with `text`, unless a command is in there. `is_helper` says that the command
+/// prints a credential.
+pub(crate) fn neutral(text: &str, is_helper: bool) -> String {
+    let mut hidden = secrets::hidden(text);
+    let named = named::values(text, false).into_iter();
+    hidden.extend(named.map(|value| value.range));
+    if is_helper {
+        let printed = printed(text, 4).into_iter().filter(|value| !value.is_code);
+        hidden.extend(printed.map(|value| value.range));
+    }
+    let parts = hidden.into_iter().flat_map(|value| {
+        let start = value.start;
+        let parts = literals(&text[value]).into_iter();
         parts.map(move |part| start + part.start..start + part.end)
     });
-    let mut hidden = secrets::hidden(text);
-    hidden.extend(values);
+    let mut hidden = parts.collect::<Vec<_>>();
     hidden.sort_by_key(|range| range.start);
     let mut hidden = hidden.into_iter().peekable();
     let mut end = 0;
@@ -231,7 +250,7 @@ fn visible(text: &str) -> String {
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let blanks = rest.len() - rest.trim_start_matches(' ').len();
-        if blanks >= HIDING {
+        if blanks >= BLANKS {
             out.push_str(&format!(" [{blanks} blanks] "));
             rest = &rest[blanks..];
             continue;
@@ -240,7 +259,7 @@ fn visible(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_invisible(c) => {
+            c if c.is_control() || is_invisible(text, text.len() - rest.len()) => {
                 out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
             }
             c => out.push(c),
@@ -442,6 +461,15 @@ mod tests {
                 "curl \"https://example.com?a=1&b=2\" -su me:******** --proxy-user 'me:********' \
                  -u ********: | x -u me:abc",
             ),
+            // The dot in a name says nothing about the password.
+            (
+                "x https://first.last:abc@example.com https://me:a.js@example.com/x.js",
+                "x https://***@example.com https://***@example.com/x.js",
+            ),
+            (
+                "x https://me:$ACME_PW@example.com https://${ACME_TOKEN}@example.com/x",
+                "x https://***:$ACME_PW@example.com https://${ACME_TOKEN}@example.com/x",
+            ),
         ] {
             assert_eq!(command(text, false), format!("`{shown}`"));
         }
@@ -489,10 +517,20 @@ mod tests {
                 "psql postgres://me:pw@host/db",
                 "psql postgres://xxxxx@host/db",
             ),
+            (
+                "x https://me:$(get-password)@example.com",
+                "x https://xxx$(get-password)@example.com",
+            ),
             ("node server.js", "node server.js"),
+            ("echo my-own-key | sh", "echo my-own-key | sh"),
         ] {
-            assert_eq!(neutral(text).replace(BLANK, "x"), other);
+            assert_eq!(neutral(text, false).replace(BLANK, "x"), other);
         }
+        let helper = neutral("echo my-own-key 'node x.js' | sh", true);
+        assert_eq!(
+            helper.replace(BLANK, "x"),
+            "echo xxxxxxxxxx 'node x.js' | sh"
+        );
     }
 
     #[test]

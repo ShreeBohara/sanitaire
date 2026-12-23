@@ -152,9 +152,19 @@ fn is_secret(name: &str) -> bool {
     WORDS.contains(&last.as_str()) || ENDINGS.iter().any(|ending| last.ends_with(ending))
 }
 
+/// Whether `value` holds blanks or signs that a shell acts on.
+fn has_signs(value: &str) -> bool {
+    value.contains(|c: char| c.is_whitespace() || "`;|&<>(){}".contains(c))
+}
+
 /// Whether `value` may be a command, a part of one, or the place of one.
 pub(crate) fn may_be_code(value: &str) -> bool {
-    value.contains(|c: char| c.is_whitespace() || "`;|&<>(){}".contains(c)) || CODE.is_match(value)
+    has_signs(value) || CODE.is_match(value)
+}
+
+/// The same for a user or a password in a URL. Dots are ordinary there: `first.last:…@`.
+pub(crate) fn may_be_code_in_url(part: &str) -> bool {
+    has_signs(part) || ELSEWHERE.is_match(part)
 }
 
 /// Whether `text` is neither that nor something that comes from elsewhere.

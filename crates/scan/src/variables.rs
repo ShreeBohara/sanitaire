@@ -231,3 +231,25 @@ fn text(value: &Json) -> Option<String> {
         Value::Object(_) => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_name_without_an_end_is_not_searched_to_the_end_of_the_text() {
+        let repo = Repo::default();
+        let own = Json::parse("{\"a\": \"b\"}").unwrap();
+        let mut variables = Variables::new(Some(&own), None, &repo);
+        // That would be 200 GB.
+        let open = START.repeat(200_000);
+        let started = Instant::now();
+        let text = variables.text(&format!("{open}a}}"), &mut Vec::new());
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(text.len(), open.len() - START.len() + 1);
+    }
+}
