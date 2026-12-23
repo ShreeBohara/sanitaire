@@ -14,6 +14,9 @@ description: Get the sanitaire program, and check who built it before you run it
 | Linux on arm64 | `sanitaire-aarch64-unknown-linux-musl.tar.gz` |
 | Windows on x64 | `sanitaire-x86_64-pc-windows-msvc.tar.gz` |
 
+Each archive also holds the licenses: ours in `LICENSE`, and those of the libraries inside the
+program in `NOTICES.txt` and `RUST-NOTICES.html`.
+
 ## The recommended way
 
 You need [`gh`](https://cli.github.com), GitHub's program for the terminal. **Before you use it here,

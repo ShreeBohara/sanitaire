@@ -76,12 +76,17 @@ def problems(
         found.append("the version is still 0.0.0. Change it with `just release-version`")
     if ask(f"compare/main...{commit}")["status"] not in ("identical", "behind"):
         found.append(f"{commit} is not on main")
-    # Only main's own runs count: a pull request's run may leave out tests on a Mac.
-    runs = ask(f"actions/workflows/ci.yml/runs?branch=main&head_sha={commit}")["workflow_runs"]
+    # Only main's own runs count: a pull request's run may leave out tests on a Mac. So this asks
+    # only for events that nobody can start from a fork, even if its branch is called main, too.
+    ci = f"actions/workflows/ci.yml/runs?branch=main&head_sha={commit}"
+    runs = [
+        run
+        for event in ("push", "workflow_dispatch")
+        for run in ask(f"{ci}&event={event}")["workflow_runs"]
+    ]
     result = "it never ran"
     for run in sorted(runs, key=lambda run: run["run_number"]):
-        if run["event"] in ("push", "workflow_dispatch"):
-            result = run["conclusion"] or run["status"]
+        result = run["conclusion"] or run["status"]
     if result != "success":
         found.append(f"CI has not passed on main for {commit}: {result}")
     # A number is used once. What was signed stays public, so a second build must not get the same
