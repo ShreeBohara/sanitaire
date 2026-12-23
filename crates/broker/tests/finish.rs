@@ -1164,6 +1164,8 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
         ("given back", false),
         ("replaced, and a person's is not due", false),
         ("a person asked", true),
+        // A folder on Windows takes new files even if it is marked as read-only.
+        #[cfg(unix)]
         ("a person asked, and no wait can be saved", false),
         ("released", true),
         ("exposing", true),
@@ -1209,6 +1211,7 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
                 }
             }
             github_goes_silent(&fixture);
+            #[cfg(unix)]
             let folders = |mode| {
                 use std::os::unix::fs::PermissionsExt as _;
                 if case.ends_with("no wait can be saved") {
@@ -1221,6 +1224,7 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
                     }
                 }
             };
+            #[cfg(unix)]
             folders(0o555);
             let started = Instant::now();
             if case == "exposing" {
@@ -1229,6 +1233,7 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
                 call(&fixture, SESSION);
             }
             let took = started.elapsed();
+            #[cfg(unix)]
             folders(0o755);
             assert!(took > Duration::from_millis(800), "{case}: {took:?}");
             if (took > Duration::from_millis(3500)) == whole {
