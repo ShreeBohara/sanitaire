@@ -39,7 +39,8 @@ def current_version() -> str:
 
 def set_version(new: str) -> None:
     """Changes the workspace's version and every copy that has to match it."""
-    if not re.fullmatch(r"\d+\.\d+\.\d+(-rc\.\d+)?", new):
+    number = r"(0|[1-9]\d*)"  # Cargo refuses 01.2.3
+    if not re.fullmatch(rf"{number}\.{number}\.{number}(-rc\.{number})?", new):
         sys.exit(f"{new} is not a version such as 0.1.0 or 0.1.0-rc.1")
     old = re.escape(current_version())
     replace(ROOT / "Cargo.toml", rf'^(version = |sanitaire-[a-z-]+ = .* version = )"{old}"', new)

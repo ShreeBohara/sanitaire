@@ -12,7 +12,16 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from release import ROOT, TARGETS, current_version, package, problems, replace, sha256
+from release import (
+    ROOT,
+    TARGETS,
+    current_version,
+    package,
+    problems,
+    replace,
+    set_version,
+    sha256,
+)
 
 COMMIT = "c" * 40
 SIGNED = {
@@ -419,6 +428,11 @@ class Files(unittest.TestCase):
 
 
 class Version(unittest.TestCase):
+    def test_refuses_what_is_not_a_version(self) -> None:
+        for wrong in ("v0.1.0", "0.1", "01.2.3", "0.1.0-beta", "0.1.0-rc.01", "0.1.0\n", ""):
+            with self.assertRaisesRegex(SystemExit, "is not a version"):
+                set_version(wrong)
+
     def test_changes_only_what_the_pattern_names(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder) / "Cargo.toml"
