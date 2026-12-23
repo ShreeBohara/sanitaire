@@ -13,8 +13,12 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 - **Version.** `Cargo.toml` holds it. `just release-version 0.1.0` changes every copy: the
   workspace's dependency entries, two lock files and the scan fixtures. That goes through a normal
   pull request. The Python and TypeScript packages stay at 0.0.0 until they are published.
-- **Start.** `just release-tag` checks that the commit is on `main` and passed `CI OK`, then signs
-  and pushes the tag `v0.1.0`.
+- **Start.** `just release-tag` checks that the commit is on `main`, that CI passed there, and that
+  this version was not signed before. Then it signs and pushes the tag `v0.1.0`.
+- **A signed number is used up,** even if its draft is thrown away. The signature stays public, and
+  the signed files stay on the workflow run for 90 days. A second build with the same number would
+  pass the same checks. So once the signing job of a run has started, the recipe and the workflow
+  both refuse that number.
 - **Release Please goes,** because it needs a repository setting before it can open its pull
   request, would propose 1.0.0 first, and leaves `sanitaire --version` at 0.0.0.
 - **Workflow.** The tag starts `release.yml`. A person checks the draft it leaves, then publishes
@@ -72,9 +76,10 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   first. If one is missing, extra or changed, `attest` signs nothing and `draft` drafts nothing. Each
   system has a build job of its own, because the jobs of a matrix can overwrite each other's outputs.
 - **What remains:**
-  - A bad dependency or commit on `main` is built and attested like any other, and so is whatever
-    a build job makes after somebody took it over. An attestation says where a file was built, not
-    that it is safe.
+  - A bad dependency, build tool or commit on `main` is built and attested like any other, and so is
+    whatever a build job makes after somebody took it over. An attestation says where a file was
+    built, not that it is safe. The tools on GitHub's machines are not pinned, nor is the
+    `musl-tools` package that the Linux builds add.
   - The checksums help only as long as GitHub lets a job set no outputs but its own. That is how it is
     documented. We have not tried to break it.
   - Every branch and tag brings its own copy of the workflow, so the check inside it catches

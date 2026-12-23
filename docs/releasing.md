@@ -9,6 +9,8 @@ why releases work this way.
 
 ## Once, before the first release
 
+On your computer, you need `gh` 2.93.0 or later. [Install](install.md) says why.
+
 In the repository's **Settings** on GitHub:
 
 1. **Make releases unchangeable.** General → Releases → **Enable release immutability**. It covers
@@ -24,33 +26,51 @@ In the repository's **Settings** on GitHub:
 ## For each release
 
 1. **Set the version** on a branch: `just release-version 0.1.0`. The first time, also remove the
-   notes in `README.md`, `SECURITY.md` and `docs/install.md` that say there is no release yet.
+   notes in `README.md`, `SECURITY.md` and `docs/install.md` that say there is no release yet, and
+   let the README send people to [Install](install.md) instead of building from source.
 2. **Open a pull request.** Besides CI it runs **Release**, which builds the files and tries them on
    every system, but signs nothing. Merge it when both pass.
-3. **Wait for `CI OK` on `main`.** GitHub sometimes has no Mac for a job, and closes it without
-   running it. **Re-run failed jobs** is then enough, here and in step 5.
-4. **Push the tag:** `git switch main && git pull && just release-tag`. It checks the
-   commit, asks you once, then signs and pushes `v0.1.0`.
+3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run only the Rust
+   tests on a Mac. The Python and TypeScript tests run on one only here. Merge nothing else until
+   the tag is pushed, because a newer push to `main` ends this run. GitHub often has no Mac free:
+   from 19 to 22 December 2026 it gave up on 61 of 129 Mac jobs, after 15 to 67 minutes. Then use
+   **Re-run failed jobs**, here and in step 5.
+4. **Push the tag:** `git switch main && git pull && just release-tag`. It asks you once, then signs
+   and pushes `v0.1.0`. It refuses a commit that has not passed step 3, and a version that was
+   signed before.
 5. **Wait for the Release run.** It ends with a draft on the Releases page that only you can see.
-6. **Check the draft's files.** Both commands have to succeed:
+6. **Check the draft's files.** This has to end with `OK` for five files:
 
    ```sh
-   gh release download v0.1.0 -R ShreeBohara/sanitaire -D /tmp/v0.1.0 && cd /tmp/v0.1.0
-   gh attestation verify SHA256SUMS -R ShreeBohara/sanitaire --source-ref refs/tags/v0.1.0 \
-     --signer-workflow ShreeBohara/sanitaire/.github/workflows/release.yml &&
-     shasum -a 256 --check SHA256SUMS
+   (tag=v0.1.0 && folder=$(mktemp -d) && cd "$folder" &&
+     gh release download "$tag" -R ShreeBohara/sanitaire &&
+     gh attestation verify SHA256SUMS -R ShreeBohara/sanitaire --cert-identity \
+       "https://github.com/ShreeBohara/sanitaire/.github/workflows/release.yml@refs/tags/$tag" &&
+     shasum -a 256 --check SHA256SUMS)
    ```
 7. **Write the notes, then publish.** The draft lists only pull requests, so say in a few lines what
-   the version does. Publishing is final: afterwards only the title and the notes can change.
+   the version does. Once it is published, the files and the tag are final. You can still change the
+   title, the notes, and whether it counts as the latest release or as a pre-release.
 8. **Install it** with the command in [Install](install.md), as anyone would.
 
 ## If something goes wrong
 
-- **Before you publish,** nothing is final. Delete the draft and the tag
-  (`git push --delete origin v0.1.0 && git tag --delete v0.1.0`), fix `main`, and start
-  again at step 3.
-- **After you publish,** release a new version, and say in the old one's notes what is wrong with
-  it.
+- **GitHub refuses the tag.** Nothing has started. Fix what it complains about, and run
+  `just release-tag` again.
+- **The Release run fails before the job `Attest` starts.** Nothing is signed, so the number is
+  still free. If GitHub had no machine for a job, use **Re-run failed jobs**. Otherwise delete the
+  tag with `git push --delete origin v0.1.0`, fix `main`, and start again at step 3.
+- **`Attest` or `Draft the release` fails.** Use **Re-run failed jobs**, which signs and drafts the
+  same files. **Re-run all jobs** would build new ones, so the workflow refuses it.
+- **`Attest` has started, but you do not want this draft.** Its number is used up, always. The
+  signature stays public, and for 90 days anyone with a GitHub account can download the signed files
+  from the run. A second build with the same number would pass the same checks. So delete the draft,
+  keep the tag, and start at step 1 with the next number. `just release-tag` refuses the old one.
+- **You find a mistake after publishing.** First edit the release and mark it as a pre-release. That
+  is the quickest way to stop the install command from handing it out. Then release a new version,
+  and say in the old one's notes what is wrong with it. You can also delete a release, but its tag
+  name can never be used again.
 
 A pull request cannot rehearse the signing and the draft. To see those once before the real thing,
-release `0.1.0-rc.1` in the same way up to step 6, then delete the draft.
+release `0.1.0-rc.1` in the same way up to step 6, but keep the notes about there being no release
+yet. Then delete the draft. That number is used up too.
