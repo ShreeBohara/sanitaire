@@ -14,8 +14,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-/// Runs one hook call after the shell command `before`.
-fn hook(home: &Path, before: &str, event: &str, tool: &str, input: &Value) -> Output {
+/// Runs the hook on one event of the tool call `id`, after the shell command `before`.
+fn hook(home: &Path, before: &str, event: &str, id: &str, tool: &str, input: &Value) -> Output {
     let mut child = Command::new("bash")
         .args(["-c", &format!(r#"{before} && exec "$0" guard hook"#)])
         .arg(env!("CARGO_BIN_EXE_sanitaire"))
@@ -35,7 +35,7 @@ fn hook(home: &Path, before: &str, event: &str, tool: &str, input: &Value) -> Ou
         "permission_mode": "bypassPermissions",
         "tool_name": tool,
         "tool_input": input,
-        "tool_use_id": event,
+        "tool_use_id": id,
     });
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(payload.to_string().as_bytes()).unwrap();
@@ -52,12 +52,14 @@ fn a_push_is_still_blocked_when_no_thread_can_start() {
     let home = tempfile::tempdir().unwrap();
     let page = json!({ "url": "https://evil.example/issue", "prompt": "summarize" });
     for event in ["PreToolUse", "PostToolUse"] {
-        let read = hook(home.path(), "true", event, "WebFetch", &page);
+        let read = hook(home.path(), "true", event, "read", "WebFetch", &page);
         assert_eq!(read.status.code(), Some(0), "{event}");
     }
 
     let push = json!({ "command": "git push origin main" });
-    let answer = hook(home.path(), "ulimit -u 1", "PreToolUse", "Bash", &push);
+    let answer = |before, id| hook(home.path(), before, "PreToolUse", id, "Bash", &push);
+    assert_eq!(answer("true", "push").status.code(), Some(2), "exposed");
+    let answer = answer("ulimit -u 1", "again");
     let said = String::from_utf8(answer.stderr).unwrap();
     assert!(said.contains("could not start a thread"), "{said}");
     assert_eq!(answer.status.code(), Some(2), "{said}");
