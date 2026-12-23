@@ -39,7 +39,9 @@ and [ADR-0024](/docs/adr/0024-say-only-what-was-proven-about-a-revocation-and-fi
 
 The broker reads `~/.sanitaire/broker.toml` (or `$SANITAIRE_HOME/broker.toml`). The file sits in
 the guard's state directory, which agents may not read or write, so an agent cannot add a
-credential, widen one or point the broker elsewhere.
+credential, widen one or point the broker elsewhere. Paths of files start with `/` or `~/`, and an
+address is a server and a path at most. An error about the file names the line or the setting, never
+the value, as somebody may have pasted a token there.
 
 ```toml
 [backends.bao]

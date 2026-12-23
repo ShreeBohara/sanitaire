@@ -503,7 +503,8 @@ impl Broker {
             .ttl
             .as_deref()
             .map(config::parse_duration)
-            .transpose()?
+            .transpose()
+            .map_err(|why| format!("ttl {why}"))?
             .unwrap_or(default_ttl);
         if let Some(parent) = &parent {
             let left_ms = parent.expires_ms.saturating_sub(now);
