@@ -6,8 +6,10 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from notices import notices
+from notices import main, notices
+from release import TARGETS
 
 
 class Notices(unittest.TestCase):
@@ -86,6 +88,20 @@ class Notices(unittest.TestCase):
                 with self.assertRaises(SystemExit) as stopped:
                     notices([self.library("one", license)], {})
                 self.assertIn("one 1.0.0", str(stopped.exception))
+
+    def test_the_check_covers_every_target(self) -> None:
+        good, bad = self.library("one", "MIT", LICENSE="A text"), self.library("two", "MIT")
+        with patch("notices.print", create=True), patch("notices.libraries") as libraries:
+            libraries.return_value = [good]
+            main(["check"])
+            for target in TARGETS:
+                with self.subTest(target=target):
+                    libraries.side_effect = lambda asked, only=target: (
+                        [good, bad] if asked == only else [good]
+                    )
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(["check"])
+                    self.assertIn("two 1.0.0", str(stopped.exception))
 
 
 if __name__ == "__main__":

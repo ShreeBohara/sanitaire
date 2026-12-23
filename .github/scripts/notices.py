@@ -1,12 +1,14 @@
 """Collects the licenses of everything inside a program, for the archive that people download.
 
 notices.py TARGET FOLDER   writes NOTICES.txt and RUST-NOTICES.html for this target into FOLDER
+notices.py check           stops if a library is missing its text, for any of our targets
 
 Most libraries ask that their license and copyright notice go along with every copy. The machine
 that builds the program has these texts already: cargo keeps them with each library, and Rust's
 toolchain and Ubuntu's musl package bring their own.
 
-release.yml runs this; test_notices.py tests it.
+release.yml writes the files. ci.yml runs the check on every pull request, so that a library without
+a text is noticed when it comes in, not at the next release. test_notices.py tests both.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+from release import ROOT, TARGETS
 
 # What libraries call these files. Some keep them in a folder, as in .licenses/Somebody-MIT.
 FILE = re.compile(r"(?i)((un)?licen[cs]es?|copying|copyright|notices?|third[-_]party)([-._].*)?")
@@ -79,6 +81,12 @@ def notices(packages: list[dict], others: dict[str, bytes]) -> bytes:
 
 
 def main(arguments: list[str]) -> None:
+    if arguments == ["check"]:
+        for target in TARGETS:
+            packages = libraries(target)
+            notices(packages, {})
+            print(f"{target}: {len(packages)} libraries, and the text of every license is there")
+        return
     if len(arguments) != 2:
         sys.exit(__doc__)
     target, folder = arguments[0], Path(arguments[1])

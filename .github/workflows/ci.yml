@@ -76,6 +76,10 @@ jobs:
       - name: The fuzz targets compile
         if: runner.os == 'Linux'
         run: cargo check --manifest-path fuzz/Cargo.toml --target-dir target
+      # The archives of a release contain these texts, so a library without one would stop it.
+      - name: Every library comes with its license
+        if: runner.os == 'Linux'
+        run: python3 .github/scripts/notices.py check
 
   python:
     name: Python (${{ matrix.os }})

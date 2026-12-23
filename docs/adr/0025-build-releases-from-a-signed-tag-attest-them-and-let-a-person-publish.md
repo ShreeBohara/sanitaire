@@ -42,7 +42,8 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   libraries, Rust's standard library and, on Linux, the C library musl. Most of them ask for that.
   `notices.py` collects the texts that cargo, Rust's toolchain and Ubuntu's musl package already
   have, so the build needs no other tool. It stops if a library has no text, unless that library may
-  be used under the Apache License 2.0, as ours is.
+  be used under the Apache License 2.0, as ours is. CI checks this for every pull request, so it is
+  noticed when a library comes in, not at the next release.
 - **Install.** GitHub's `gh`, logged in, checks that this repository's release workflow built the
   installer from a version tag. The installer holds the SHA-256 of every archive, so that one check
   covers them all. A new folder keeps the user's own files out of it.
