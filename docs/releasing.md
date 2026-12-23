@@ -25,6 +25,9 @@ In the repository's **Settings** on GitHub:
 4. **Hear about known holes in libraries.** Advanced Security → enable **Dependabot alerts** and
    **Dependabot security updates**. Without them, Dependabot only looks for new versions once a
    month.
+5. **Let people report a weakness in private.** Advanced Security → **Private vulnerability
+   reporting** → **Enable**. `SECURITY.md` sends people to the button **Report a vulnerability**,
+   which GitHub shows only then.
 
 ## For each release
 
