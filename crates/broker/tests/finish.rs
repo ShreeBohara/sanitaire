@@ -307,7 +307,7 @@ fn a_grant_the_log_names_although_recording_it_failed_can_still_be_revoked() {
         )
         .unwrap_err();
     assert!(error.contains("it was revoked again"), "{error}");
-    let kept = broker.store().grants();
+    let kept = broker.store().read_grants().0;
     assert_eq!(kept.len(), 1, "its record is kept");
     assert_eq!(kept[0].status(now_ms()), "never handed out");
 
@@ -430,6 +430,24 @@ fn another_sessions_unreadable_grant_is_named_once() {
         broker.store().set_pending(SESSION, Some(0)).unwrap();
         let second = call(&fixture, session);
         assert!(!second.contains(&id), "{second}");
+    }
+}
+
+/// Without the list nothing says which sessions have work.
+#[test]
+fn a_list_of_sessions_that_cannot_be_read_is_named() {
+    for list in ["pending", "held"] {
+        let fixture = Fixture::new();
+        let broker = broker(&fixture);
+        let path = fixture.env.state.join("broker").join(list);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let path = path.to_str().unwrap();
+        let reports = broker.cascade_all(Duration::from_secs(1));
+        assert!(format!("{reports:?}").contains(path), "{reports:?}");
+        let start = json!({ "source": "startup" });
+        let said = fixture.hook(SESSION, "SessionStart", &start).stdout;
+        assert!(said.contains(path), "{list}: {said}");
     }
 }
 

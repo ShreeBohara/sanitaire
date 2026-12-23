@@ -242,13 +242,15 @@ Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
 was wrong, and does not count. Credentials that are still valid go before expired ones.
 
-A file of the broker that cannot be read is named, never passed over in silence. A hook call names
-it once per session, whichever session it belongs to. If it is a grant's record, the revocation
-stays open until the file can be read again, and `broker revoke` and `broker verify` exit 1 for
-every session, because nothing says whose it is. Restore the file. If you cannot, revoke the
-credential at its issuer, or wait until it has expired, and delete the file. If it is one of the
-broker's notes of what is left to do, that session's work is gone through again and the note
-rewritten.
+A grant's record or a note of the broker's that cannot be read is named, not left out. A hook call
+names it once per session, whichever session it belongs to. If it is a grant's record, the
+revocation stays open until the file can be read again, and `broker status`, `broker revoke` and
+`broker verify` name it and exit 1 for every session, because nothing says whose it is. Restore the
+file. If you cannot, revoke the credential at its issuer, or wait until it has expired, and delete
+the file. If it is one of the broker's notes of what is left to do, that session's work is gone
+through again and the note rewritten. Two things only the hooks of the session concerned and `broker
+verify` report: a `broker.toml` that cannot be read, and a requested revocation whose record is
+gone. Other sessions' hooks say nothing about them.
 
 A call with nothing to do pays for a few file checks. Once per session, a call also looks through the
 logs of other sessions that still hold credentials, for requests that a killed hook never queued. A
@@ -321,6 +323,10 @@ The launcher starts the real server as its child and relays MCP between them:
   the reason. If one is, the old server is stopped before the new one starts. A new one that does
   not start is tried once more. If that fails too, the launcher revokes both credentials and leaves,
   with the reason: reconnect the server (/mcp).
+- **It does not guess about a credential whose record is damaged or gone.** Nothing then says whether it
+  was revoked or has expired, so calls are refused with the reason. Restore the file, or reconnect the
+  server (/mcp) for a fresh credential. The old one cannot be revoked without its record, and may work
+  until it expires.
 - **It revokes on the way out.** When Claude Code closes the server, or the server exits, the launcher
   puts the revocations on record and then carries them out. Claude Code gives it half a second:
   `SIGINT`, `SIGTERM` 100 ms later, `SIGKILL` 400 ms after that, says

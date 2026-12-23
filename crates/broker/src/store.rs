@@ -476,12 +476,6 @@ impl Store {
         Ok(())
     }
 
-    /// Every grant that can be read, oldest first.
-    #[must_use]
-    pub fn grants(&self) -> Vec<Grant> {
-        self.read_grants().0
-    }
-
     /// Every grant, oldest first, and why the others cannot be read.
     #[must_use]
     pub fn read_grants(&self) -> (Vec<Grant>, Vec<String>) {
@@ -511,13 +505,12 @@ impl Store {
         (grants, errors)
     }
 
-    /// A session's grants, oldest first.
+    /// A session's grants, oldest first, and why others cannot be read: nothing says whose they are.
     #[must_use]
-    pub fn session_grants(&self, session: &str) -> Vec<Grant> {
-        self.grants()
-            .into_iter()
-            .filter(|grant| grant.session == session)
-            .collect()
+    pub fn session_grants(&self, session: &str) -> (Vec<Grant>, Vec<String>) {
+        let (mut grants, unreadable) = self.read_grants();
+        grants.retain(|grant| grant.session == session);
+        (grants, unreadable)
     }
 
     /// A file of `kind` for a session.
@@ -534,27 +527,37 @@ impl Store {
         write_atomic(path, &text)
     }
 
-    /// Every marker of `kind` with its file's name, or only the name if it cannot be read.
-    fn markers<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Vec<(String, Option<T>)> {
-        fs::read_dir(self.root.join(kind))
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter_map(|path| {
-                        let name = path.file_name()?.to_str()?;
-                        // Anything else is a write that was cut short before its rename.
-                        (name == file_name(name)).then(|| {
-                            // Only the running gateway can work on its own, whatever its name.
-                            let session = name
-                                .strip_prefix("gateway_")
-                                .map_or_else(|| name.to_owned(), crate::ledger::gateway_id);
-                            (session, read_marker(&path).ok().flatten())
-                        })
-                    })
-                    .collect()
+    /// Every marker of `kind` with its file's name, or only the name if it cannot be read, as
+    /// [`Store::damaged`] then says. Also why the directory cannot be read, if it cannot.
+    #[allow(clippy::type_complexity)]
+    fn markers<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+    ) -> (Vec<(String, Option<T>)>, Vec<String>) {
+        let dir = self.root.join(kind);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Vec::new(), Vec::new());
+            }
+            Err(error) => return (Vec::new(), vec![format!("{}: {error}", dir.display())]),
+        };
+        let markers = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                // Anything else is a write that was cut short before its rename.
+                (name == file_name(name)).then(|| {
+                    // Only the running gateway can work on its own, whatever its name.
+                    let session = name
+                        .strip_prefix("gateway_")
+                        .map_or_else(|| name.to_owned(), crate::ledger::gateway_id);
+                    (session, read_marker(&path).ok().flatten())
+                })
             })
-            .unwrap_or_default()
+            .collect();
+        (markers, Vec::new())
     }
 
     /// Which of the broker's notes about a session cannot be read, and why. They are taken to say
@@ -610,11 +613,11 @@ impl Store {
     }
 
     /// Sessions with pending revocations, and when the next try at each is due, soonest first. One
-    /// whose marker cannot be read is due now.
+    /// whose marker cannot be read is due now. Also why the list cannot be read, if it cannot.
     #[must_use]
-    pub fn pending(&self) -> Vec<(String, u64)> {
-        let mut pending: Vec<(String, u64)> = self
-            .markers::<Pending>("pending")
+    pub fn pending(&self) -> (Vec<(String, u64)>, Vec<String>) {
+        let (markers, unreadable) = self.markers::<Pending>("pending");
+        let mut pending: Vec<(String, u64)> = markers
             .into_iter()
             .map(|(name, pending)| {
                 pending.map_or((name, 0), |pending| {
@@ -624,7 +627,7 @@ impl Store {
             })
             .collect();
         pending.sort_by_key(|(_, next_ms)| *next_ms);
-        pending
+        (pending, unreadable)
     }
 
     /// How many times in a row working for other sessions ran out of time, and when to try again.
@@ -681,13 +684,16 @@ impl Store {
         remove(&self.marker("held", session))
     }
 
-    /// Sessions holding credentials that are still to be dealt with.
+    /// Sessions holding credentials that are still to be dealt with, and why the list cannot be
+    /// read, if it cannot.
     #[must_use]
-    pub fn holding(&self) -> Vec<String> {
-        self.markers::<Holding>("held")
+    pub fn holding(&self) -> (Vec<String>, Vec<String>) {
+        let (markers, unreadable) = self.markers::<Holding>("held");
+        let sessions = markers
             .into_iter()
             .map(|(name, holding)| holding.map_or(name, |holding| holding.session))
-            .collect()
+            .collect();
+        (sessions, unreadable)
     }
 
     /// Whether a session's log requests a revocation the broker has not looked at. The guard

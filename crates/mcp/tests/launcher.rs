@@ -123,7 +123,7 @@ fn a_new_session_after_clear_gets_its_own_credentials() {
     let second = token(&response);
     assert!(second.starts_with("ghs_") && second != first, "{response}");
     let broker = Broker::open(&fixture.env).unwrap().unwrap();
-    let grants = broker.store().grants();
+    let grants = broker.store().read_grants().0;
     let old = grants
         .iter()
         .find(|grant| grant.session == SESSION)
@@ -210,7 +210,8 @@ fn an_operator_revocation_is_not_undone() {
     let broker = Broker::open(&fixture.env).unwrap().unwrap();
     let ids: Vec<String> = broker
         .store()
-        .grants()
+        .read_grants()
+        .0
         .into_iter()
         .map(|grant| grant.id)
         .collect();
@@ -523,4 +524,59 @@ fn a_renewal_that_fails_because_the_session_was_just_fenced_refuses_the_call() {
         "{verdict:?}"
     );
     assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// Without its record nothing says when the credential expires, or whether an operator revoked it.
+#[test]
+fn a_credential_whose_record_is_damaged_or_gone_is_not_used_on() {
+    for damage in [Some("{"), Some(""), None] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let spawner = FakeSpawner::default();
+        let record = spawner.record.clone();
+        let mut client = Client::start(launcher(&fixture, SESSION), spawner);
+        client.handshake();
+        client.call("whoami");
+        let broker = Broker::open(&fixture.env).unwrap().unwrap();
+        let id = broker.store().read_grants().0[0].id.clone();
+        let file = fixture.env.state.join(format!("broker/grants/{id}.json"));
+        match damage {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let refused = text(&client.call("whoami"));
+        assert!(refused.contains(&id), "{damage:?}: {refused}");
+        assert!(refused.contains("reconnect the server"), "{refused}");
+        assert_eq!(record.lock().unwrap().calls.len(), 1, "{damage:?}");
+
+        // Exposed, the session is not told that a credential is dead which still works.
+        fixture.read_web(SESSION);
+        assert_eq!(fixture.github.live_tokens(), 1);
+        let refused = text(&client.call("whoami"));
+        assert!(refused.contains("could not be revoked"), "{refused}");
+        assert!(refused.contains(&id), "{refused}");
+        assert!(!refused.contains("were revoked"), "{refused}");
+
+        // Clean again, it gets a new one.
+        ops::release(&fixture.env, SESSION).unwrap();
+        let response = client.call("whoami");
+        assert!(token(&response).starts_with("ghs_"), "{response}");
+        assert!(text(&response).contains("generation=2"), "{response}");
+        client.close();
+    }
+}
+
+#[test]
+fn a_revocation_that_is_not_proven_is_not_called_done() {
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.github.live_tokens(), 1);
+    let refused = text(&client.call("whoami"));
+    assert!(refused.contains("that is not proven"), "{refused}");
+    client.close();
 }

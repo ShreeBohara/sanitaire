@@ -130,6 +130,14 @@ fn require_person(action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prints a line that may quote a backend, a log or someone else's receipt, with characters that
+/// could move the cursor or reorder text escaped.
+macro_rules! say {
+    ($($part:tt)*) => {
+        println!("{}", escape(&format!($($part)*)))
+    };
+}
+
 fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
     let broker = open(env)?;
     let (grants, unreadable) = broker.store().read_grants();
@@ -149,11 +157,12 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
             }
         }
         print_json(&serde_json::to_string_pretty(&values)?)?;
-        return Ok(());
+        return listed_all(&unreadable);
     }
     if grants.is_empty() {
-        println!("the broker has issued no credentials");
-        return Ok(());
+        // Not that it issued none: a record can be lost, or be one of those named above.
+        let whose = session.map_or_else(String::new, |session| format!(" for session {session}"));
+        say!("the broker has no readable record of a credential{whose}");
     }
     for grant in &grants {
         println!(
@@ -183,6 +192,17 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         {
             println!("    last error: {error}");
         }
+    }
+    listed_all(&unreadable)
+}
+
+/// Fails if a list of grants leaves some out.
+fn listed_all(unreadable: &[String]) -> Result<()> {
+    if !unreadable.is_empty() {
+        bail!(
+            "{} record(s) of credentials cannot be read",
+            unreadable.len()
+        );
     }
     Ok(())
 }
@@ -241,14 +261,6 @@ fn exchange(env: &Env, session: &str) -> Result<()> {
             bail!("the exchange was refused: {error}");
         }
     }
-}
-
-/// Prints a line that may quote a backend, a log or someone else's receipt, with characters that
-/// could move the cursor or reorder text escaped.
-macro_rules! say {
-    ($($part:tt)*) => {
-        println!("{}", escape(&format!($($part)*)))
-    };
 }
 
 /// Prints pretty JSON in which the characters [`say!`] escapes are escaped too. JSON allows most of them
@@ -381,7 +393,8 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
         .map(describe)
         .collect();
     let now = now_ms();
-    for grant in broker.store().session_grants(session) {
+    // `finish` names those that cannot be read.
+    for grant in broker.store().session_grants(session).0 {
         if grant
             .revocation
             .as_ref()
@@ -478,14 +491,12 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     for (session, credential) in &open {
         say!("still open: {credential} (session {session})");
     }
-    let grants = broker.store().read_grants().1;
-    print_unreadable(&grants);
-    for error in unreadable.iter().filter(|error| !grants.contains(error)) {
+    let (grants, damaged) = broker.store().read_grants();
+    print_unreadable(&damaged);
+    for error in unreadable.iter().filter(|error| !damaged.contains(error)) {
         say!("cannot be read: {error}");
     }
-    let unproven = broker
-        .store()
-        .grants()
+    let unproven = grants
         .iter()
         .filter_map(|grant| grant.revocation.as_ref())
         .filter(|revocation| revocation.settled() && revocation.verified_ms.is_none())
@@ -592,7 +603,11 @@ fn doctor(env: &Env) -> Result<()> {
             }
         }
     }
-    let pending = broker.store().pending();
+    let (pending, unreadable) = broker.store().pending();
+    for file in unreadable.into_iter().chain(broker.store().read_grants().1) {
+        failed = true;
+        say!("  FAIL  cannot read {file}");
+    }
     if !pending.is_empty() {
         println!(
             "  {} session(s) have revocations not verified yet: run `sanitaire broker verify`",
@@ -600,7 +615,7 @@ fn doctor(env: &Env) -> Result<()> {
         );
     }
     if failed {
-        bail!("some backends do not work");
+        bail!("something does not work; see FAIL above");
     }
     Ok(())
 }

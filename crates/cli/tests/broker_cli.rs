@@ -497,3 +497,39 @@ fn verify_exits_1_and_names_a_grant_that_cannot_be_read() {
         assert!(output.contains("may belong to any session"), "{output}");
     }
 }
+
+/// A record can be damaged or lost while its credential works.
+#[test]
+fn status_does_not_say_that_nothing_was_issued() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let grant = issue(&fixture, "manifest");
+    std::fs::write(&grant, "").unwrap();
+    for args in [&["broker", "status"][..], &["broker", "status", "--json"]] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        assert!(output.contains(grant.to_str().unwrap()), "{output}");
+    }
+    std::fs::remove_file(&grant).unwrap();
+    let (success, output) = run(&fixture, &["broker", "status"]);
+    assert!(success, "{output}");
+    assert!(output.contains("no readable record"), "{output}");
+}
+
+/// The log names the request. What the guard kept beside it is gone, and so is the queue.
+#[test]
+fn verify_finds_a_request_without_the_sessions_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "manifest");
+    fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    std::fs::remove_file(dir.join("revocations.jsonl")).unwrap();
+    let held = fixture.env.state.join("broker/held").join(SESSION);
+    std::fs::remove_file(held).unwrap();
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(!success, "{output}");
+    assert!(output.contains(SESSION), "{output}");
+    assert!(!output.contains("no revocation is open"), "{output}");
+}

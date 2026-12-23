@@ -355,32 +355,22 @@ impl Broker {
     #[must_use]
     pub fn cascade_all(&self, budget: Duration) -> Vec<CascadeReport> {
         let guard = self.env.store();
-        let mut sessions: Vec<String> = self
-            .store
-            .pending()
-            .into_iter()
-            .map(|(session, _)| session)
-            .collect();
+        let (pending, mut errors) = self.store.pending();
+        let (holding, unreadable) = self.store.holding();
+        errors.extend(unreadable);
+        let mut sessions: Vec<String> = pending.into_iter().map(|(session, _)| session).collect();
         sessions.extend(
             session_dirs(&guard)
                 .into_iter()
                 .filter(|session| guard.has_queued_revocations(session)),
         );
-        sessions.extend(
-            self.store
-                .holding()
-                .into_iter()
-                .filter(|session| self.store.log_asks(&guard, session)),
-        );
-        // Its run writes them again, and names them.
-        sessions.extend(
-            self.store
-                .holding()
-                .into_iter()
-                .filter(|session| !self.store.damaged(session).is_empty()),
-        );
+        // The run of one with damaged notes writes them again, and names them.
+        sessions.extend(holding.into_iter().filter(|session| {
+            self.store.log_asks(&guard, session) || !self.store.damaged(session).is_empty()
+        }));
         // Found again even if the broker looked at the log before and has lost its record since.
-        let (open, _) = self.open_in_logs(&self.store.grants());
+        // `still_open` says what cannot be read.
+        let (open, _) = self.open_in_logs(&self.store.read_grants().0);
         sessions.extend(open.into_iter().map(|(session, _)| session));
         // A gateway's ledger is locked by the running gateway, which carries out its own.
         let mut seen = BTreeSet::new();
@@ -391,6 +381,7 @@ impl Broker {
             .collect();
         let mut erasing = CascadeReport {
             session: "(any): erasing old secrets".to_owned(),
+            errors,
             ..CascadeReport::default()
         };
         // Of no session, so whatever any session still has queued is left alone.
@@ -777,7 +768,9 @@ impl Broker {
                     .entry(grant.session.clone())
                     .or_default()
                     .push(grant.node),
-                Ok(None) => errors.push(format!("no grant {id}")),
+                Ok(None) => errors.push(format!(
+                    "the broker has no record of {id}: if it issued it, revoke it at its issuer"
+                )),
                 Err(error) => errors.push(error),
             }
         }
@@ -854,6 +847,7 @@ impl Broker {
         let now = now_ms();
         self.store
             .session_grants(ledger.id())
+            .0
             .iter()
             .any(|grant| unasked_and_old(grant, now))
     }
@@ -949,7 +943,8 @@ impl Broker {
         }
         // Owed, but the broker's record of it cannot be read, so it stays open.
         let mut unreadable: Vec<String> = Vec::new();
-        let mut grants = self.store.session_grants(session);
+        let (mut grants, damaged) = self.store.session_grants(session);
+        report.unreadable = damaged;
         let mut next_order = grants
             .iter()
             .filter_map(|grant| {
@@ -968,7 +963,6 @@ impl Broker {
                             node.to_owned(),
                             format!("its record cannot be read: {error}"),
                         ));
-                        report.unreadable.push(error.clone());
                         report.errors.push(error);
                         unreadable.push(node.to_owned());
                     }
@@ -1427,12 +1421,9 @@ impl Broker {
     /// wait for the broker's lock.
     fn let_go(&self, session: &str, checked: u64) -> Result<(), String> {
         self.store.let_go(session)?;
-        if self
-            .store
-            .session_grants(session)
-            .iter()
-            .any(still_to_deal_with)
-        {
+        // One that cannot be read may be the session's.
+        let (grants, unreadable) = self.store.session_grants(session);
+        if !unreadable.is_empty() || grants.iter().any(still_to_deal_with) {
             self.store.set_checked(session, checked)?;
         }
         Ok(())
@@ -1446,7 +1437,7 @@ impl Broker {
         let guard = self.env.store();
         let (grants, unreadable) = self.store.read_grants();
         if unreadable.is_empty() {
-            for other in self.store.holding() {
+            for other in self.store.holding().0 {
                 let holds = |grant: &Grant| grant.session == other && still_to_deal_with(grant);
                 if other != session
                     && !grants.iter().any(holds)
@@ -1743,7 +1734,9 @@ fn look_for_lost(env: &Env, store: &Store, session: &str) -> Unreadable {
         grants: store.read_grants().1,
         notes: Vec::new(),
     };
-    for other in store.holding() {
+    let (holding, unlisted) = store.holding();
+    unreadable.grants.extend(unlisted);
+    for other in holding {
         let damaged = store.damaged(&other);
         if other != session
             && !store.has_pending(&other)
@@ -1848,18 +1841,20 @@ fn work(env: &Env, store: &Store, session: &str) -> (Option<String>, Unreadable)
     let own =
         has_work(store, &GuardSession::new(env, session)) || store.log_asks(&env.store(), session);
     let now = now_ms();
+    let mut unlisted = Unreadable::default();
     let others: Vec<String> = if own || store.others_wait().is_some_and(|(_, next)| next > now) {
         Vec::new()
     } else {
-        store
-            .pending()
+        let (pending, unreadable) = store.pending();
+        unlisted.grants = unreadable;
+        pending
             .into_iter()
             .filter(|(other, due)| other != session && *due <= now && !ledger::is_gateway(other))
             .map(|(other, _)| other)
             .collect()
     };
     if !own && others.is_empty() {
-        return (None, Unreadable::default());
+        return (None, unlisted);
     }
     let own_only = |said: Option<String>| (said, Unreadable::default());
     let problem = |problem: String| own_only(own.then_some(problem));
@@ -1869,11 +1864,13 @@ fn work(env: &Env, store: &Store, session: &str) -> (Option<String>, Unreadable)
             match broker.store.try_lock() {
                 Ok(Some(lock)) if own => {
                     let budget = Duration::from_millis(broker.config.budget_ms());
-                    own_only(
-                        broker
-                            .cascade_locked(&lock, &GuardSession::new(env, session), budget, false)
-                            .notice(),
-                    )
+                    let ledger = GuardSession::new(env, session);
+                    let report = broker.cascade_locked(&lock, &ledger, budget, false);
+                    let unreadable = Unreadable {
+                        grants: report.unreadable.clone(),
+                        notes: Vec::new(),
+                    };
+                    (report.notice(), unreadable)
                 }
                 Ok(Some(lock)) => broker.finish_others(&lock, &others),
                 Ok(None) => own_only(None),

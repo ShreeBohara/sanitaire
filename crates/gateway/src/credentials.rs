@@ -292,18 +292,15 @@ impl Credentials {
         // Until a run has read the log, look even if nothing is queued: the log may hold requests
         // that the gateway stopped before queueing.
         let mut log_read = false;
-        for file in broker.store().read_grants().1 {
-            eprintln!(
-                "sanitaire gateway: cannot read {file}. {}.",
-                sanitaire_broker::UNREADABLE_HELP
-            );
-        }
+        let mut named = Vec::new();
+        name_unreadable(&broker, &mut named);
         // The first run erases what is old by then.
         let mut looked = Instant::now();
         let mut look = false;
         loop {
             let old_secrets = look && self.has_old_secrets(&broker).await;
             if look {
+                name_unreadable(&broker, &mut named);
                 looked = Instant::now();
                 look = false;
             }
@@ -343,9 +340,8 @@ impl Credentials {
             return Value::Null;
         };
         let now = now_ms();
-        let grants: Vec<Value> = broker
-            .store()
-            .session_grants(self.gate.id())
+        let (grants, unreadable) = broker.store().session_grants(self.gate.id());
+        let grants: Vec<Value> = grants
             .iter()
             .map(|grant| {
                 json!({
@@ -357,8 +353,26 @@ impl Credentials {
                     "zombie_ms": grant.zombie_ms(),
                 })
             })
+            .chain(
+                unreadable
+                    .iter()
+                    .map(|file| json!({ "cannot_be_read": file })),
+            )
             .collect();
         Value::Array(grants)
+    }
+}
+
+/// Says which grants' files cannot be read, each once. They may be of any session on the machine.
+fn name_unreadable(broker: &Broker, named: &mut Vec<String>) {
+    for file in broker.store().read_grants().1 {
+        if !named.contains(&file) {
+            eprintln!(
+                "sanitaire gateway: cannot read {file}. {}.",
+                sanitaire_broker::UNREADABLE_HELP
+            );
+            named.push(file);
+        }
     }
 }
 
