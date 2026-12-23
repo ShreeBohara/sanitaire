@@ -241,7 +241,7 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 Nothing runs in the background. What a call could not finish within its budget is retried by:
 - **any later hook call of any session on the machine.** A session's own work comes first, with
   the whole budget. Only if the session is clean, and nothing is due but credentials the launcher
-  replaced, does a call spend at most about a second on it. If it has none, a call spends as long on
+  replaced or gave back as it left, does a call spend at most about a second on it. If it has none, a call spends as long on
   what other sessions left open, and says how it came out. A session whose files another process is
   using right now is left for a later call. This is how a session that has ended still gets its
   credentials revoked;

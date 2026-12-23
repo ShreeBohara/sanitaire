@@ -1099,21 +1099,22 @@ impl Broker {
         ((!notices.is_empty()).then(|| notices.join(" ")), unreadable)
     }
 
-    /// Whether a try is due at a revocation of `ledger` that somebody asked for: all but those of
-    /// credentials that the launcher replaced.
+    /// Whether a try is due at a revocation of `ledger` that a fence or a person asked for: all but
+    /// those of credentials that the launcher replaced, or gave back as it left.
     ///
     /// # Errors
     /// Fails if the log cannot be read.
     fn asked_and_due(&self, ledger: &dyn Ledger) -> Result<bool, String> {
         let entries = ledger.entries()?;
-        let replaced: BTreeSet<&str> = entries
+        let own = |backend: &str| matches!(backend, REPLACED | WITHDRAWN);
+        let given_up: BTreeSet<&str> = entries
             .iter()
             .filter_map(|entry| match &entry.event.body {
                 EventBody::RevocationRequested {
                     credential,
                     backend,
                     ..
-                } if backend == REPLACED => Some(credential.0.as_str()),
+                } if own(backend) => Some(credential.0.as_str()),
                 _ => None,
             })
             .collect();
@@ -1129,10 +1130,10 @@ impl Broker {
             .0
             .iter()
             .any(|grant| match &grant.revocation {
-                None => open.contains(&grant.node) && !replaced.contains(grant.node.as_str()),
+                None => open.contains(&grant.node) && !given_up.contains(grant.node.as_str()),
                 Some(revocation) => {
-                    revocation.asked_by.as_deref() != Some(REPLACED)
-                        && !replaced.contains(grant.node.as_str())
+                    !revocation.asked_by.as_deref().is_some_and(own)
+                        && !given_up.contains(grant.node.as_str())
                         && grant.next_due(now).is_some_and(|due| due <= now)
                 }
             }))
@@ -2210,8 +2211,8 @@ fn work(env: &Env, store: &Store, session: &str) -> (Option<String>, Unreadable)
                 Ok(Some(lock)) if own => {
                     let mut budget = Duration::from_millis(broker.config.budget_ms());
                     let mut ledger = GuardSession::new(env, session);
-                    // A clean session has work to go on with, and what the launcher replaced can
-                    // wait. What a fence or a person asked for cannot.
+                    // A clean session has work to go on with, and what the launcher replaced or gave
+                    // back can wait. What a fence or a person asked for cannot.
                     if matches!(ops::fenced(env, session), Ok(None)) {
                         let short = budget.min(OTHERS_BUDGET);
                         let limited = ledger.clone().until(Instant::now() + short);

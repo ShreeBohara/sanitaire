@@ -199,7 +199,7 @@ Never committed; ask the owner before any new download or paid API call.
     server whose handshake holds half an emoji can be restarted, and one that asks such a question
     gets an error instead of waiting for ever.
   - Left as it is: with a credential server that needs more than about half a second per answer, the
-    launcher gives up, and so do hooks on a replaced credential or on what another session left open.
+    launcher gives up, and so do hooks on a credential that was replaced or given back, or on what another session left open.
     `broker verify` waits longer.
 - **2026-11-29:**
   - MCPHunt replay.

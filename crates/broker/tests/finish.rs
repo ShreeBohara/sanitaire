@@ -1032,13 +1032,14 @@ fn cost_with_200_old_sessions() {
     time("200 old sessions, holding a credential itself", LATER);
 }
 
-/// What the launcher replaced can wait while the session is clean. What a fence or a person asked for
-/// cannot, not even once the session is clean again.
+/// What the launcher replaced, or gave back as it left, can wait while the session is clean. What a
+/// fence or a person asked for cannot, not even once the session is clean again.
 #[test]
-fn a_clean_session_spends_a_second_at_most_on_what_was_only_replaced() {
+fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() {
     const REPLACED: &str = "sanitaire-broker (replaced)";
     for (case, whole) in [
         ("replaced", false),
+        ("given back", false),
         ("replaced, and a person's is not due", false),
         ("a person asked", true),
         ("released", true),
@@ -1061,6 +1062,7 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_only_replaced() {
             };
             match case {
                 "replaced" => ask(&id, REPLACED),
+                "given back" => ask(&id, "sanitaire-broker (withdrawn)"),
                 "a person asked" => ask(&id, "sanitaire-broker"),
                 "exposed" => {
                     fixture.read_web_with(SESSION, &NoRevoker);

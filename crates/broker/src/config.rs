@@ -420,14 +420,14 @@ fn check_address(address: &str) -> Result<(), &'static str> {
     }
     let rest = address.split_once("://").map_or("", |(_, rest)| rest);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+    let named = |c: char| c.is_ascii_alphanumeric() || ".-_:[]".contains(c);
     if host.is_empty()
         || !host.chars().all(named)
-        || !path
-            .chars()
-            .all(|c| named(c) || matches!(c, '/' | '_' | '~'))
+        || !path.chars().all(|c| named(c) || "/~".contains(c))
     {
-        return Err("must be a server and a path at most: no user, password or parameters");
+        return Err(
+            "must be a server and a path at most, written with letters a to z, digits and . - _ : [ ] / ~",
+        );
     }
     Ok(())
 }
@@ -586,6 +586,7 @@ ttl = "15m"
             "https://[2001:db8::1]:8200/",
             "http://localhost:8200",
             "http://[::1]:8200",
+            "https://bao_dev:8200",
         ] {
             let text = GOOD.replace("http://127.0.0.1:8200", address);
             assert!(Config::parse(&text, None).is_ok(), "{address}");
