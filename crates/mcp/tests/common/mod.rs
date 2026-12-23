@@ -53,11 +53,18 @@ fn fake_server(
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
-        let _ = writeln!(stdout, "{message}");
+        // Valid JSON to a JavaScript server, but not to serde_json's `Value`.
+        let line = message
+            .to_string()
+            .replace(r#""<half>""#, r#""\ud83d""#)
+            .replace(r#""<deep>""#, &("[".repeat(200) + &"]".repeat(200)));
+        let _ = writeln!(stdout, "{line}");
         let _ = stdout.flush();
     };
     // Like the SDKs, each server numbers its questions from 0.
     let mut asked: Vec<Value> = Vec::new();
+    // Calls it answers only when its input has ended.
+    let mut last: Vec<Value> = Vec::new();
     for line in BufReader::new(stdin).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -100,6 +107,8 @@ fn fake_server(
                 record.lock().unwrap().calls.push(name.clone());
                 match name.as_str() {
                     "hang" => {}
+                    "half" | "deep" => send(json!({ "jsonrpc": "2.0", "id": id,
+                        "result": { "odd": format!("<{name}>") } })),
                     // Asks questions no client can answer, and takes them back as badly.
                     "malformed" => {
                         for id in [Value::Null, json!([1]), json!({})] {
@@ -123,6 +132,11 @@ fn fake_server(
                         send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
                     }
                     "exit" => return 3,
+                    "die" => {
+                        thread::sleep(Duration::from_millis(500));
+                        return 3;
+                    }
+                    "last" => last.push(id),
                     _ => send(
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{
                         "type": "text",
@@ -138,6 +152,10 @@ fn fake_server(
                 "error": { "code": -32601, "message": "not found" } })),
             _ => {}
         }
+    }
+    for id in last {
+        thread::sleep(Duration::from_millis(300));
+        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
     }
     0
 }
@@ -296,7 +314,9 @@ impl Client {
         thread::spawn(move || {
             for line in BufReader::new(from_relay_reader).lines() {
                 let Ok(line) = line else { break };
-                if sender.send(serde_json::from_str(&line).unwrap()).is_err() {
+                // As text if it is one that `Value` does not take.
+                let message = serde_json::from_str(&line).unwrap_or(Value::String(line));
+                if sender.send(message).is_err() {
                     break;
                 }
             }

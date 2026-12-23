@@ -523,7 +523,8 @@ fn status_does_not_say_that_nothing_was_issued() {
 fn verify_finds_a_request_without_the_sessions_record() {
     let fixture = Fixture::new();
     fixture.start(SESSION);
-    issue(&fixture, "manifest");
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    issue(&fixture, "shop-push");
     fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
     let dir = fixture.env.store().session_dir(SESSION);
     std::fs::remove_file(dir.join("session.json")).unwrap();
@@ -568,8 +569,35 @@ fn verify_and_status_show_a_refused_credential_that_may_still_work() {
     let (_, output) = run(&fixture, &["broker", "status"]);
     assert!(output.contains("revocation requested"), "{output}");
     assert!(output.contains("never handed out"), "{output}");
+    assert!(output.contains("minted for"), "{output}");
+    assert!(!output.contains("held by"), "{output}");
     fixture.github.state.lock().unwrap().fail_revokes = 0;
     let (success, output) = run(&fixture, &["broker", "verify", "--budget", "10"]);
     assert!(success, "{output}");
     assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn status_escapes_what_a_server_or_a_record_says() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let mut grant = broker.store().read_grants().0.remove(0);
+    let hostile = "\u{1b}[2Jgone\u{202e}";
+    let mut revocation = sanitaire_broker::store::Revocation {
+        error: Some(hostile.to_owned()),
+        ..Default::default()
+    };
+    let mut probe = grant.baseline.clone().unwrap();
+    probe.observed = hostile.to_owned();
+    revocation.probes.push(probe);
+    grant.revocation = Some(revocation);
+    grant.holder.push_str(hostile);
+    grant.credential.push_str(hostile);
+    grant.parent = Some(hostile.to_owned());
+    broker.store().save(&grant).unwrap();
+    let output = text(&command(&fixture, &["broker", "status"]).output().unwrap());
+    assert!(!output.contains(['\u{1b}', '\u{202e}']), "{output:?}");
+    assert_eq!(output.matches("gone").count(), 5, "{output:?}");
 }

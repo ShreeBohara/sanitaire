@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 
 /// How long a restart waits for calls in flight to finish.
@@ -90,6 +91,12 @@ pub trait Spawner {
 
 /// What a call that a restart cut off is told. It may have had its effect already.
 const CUT_OFF: &str = "sanitaire restarted the server to change its credentials before it answered. The request may or may not have completed: check before repeating it";
+
+/// What a call is told whose server ended before it answered. It may have had its effect already.
+const ENDED: &str = "the server ended before it answered. The request may or may not have completed: check before repeating it";
+
+/// What a call is told that no server saw, because the relay ends.
+const UNSEEN: &str = "the server has ended, and never saw this request: reconnect it (/mcp)";
 
 /// What either side sends to take back a request.
 const CANCELLED: &str = "notifications/cancelled";
@@ -154,6 +161,8 @@ struct Relay<'a> {
     out: &'a mut dyn Write,
     server: Option<Server>,
     generation: u64,
+    /// Whether the current server's output has ended, so that it answers nothing more.
+    silent: bool,
     in_flight: HashSet<String>,
     /// The current server's questions the client has not answered: the server's own id of each, by
     /// the id the client knows it by.
@@ -207,6 +216,14 @@ fn is_response(message: &Value) -> bool {
         && (message.get("result").is_some() || message.get("error").is_some())
 }
 
+/// What says which request a message answers. Read alone where the whole cannot be: servers write
+/// halves of surrogate pairs and deep nesting, and [`Value`] takes neither.
+#[derive(Deserialize)]
+struct Envelope {
+    id: Option<Value>,
+    method: Option<IgnoredAny>,
+}
+
 /// Relays between `client_in`/`client_out` and servers `spawner` starts, until the client goes
 /// away or the server exits. Returns the exit code to leave with.
 ///
@@ -240,6 +257,7 @@ pub fn relay(
         out: client_out,
         server: None,
         generation: 0,
+        silent: false,
         in_flight: HashSet::new(),
         questions: HashMap::new(),
         asked: 0,
@@ -258,9 +276,13 @@ pub fn relay(
     // However it ended, what the server held need not outlive it.
     policy.finish();
     match end {
-        Ok(End::ServerExited) => Ok(relay.server_exited()),
+        Ok(End::ServerExited) => {
+            relay.answer_the_rest();
+            Ok(relay.server_exited())
+        }
         Ok(End::ClientGone) => Ok(relay.shutdown()),
         Err(error) => {
+            relay.answer_the_rest();
             relay.shutdown();
             Err(error)
         }
@@ -330,8 +352,7 @@ impl Relay<'_> {
                     self.server_line(&line)?;
                 }
                 Ok(event @ Event::ServerClosed(generation)) if generation == self.generation => {
-                    self.waiting.push_back(event);
-                    break;
+                    self.server_closed(event)?;
                 }
                 Ok(Event::ClientClosed) => self.hold_back(Event::ClientClosed),
                 Ok(Event::Client(line)) => self.hear(line),
@@ -354,13 +375,55 @@ impl Relay<'_> {
                 // What the client sent before it left is still dealt with.
                 Ok(event @ Event::ClientClosed) => self.waiting.push_back(event),
                 Ok(event @ Event::ServerClosed(generation)) if generation == self.generation => {
-                    self.waiting.push_back(event);
+                    self.server_closed(event)?;
                 }
                 Ok(_) => {}
                 Err(_) => break,
             }
         }
         Ok(())
+    }
+
+    /// Notes that the server ended by itself while a request is held back: nothing it was asked will
+    /// be answered, so nothing waits for that.
+    fn server_closed(&mut self, event: Event) -> io::Result<()> {
+        self.silent = true;
+        self.waiting.push_back(event);
+        self.abandon(ENDED)
+    }
+
+    /// Answers every request in flight with an error.
+    fn abandon(&mut self, why: &str) -> io::Result<()> {
+        let abandoned: Vec<String> = self.in_flight.drain().collect();
+        for id in abandoned {
+            let id = serde_json::from_str(&id).unwrap_or(Value::Null);
+            self.write_error(&id, -32603, why)?;
+        }
+        Ok(())
+    }
+
+    /// Answers what the client still waits for when the relay ends, so that no request is left
+    /// without a word. The client may have gone as well.
+    fn answer_the_rest(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::ServerLine(generation, line) if generation == self.generation => {
+                    let _ = self.server_line(&line);
+                }
+                Event::Client(line) => self.hear(line),
+                _ => {}
+            }
+        }
+        let _ = self.abandon(ENDED);
+        for event in std::mem::take(&mut self.waiting) {
+            let Event::Client(line) = event else { continue };
+            let message: Value = serde_json::from_str(&line).unwrap_or_default();
+            if message.get("method").is_some()
+                && let Some(id) = message.get("id")
+            {
+                let _ = self.write_error(id, -32603, UNSEEN);
+            }
+        }
     }
 
     /// Passes on what belongs to the current server and holds back the rest.
@@ -416,6 +479,7 @@ impl Relay<'_> {
     fn start(&mut self, spawner: &mut dyn Spawner, env: &[(String, String)]) -> io::Result<()> {
         let started = spawner.spawn(env)?;
         self.generation += 1;
+        self.silent = false;
         let generation = self.generation;
         let sender = self.sender.clone();
         let stdout = started.stdout;
@@ -504,13 +568,7 @@ impl Relay<'_> {
                 let judged = self.judge(&message, spawner, policy);
                 self.judging = None;
                 if let (Err(error), Some(id)) = (&judged, id) {
-                    // The last thing the client hears.
-                    let answer = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32603, "message": format!("sanitaire: {error}") },
-                    });
-                    self.write_client(&answer.to_string())?;
+                    self.write_error(id, -32603, &format!("sanitaire: {error}"))?;
                 }
                 let refused = judged?;
                 if self.taken_back {
@@ -588,9 +646,13 @@ impl Relay<'_> {
 
     /// Answers a line that cannot be relayed with a JSON-RPC error that has no id.
     fn reject(&mut self, code: i64, message: &str) -> io::Result<()> {
+        self.write_error(&Value::Null, code, message)
+    }
+
+    fn write_error(&mut self, id: &Value, code: i64, message: &str) -> io::Result<()> {
         let error = json!({
             "jsonrpc": "2.0",
-            "id": null,
+            "id": id,
             "error": { "code": code, "message": message },
         });
         self.write_client(&error.to_string())
@@ -598,6 +660,13 @@ impl Relay<'_> {
 
     fn server_line(&mut self, line: &str) -> io::Result<()> {
         let Ok(mut message) = serde_json::from_str::<Value>(line) else {
+            if let Ok(Envelope {
+                id: Some(id),
+                method: None,
+            }) = serde_json::from_str(line)
+            {
+                self.in_flight.remove(&key(&id));
+            }
             return self.write_client(line);
         };
         if message["method"] == CANCELLED {
@@ -651,32 +720,26 @@ impl Relay<'_> {
         // Let the old server finish what it was asked.
         self.settle(DRAIN, policy)?;
         if let Some(server) = self.server.as_mut() {
-            // It ends on its own if it can, and lets go of its ports and lock files.
+            // It ends on its own if it can, and lets go of its ports and lock files. What it wrote
+            // until then may still be on its way when it has.
             server.stdin = Box::new(io::sink());
             let deadline = Instant::now() + GRACE;
             while Instant::now() < deadline
+                && !self.client_gone
                 && self
                     .server
                     .as_mut()
-                    .is_some_and(|server| !server.handle.ended())
+                    .is_some_and(|server| !(self.silent && server.handle.ended()))
             {
                 self.pause(Duration::from_millis(20), policy)?;
             }
         }
-        self.stop_now();
-        let abandoned: Vec<String> = self.in_flight.drain().collect();
-        for id in abandoned {
-            let id: Value = serde_json::from_str(&id).unwrap_or(Value::Null);
-            let error = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32603,
-                    "message": CUT_OFF,
-                },
-            });
-            self.write_client(&error.to_string())?;
+        if self.client_gone {
+            // Nobody needs a new server. The credentials go first, then this one, as at any leaving.
+            return Ok(());
         }
+        self.stop_now();
+        self.abandon(CUT_OFF)?;
         if let Err(first) = self.replace(spawner, env, policy) {
             self.stop_now();
             self.pause(AGAIN, policy)?;
@@ -710,6 +773,9 @@ impl Relay<'_> {
                     self.server_line(&line)?;
                 }
                 Ok(event @ (Event::Client(_) | Event::ClientClosed)) => self.hold_back(event),
+                Ok(Event::ServerClosed(generation)) if generation == self.generation => {
+                    self.silent = true;
+                }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
