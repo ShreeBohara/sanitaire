@@ -1,7 +1,7 @@
-//! Delegation tokens (§5.5). Arbitrary strings are verified as tokens, and arbitrary Datalog is
-//! appended as a hop co-signed by a trusted kernel, so the verifier sees signed blocks of any
-//! shape. Verification must fail cleanly or return facts, never panic, and never accept a block
-//! that carries rules or checks.
+//! Delegation tokens (§5.5). An input is verified as a whole token, from its text and from its
+//! encoding, and as a hop of a genuine delegation, co-signed by a trusted kernel, so the verifier
+//! sees signed blocks of any shape. Verification must fail cleanly or return facts, never panic,
+//! and never accept a block that carries rules or checks.
 #![no_main]
 
 use std::{
@@ -9,15 +9,15 @@ use std::{
     sync::LazyLock,
 };
 
-use biscuit_auth::{Biscuit, BlockBuilder, KeyPair};
+use biscuit_auth::{Biscuit, KeyPair};
 use libfuzzer_sys::fuzz_target;
 use sanitaire_kernel::{delegation, token};
 use sanitaire_schema::{Binding, Grant, Hlc, NodeId};
 
 static KERNEL: LazyLock<KeyPair> = LazyLock::new(|| token::keypair_from_seed(&[3; 32]).unwrap());
 
-static ROOT: LazyLock<String> = LazyLock::new(|| {
-    delegation::mint(
+static ROOT: LazyLock<Biscuit> = LazyLock::new(|| {
+    let token = delegation::mint(
         &KERNEL,
         &token::keypair_from_seed(&[4; 32]).unwrap(),
         &delegation::Root {
@@ -27,7 +27,7 @@ static ROOT: LazyLock<String> = LazyLock::new(|| {
                 action: "*".to_owned(),
                 resource: "*".to_owned(),
             }],
-            // A binding, so mutations of the root reach the verifier's reading of them.
+            // A binding, so that a hop's narrower grants reach the verifier's narrowing of it.
             bindings: &[Binding {
                 action: "call_tool".to_owned(),
                 resource: "tool://mail/*".to_owned(),
@@ -46,45 +46,35 @@ static ROOT: LazyLock<String> = LazyLock::new(|| {
             max_depth: delegation::MAX_DEPTH,
         },
     )
-    .unwrap()
+    .unwrap();
+    Biscuit::from_base64(token, KERNEL.public()).unwrap()
 });
 
-fuzz_target!(|data: &[u8]| {
-    let Ok(text) = std::str::from_utf8(data) else {
-        return;
-    };
-    let roots = [KERNEL.public()];
-    let domains = BTreeMap::new();
-    let trust = delegation::Trust {
-        roots: &roots,
-        kernels: &roots,
-        domains: &domains,
-    };
-    let revoked = BTreeSet::new();
-    let _ = delegation::verify(text, &trust, 2, &revoked);
+fuzz_target!(
+    init: sanitaire_fuzz::check_signatures(&ROOT, KERNEL.public(), &KERNEL),
+    |data: &[u8]| {
+        let roots = [KERNEL.public()];
+        let domains = BTreeMap::new();
+        let trust = delegation::Trust {
+            roots: &roots,
+            kernels: &roots,
+            domains: &domains,
+        };
+        let revoked = BTreeSet::new();
+        let verify = |token: &str| delegation::verify(token, &trust, 2, &revoked);
 
-    let Ok(block) = BlockBuilder::new().code(text) else {
-        return;
-    };
-    let logic = !block.rules.is_empty() || !block.checks.is_empty() || !block.scopes.is_empty();
-    let Ok(root) = Biscuit::from_base64(&*ROOT, KERNEL.public()) else {
-        return;
-    };
-    let Ok(response) = root
-        .third_party_request()
-        .and_then(|request| request.create_block(&KERNEL.private(), block))
-    else {
-        return;
-    };
-    let Ok(appended) = root
-        .append_third_party(KERNEL.public(), response)
-        .and_then(|token| token.to_base64())
-    else {
-        return;
-    };
-    let verified = delegation::verify(&appended, &trust, 2, &revoked);
-    assert!(
-        !(logic && verified.is_ok()),
-        "a co-signed block with rules or checks was accepted"
-    );
-});
+        if let Ok(text) = std::str::from_utf8(data) {
+            let _ = verify(text);
+        }
+        let _ = verify(&sanitaire_fuzz::token(data));
+
+        let Some(appended) = sanitaire_fuzz::append(&ROOT, data, Some(&KERNEL)) else {
+            return;
+        };
+        let verified = verify(&appended);
+        assert!(
+            !(sanitaire_fuzz::carries_logic(data) && verified.is_ok()),
+            "a co-signed block with rules or checks was accepted"
+        );
+    }
+);
