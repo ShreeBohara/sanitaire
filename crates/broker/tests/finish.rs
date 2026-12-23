@@ -389,14 +389,21 @@ fn a_damaged_note_of_pending_work_is_named_and_the_work_done() {
         grant["revocation"]["next_ms"] = json!(0);
     });
     fixture.start(LATER);
-    let note = fixture.env.state.join("broker/pending").join(SESSION);
+    let note = fixture.env.state.join("broker").join("pending");
+    let note = note.join(SESSION);
+    // JSON doubles the backslashes of a Windows path, so compare what the user reads.
+    let names_it = |said: &str| {
+        let said: serde_json::Value = serde_json::from_str(said).unwrap_or_default();
+        let message = said["systemMessage"].as_str().unwrap_or_default();
+        message.contains(note.to_str().unwrap())
+    };
     std::fs::write(&note, "{").unwrap();
     let said = call(&fixture, LATER);
-    assert!(said.contains(note.to_str().unwrap()), "{said}");
+    assert!(names_it(&said), "{said}");
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
     assert!(!note.exists());
     let said = call(&fixture, LATER);
-    assert!(!said.contains(note.to_str().unwrap()), "{said}");
+    assert!(!names_it(&said), "{said}");
 }
 
 #[test]
