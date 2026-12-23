@@ -1592,6 +1592,7 @@ fn a_known_command_that_can_store_a_secret_is_not_trusted() {
         "docker run -v \"$PWD:/w\" alpine sh -c \"echo $PASS > /w/pass\"",
         "git submodule add \"https://u:$PASS@example.com/a/b\" b",
         "git commit --allow-empty -m \"$PASS\"",
+        "vercel pull --yes --token \"$PASS\"",
         "gem sources --add \"https://u:$PASS@gems.example.com\"",
         "curl --libcurl a.c -H \"X-Key: $PASS\" https://example.com",
         "curl -sS --trace-ascii log -H \"X-Key: $PASS\" https://example.com",
@@ -1614,6 +1615,7 @@ fn a_known_command_that_can_store_a_secret_is_not_trusted() {
         "git -c \"http.extraheader=X-Key: $PASS\" submodule update --init",
         "git push \"https://u:$PASS@example.com/a/b\" HEAD:main",
         "curl -sSLo a.tgz -ucarl:x -H \"X-Key: $PASS\" https://example.com/a.tgz",
+        "vercel deploy --prod --token \"$PASS\"",
         "gh secret set PASS --body \"$PASS\"",
         "kubectl create secret generic a --from-literal \"a=$PASS\"",
     ] {

@@ -309,7 +309,8 @@ const HANDLED: &[Handling] = &[
         ],
         &["login"],
     ),
-    handled(&["vercel"], Fate::Sent, &[], &["login"]),
+    // `vercel pull` writes the project's own secrets to a file.
+    handled(&["vercel"], Fate::Sent, &[], &["login", "pull"]),
     handled(&["netlify"], Fate::Sent, &["deploy", "api", "env:set"], &[]),
     handled(&["heroku"], Fate::Sent, &["config:set"], &[]),
     handled(
