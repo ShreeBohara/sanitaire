@@ -316,6 +316,40 @@ fn a_grant_the_log_names_although_recording_it_failed_can_still_be_revoked() {
     assert_eq!(receipts(&fixture), 1);
 }
 
+/// A renewal happens while the agent works. Whatever a slow server takes to mint, the session's hooks
+/// go on, and one that exposes the session in the meantime costs it the new credential.
+#[test]
+fn a_session_is_not_locked_while_a_credential_is_minted_and_exposure_in_between_counts() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    // While this is held GitHub takes requests and answers none.
+    let silent = fixture.github.state.lock().unwrap();
+    let issued = std::thread::scope(|scope| {
+        let issuing = scope.spawn(|| {
+            broker(&fixture).issue(&IssueRequest {
+                credential: "shop-push".to_owned(),
+                session: SESSION.to_owned(),
+                holder: None,
+                parent: None,
+                delegation: None,
+            })
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!issuing.is_finished(), "it waits for GitHub");
+        let started = Instant::now();
+        assert_eq!(fixture.read_web(SESSION).exit_code, 0);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        drop(silent);
+        issuing.join().unwrap()
+    });
+    let refusal = issued.unwrap_err();
+    assert!(refusal.contains("the gate refuses"), "{refusal}");
+    assert!(refusal.contains("it was revoked again"), "{refusal}");
+    assert_eq!(fixture.github.state.lock().unwrap().tokens.len(), 1);
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
 // ----- Finishing what other sessions left -------------------------------------------------------
 
 #[test]

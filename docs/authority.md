@@ -146,7 +146,7 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
 
 ## How issuing works
 
-1. The broker locks the session and asks its gate whether the holder may obtain a new grant
+1. The broker asks the session's gate whether the holder may obtain a new grant
    (`request_credential`). For a derived grant it also asks whether the parent's holder may mint it
    for the holder (`mint_credential`). An exposed, infected or quarantined agent is refused, and
    nothing is minted.
@@ -162,10 +162,12 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    `lookup-self` while it works. The control request described [below](#how-revocation-works) must be
    granted too.
 4. The grant is recorded in the holder's evidence log as its own `credential` node, linked by a
-   `derives` edge from the configured credential (or the parent grant), and the gate's decision makes
-   the holder hold it. The session stays locked from step 1 to here, so it cannot become exposed in
-   between. If recording fails, the credential is revoked again. The broker keeps its record of the
-   grant, which `status` shows as never handed out, so a request in the log can still be carried out.
+   `derives` edge from the configured credential (or the parent grant), and the gate's decision
+   makes the holder hold it. The session is not locked while the credential is minted, so a slow
+   server holds up no hook. Instead the gate is asked again here, with the session locked until the
+   grant is recorded. If the holder became exposed in between, or recording fails, the credential is
+   revoked again, and nobody ever receives it. The broker keeps its record of the grant, which
+   `status` shows as never handed out, so a request in the log can still be carried out.
 
 Because each grant is its own node, fencing a holder revokes that holder's grants and what was
 derived from them, not every grant minted under the same configuration.

@@ -148,8 +148,8 @@ pub trait Ledger {
 }
 
 /// A Claude Code session the guard keeps, as a ledger. Each call locks the session for as long as
-/// it needs it; an issue keeps it locked from the gate's answer until the grant is recorded, so
-/// the holder cannot become exposed in between.
+/// it needs it. An issue does not keep it locked while the credential is minted, or a slow server
+/// would hold up every hook of the session: see [`Issuing::record`].
 #[derive(Debug, Clone)]
 pub struct GuardSession<'a> {
     env: &'a Env,
@@ -204,23 +204,32 @@ impl<'a> GuardSession<'a> {
     }
 }
 
+/// An issue the session's gate has allowed and nothing has recorded yet. Recording asks the gate
+/// again, and refuses if the answer has changed (the holder became exposed in between), so the
+/// broker revokes what it minted before anyone has it.
 struct GuardIssuing<'a> {
     env: &'a Env,
-    issuing: ops::Issuing,
+    issue: ops::Issue,
+    holder: String,
+    delegation: Option<DelegationFacts>,
 }
 
 impl Issuing for GuardIssuing<'_> {
     fn holder(&self) -> &str {
-        self.issuing.holder()
+        &self.holder
     }
 
     fn delegation(&self) -> Option<&DelegationFacts> {
-        self.issuing.delegation()
+        self.delegation.as_ref()
     }
 
     fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
-        let this = *self;
-        this.issuing.record(this.env, journal)
+        // The session stays locked from this answer until the grant is recorded.
+        let issuing = ops::begin_issue(self.env, &self.issue)?;
+        if issuing.holder() != self.holder || issuing.delegation() != self.delegation.as_ref() {
+            return Err("the holder's delegation changed while it was minted".to_owned());
+        }
+        issuing.record(self.env, journal)
     }
 }
 
@@ -230,21 +239,21 @@ impl Ledger for GuardSession<'_> {
     }
 
     fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
-        let issuing = ops::begin_issue(
-            self.env,
-            &ops::Issue {
-                session: self.session.clone(),
-                holder: issue.holder.clone(),
-                root: issue.root.clone(),
-                grant: issue.grant.clone(),
-                parent: issue.parent.clone(),
-                sensitivity: issue.sensitivity,
-                delegation: issue.delegation.clone(),
-            },
-        )?;
+        let issue = ops::Issue {
+            session: self.session.clone(),
+            holder: issue.holder.clone(),
+            root: issue.root.clone(),
+            grant: issue.grant.clone(),
+            parent: issue.parent.clone(),
+            sensitivity: issue.sensitivity,
+            delegation: issue.delegation.clone(),
+        };
+        let allowed = ops::begin_issue(self.env, &issue)?;
         Ok(Box::new(GuardIssuing {
             env: self.env,
-            issuing,
+            holder: allowed.holder().to_owned(),
+            delegation: allowed.delegation().cloned(),
+            issue,
         }))
     }
 
