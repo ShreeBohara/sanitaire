@@ -27,7 +27,8 @@ In the repository's **Settings** on GitHub:
    notes in `README.md`, `SECURITY.md` and `docs/install.md` that say there is no release yet.
 2. **Open a pull request.** Besides CI it runs **Release**, which builds the files and tries them on
    every system, but signs nothing. Merge it when both pass.
-3. **Wait for `CI OK` on `main`.** If a job never got a machine, re-run the failed jobs.
+3. **Wait for `CI OK` on `main`.** GitHub sometimes has no Mac for a job, and closes it without
+   running it. **Re-run failed jobs** is then enough, here and in step 5.
 4. **Push the tag:** `git switch main && git pull && just release-tag`. It checks the
    commit, asks you once, then signs and pushes `v0.1.0`.
 5. **Wait for the Release run.** It ends with a draft on the Releases page that only you can see.
