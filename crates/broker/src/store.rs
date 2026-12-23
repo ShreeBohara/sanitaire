@@ -551,13 +551,16 @@ impl Store {
         let (path, list) = (self.marker("issuing", id), self.marker("issued", session));
         let open = |path: &Path| {
             if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
+                fs::create_dir_all(dir).map_err(at(dir))?;
             }
-            OpenOptions::new().create(true).append(true).open(path)
+            // Windows locks no file that is open only to be appended to.
+            let mut options = OpenOptions::new();
+            options.create(true).read(true).append(true);
+            options.open(path).map_err(at(path))
         };
         let begin = || {
             let file = open(&path)?;
-            file.try_lock()?;
+            file.try_lock().map_err(at(&path))?;
             // A list made anew names the older ones too.
             let mut ids = if list.exists() {
                 Vec::new()
@@ -566,10 +569,12 @@ impl Store {
             };
             ids.push(id.to_owned());
             // On a line of its own, even if a full disk cut the last one short.
-            open(&list)?.write_all(format!("\n{}\n", ids.join("\n")).as_bytes())?;
-            Ok(file)
+            open(&list)?
+                .write_all(format!("\n{}\n", ids.join("\n")).as_bytes())
+                .map_err(at(&list))?;
+            Ok::<_, String>(file)
         };
-        let file = begin().map_err(|error: std::io::Error| error.to_string())?;
+        let file = begin()?;
         restrict(&self.root);
         Ok(BeingIssued { path, _file: file })
     }
