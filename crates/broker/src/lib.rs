@@ -793,7 +793,7 @@ impl Broker {
     /// Carries out the revocations a session's log requests, parents first, and probes each until a
     /// probe sees it dead or `budget` runs out; then records what settled each one in the log and
     /// writes a receipt for each incident with nothing left open. Tries at once even what a failed
-    /// try had put off. Waits for another broker process that is already at work.
+    /// try had put off. Waits for another broker process that is already at work, within `budget`.
     pub fn cascade(&self, session: &str, budget: Duration) -> CascadeReport {
         if ledger::is_gateway(session) {
             return CascadeReport {
@@ -811,8 +811,13 @@ impl Broker {
     }
 
     fn cascade_waiting(&self, ledger: &dyn Ledger, budget: Duration, now: bool) -> CascadeReport {
-        match self.store.lock() {
-            Ok(lock) => self.cascade_locked(&lock, ledger, budget, now),
+        // The wait for the lock counts, so that a budget is what the caller can spare in all.
+        let deadline = Instant::now() + budget;
+        match self.store.lock_within(budget) {
+            Ok(lock) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.cascade_locked(&lock, ledger, left, now)
+            }
             Err(error) => CascadeReport {
                 session: ledger.id().to_owned(),
                 errors: vec![error],
@@ -840,6 +845,7 @@ impl Broker {
     }
 
     /// Works on the revocations other sessions left open, for at most [`OTHERS_BUDGET`] in all.
+    /// One whose lock is taken is at work itself: it is left for a later call.
     fn finish_others(&self, lock: &Lock, sessions: &[String]) -> Option<String> {
         let deadline = Instant::now() + OTHERS_BUDGET;
         let mut notices = Vec::new();
@@ -848,7 +854,10 @@ impl Broker {
             if left < LEAST_TIME {
                 break;
             }
-            let ledger = GuardSession::new(&self.env, session);
+            let ledger = GuardSession::new(&self.env, session).until(deadline);
+            if ledger.busy() {
+                continue;
+            }
             let report = self.cascade_locked(lock, &ledger, left, false);
             notices.extend(report.notice_elsewhere());
         }
@@ -1276,6 +1285,9 @@ impl Broker {
 
         // When the next try is due. A record that cannot be read may be repaired by then.
         let mut due: Vec<u64> = unreadable.iter().map(|_| now_ms() + 60_000).collect();
+        if !(queue_read && log_read) {
+            due.push(now_ms() + 60_000);
+        }
         for &index in &work {
             let grant = &grants[index];
             let Some(revocation) = &grant.revocation else {

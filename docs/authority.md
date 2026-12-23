@@ -230,7 +230,8 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 Nothing runs in the background. What a call could not finish within its budget is retried by:
 - **any later hook call of any session on the machine.** A session's own work comes first. If it has
   none, a call spends at most about a second on what other sessions left open, and says how it came
-  out. This is how a session that has ended still gets its credentials revoked;
+  out. A session whose files another process is using right now is left for a later call. This is
+  how a session that has ended still gets its credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
 If neither runs, nobody retries, and the credential works until it expires.
@@ -299,11 +300,12 @@ The launcher starts the real server as its child and relays MCP between them:
   stayed clean is not reissued.
 - **It renews credentials before they expire.** Renewing is issuing: the session's gate is asked
   again, and the server is restarted with the new credential. This happens when a call arrives with
-  less than five minutes left, or a quarter of the credential's life, and no other call is running. In
-  the last minute, new calls wait for the running ones, which get until just before the expiry. One cut
-  off then is told that it may or may not have completed: check before repeating it. The old credential
-  is revoked right after the restart, without a receipt. If renewing fails, the server keeps the old one
-  until it expires; then calls are refused with the reason.
+  less than five minutes left, or a quarter of the credential's life, and no other call is running.
+  In the last minute, new calls wait for the running ones, which get until just before the expiry.
+  One cut off then is told that it may or may not have completed: check before repeating it. The old
+  credential is revoked right after the restart, without a receipt. That holds up the next call for
+  at most about a second; a later hook call finishes the rest. If renewing fails, the server keeps
+  the old one until it expires; then calls are refused with the reason.
 - **It revokes on the way out.** When Claude Code closes the server, or the server exits, the launcher
   puts the revocations on record and then carries them out. Claude Code gives it half a second:
   `SIGINT`, `SIGTERM` 100 ms later, `SIGKILL` 400 ms after that, says

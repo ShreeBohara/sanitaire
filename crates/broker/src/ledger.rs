@@ -6,12 +6,21 @@
 //! every probe in its evidence log. The broker's own state (grants, receipts) is filed under the
 //! ledger's [`Ledger::id`].
 
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
 use sanitaire_guard::{
     Env,
     ops::{self, Closing, Probe, SealedLog},
+    store::{Locked, lock_dir},
 };
 use sanitaire_schema::{DelegationFacts, LogEntry, Sensitivity};
 use serde_json::Value;
+
+/// How long to wait for a session's lock even past a deadline: its own hooks take it for a moment.
+const LEAST_WAIT: Duration = Duration::from_millis(50);
 
 /// What a gateway's ledger id starts with; guard session ids are Claude Code session ids.
 pub const GATEWAY_PREFIX: &str = "gateway:";
@@ -145,6 +154,8 @@ pub trait Ledger {
 pub struct GuardSession<'a> {
     env: &'a Env,
     session: String,
+    /// Until when to wait for the session's lock, if not for as long as its own hooks do.
+    deadline: Option<Instant>,
 }
 
 impl<'a> GuardSession<'a> {
@@ -154,7 +165,42 @@ impl<'a> GuardSession<'a> {
         Self {
             env,
             session: session.to_owned(),
+            deadline: None,
         }
+    }
+
+    /// Waits for the session's lock only until `deadline`: what another session's hook can spare.
+    #[must_use]
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Whether another process holds the session's lock right now.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        let lock = self.env.store().session_dir(&self.session).join("lock");
+        fs::File::open(lock)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    fn lock(&self) -> Result<Locked, String> {
+        let store = self.env.store();
+        match self.deadline {
+            None => store.lock(&self.session),
+            Some(deadline) => lock_dir(
+                store.session_dir(&self.session),
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(LEAST_WAIT),
+            ),
+        }
+    }
+
+    /// Fails if a deadline is set and the session's lock is not free by then. What follows takes
+    /// the lock itself, and nothing holds it for long.
+    fn free(&self) -> Result<(), String> {
+        self.deadline.map_or(Ok(()), |_| self.lock().map(drop))
     }
 }
 
@@ -211,26 +257,41 @@ impl Ledger for GuardSession<'_> {
     }
 
     fn queued_revocations(&self) -> Result<Vec<String>, String> {
-        ops::queued_revocations(self.env, &self.session)
+        if !self.env.store().has_queued_revocations(&self.session) {
+            return Ok(Vec::new());
+        }
+        Ok(self.lock()?.queued_revocations())
     }
 
     fn record_probes(&self, probes: &[Probe]) -> Result<(), String> {
+        if probes.is_empty() {
+            return Ok(());
+        }
+        self.free()?;
         ops::record_probes(self.env, &self.session, probes)
     }
 
     fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
+        if closings.is_empty() {
+            return Ok(());
+        }
+        self.free()?;
         ops::close_revocations(self.env, &self.session, closings)
     }
 
     fn entries(&self) -> Result<Vec<LogEntry>, String> {
-        ops::log(self.env, &self.session)
+        self.lock()?.read_log()
     }
 
     fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
-        ops::dequeue_revocations(self.env, &self.session, done)
+        if done.is_empty() || !self.env.store().has_queued_revocations(&self.session) {
+            return Ok(());
+        }
+        self.lock()?.dequeue_revocations(done)
     }
 
     fn seal_log(&self) -> Result<SealedLog, String> {
+        self.free()?;
         ops::seal_log(self.env, &self.session)
     }
 }

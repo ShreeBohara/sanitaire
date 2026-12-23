@@ -19,8 +19,9 @@ pub const CONFIRM: Duration = Duration::from_secs(10);
 /// How long a revocation the launcher starts may take.
 const REVOKE_BUDGET: Duration = Duration::from_secs(10);
 
-/// How long revoking a credential that was replaced may hold up the relay. Hooks finish the rest.
-const RETIRE_BUDGET: Duration = Duration::from_secs(2);
+/// How long a clean session's call may be held up by revoking what it no longer uses: a credential
+/// that was replaced, or an earlier session's. Hooks finish the rest.
+const RETIRE_BUDGET: Duration = Duration::from_secs(1);
 
 /// A credential is renewed when no call is in flight and less than this is left of it, or a
 /// quarter of its life if that is less.
@@ -406,7 +407,7 @@ impl Launcher {
         let outcome = if self.held.grants.is_empty() {
             String::new()
         } else {
-            let outcome = self.revoke_held();
+            let outcome = self.revoke_held(REVOKE_BUDGET);
             self.held.fenced_out = true;
             outcome
         };
@@ -498,7 +499,7 @@ impl Launcher {
     }
 
     /// Revokes every grant not yet on its way out; says how it went.
-    fn revoke_held(&mut self) -> String {
+    fn revoke_held(&mut self, budget: Duration) -> String {
         let live = self.outstanding();
         let Some(broker) = &self.broker else {
             return String::new();
@@ -506,7 +507,7 @@ impl Launcher {
         if live.is_empty() {
             return " (they had been revoked already)".to_owned();
         }
-        let result = broker.revoke(&live, REVOKE_BUDGET);
+        let result = broker.revoke(&live, budget);
         let failed = problems(&result).map(|error| {
             format!("; revoking them went wrong ({error}): run `sanitaire broker verify`")
         });
@@ -596,7 +597,7 @@ impl Policy for Launcher {
             },
         };
         if let Some(why) = why {
-            let outcome = self.revoke_held();
+            let outcome = self.revoke_held(REVOKE_BUDGET);
             // Said once, though what could not be requested is tried again at every tick.
             if !std::mem::replace(&mut self.held.fenced_out, true) {
                 log(&format!(
@@ -649,7 +650,7 @@ impl Policy for Launcher {
                 // A session that is clean again, a new session, or a first issue that failed:
                 // revoke what the server still holds, and restart it with fresh credentials.
                 if !self.outstanding().is_empty() {
-                    let _ = self.revoke_held();
+                    let _ = self.revoke_held(RETIRE_BUDGET);
                 }
                 let left = self.outstanding();
                 match self.issue_all(&current) {

@@ -9,7 +9,7 @@ mod common;
 #[path = "../../broker/tests/support/mod.rs"]
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Client, FakeSpawner, is_error, text};
 use sanitaire_broker::Broker;
@@ -341,6 +341,31 @@ fn a_credential_about_to_expire_is_replaced_and_the_old_one_revoked() {
     assert_eq!(receipts(&fixture), 0, "housekeeping leaves no receipt");
     client.close();
     assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// `sanitaire broker verify` may be at work for minutes. The call right after a renewal waits for
+/// the revoking of the old credential, but not for that.
+#[test]
+fn another_broker_process_holds_a_renewal_up_for_a_second_at_most() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    expire_in(&fixture, 4 * 60_000);
+    let busy = Broker::open(&fixture.env).unwrap().unwrap();
+    let held = busy.store().lock().unwrap();
+    let started = Instant::now();
+    client.call("whoami");
+    client.call("whoami");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    drop(held);
+    // The request is on record, so the next hook of any session carries it out.
+    assert_eq!(fixture.github.live_tokens(), 2);
+    fixture.hook(SESSION, "Stop", &json!({ "stop_hook_active": false }));
+    assert_eq!(fixture.github.live_tokens(), 1);
+    client.close();
 }
 
 #[test]

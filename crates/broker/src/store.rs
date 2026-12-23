@@ -355,6 +355,14 @@ impl Store {
     /// # Errors
     /// Fails if another broker process holds it for too long.
     pub fn lock(&self) -> Result<Lock, String> {
+        self.lock_within(LOCK_TIMEOUT)
+    }
+
+    /// [`Store::lock`], waiting at most `patience`, and no longer than that ever does.
+    ///
+    /// # Errors
+    /// As [`Store::lock`].
+    pub fn lock_within(&self, patience: Duration) -> Result<Lock, String> {
         fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
         let file = OpenOptions::new()
             .create(true)
@@ -362,7 +370,7 @@ impl Store {
             .write(true)
             .open(self.root.join("lock"))
             .map_err(|error| error.to_string())?;
-        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let deadline = Instant::now() + patience.min(LOCK_TIMEOUT);
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Lock { _file: file }),

@@ -342,6 +342,33 @@ fn a_later_session_finishes_what_an_ended_one_left_open() {
     assert!(!broker(&fixture).store().has_pending(SESSION), "{notice}");
 }
 
+/// That session is at work itself, and a clean one must not pay for it.
+#[test]
+fn a_session_whose_lock_is_taken_is_left_for_a_later_call() {
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web(SESSION);
+    github_forgets(&fixture);
+    fixture.start(LATER);
+    change(&fixture, &id, |grant| {
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+    let broker = broker(&fixture);
+    broker.store().set_pending(SESSION, Some(0)).unwrap();
+
+    let held = fixture.env.store().lock(SESSION).unwrap();
+    let started = Instant::now();
+    call(&fixture, LATER);
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    drop(held);
+    assert!(!verified(&fixture, &id));
+    call(&fixture, LATER);
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+}
+
 /// A server that takes every connection and never answers, and how many it took.
 fn black_hole() -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
