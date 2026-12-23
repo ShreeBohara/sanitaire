@@ -38,6 +38,11 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
     build made in a Debian 12 container ran on 8: not on Alpine, Ubuntu 20.04 or Debian 11, which
     Claude Code supports.
   - **macOS** is not notarized, which needs a paid Apple account. **Windows** is not signed.
+- **Licenses.** Each archive holds our license and those of everything inside the program: some 300
+  libraries, Rust's standard library and, on Linux, the C library musl. Most of them ask for that.
+  `notices.py` collects the texts that cargo, Rust's toolchain and Ubuntu's musl package already
+  have, so the build needs no other tool. It stops if a library has no text, unless that library may
+  be used under the Apache License 2.0, as ours is.
 - **Install.** GitHub's `gh`, logged in, checks that this repository's release workflow built the
   installer from a version tag. The installer holds the SHA-256 of every archive, so that one check
   covers them all. A new folder keeps the user's own files out of it.
