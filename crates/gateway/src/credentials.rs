@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::http::HeaderValue;
@@ -31,6 +31,9 @@ use crate::{config::Config, gate::Gate, server::Upstream};
 
 /// How often the worker retries revocations that are not verified yet.
 const RETRY: Duration = Duration::from_secs(15);
+
+/// How often the worker looks for old secrets to erase while no credential is issued.
+const ERASE: Duration = Duration::from_secs(3600);
 
 /// The most a cached credential is reused before it expires: it is replaced this long before.
 const RENEW_MS: u64 = 60_000;
@@ -60,6 +63,8 @@ pub struct Credentials {
     /// One lock per caller and server, held while its credential is issued.
     issuing: Mutex<IssueLocks>,
     wake: Arc<Notify>,
+    /// Told when a caller is issued a credential.
+    issued: Notify,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -141,6 +146,7 @@ impl Credentials {
             held: Mutex::new(BTreeMap::new()),
             issuing: Mutex::new(BTreeMap::new()),
             wake,
+            issued: Notify::new(),
         })
     }
 
@@ -206,6 +212,7 @@ impl Credentials {
                     upstream.name
                 )
             })?;
+        self.issued.notify_one();
         let value = Zeroizing::new(format!("{}{}", source.prefix, issued.secret.as_str()));
         if HeaderValue::from_str(&value).is_err() {
             // Unusable, so revoked at once rather than left to expire.
@@ -265,7 +272,9 @@ impl Credentials {
     }
 
     /// Carries out the revocations the gateway's fence queues, as soon as they are queued, and
-    /// retries those not verified yet, until `stop` changes.
+    /// retries those not verified yet, until `stop` changes. Also erases the secrets of its
+    /// callers' credentials a day after they expired: nobody else can, as only the gateway knows
+    /// what is queued here.
     pub async fn revocations(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let Some(broker) = self.broker.clone() else {
             if !self
@@ -283,8 +292,16 @@ impl Credentials {
         // Until a run has read the log, look even if nothing is queued: the log may hold requests
         // that the gateway stopped before queueing.
         let mut log_read = false;
+        // The first run erases what is old by then.
+        let mut looked = Instant::now();
+        let mut look = false;
         loop {
-            if !log_read || broker.has_work(&*self.gate) {
+            let old_secrets = look && self.has_old_secrets(&broker).await;
+            if look {
+                looked = Instant::now();
+                look = false;
+            }
+            if !log_read || old_secrets || broker.has_work(&*self.gate) {
                 let (broker, gate) = (broker.clone(), self.gate.clone());
                 let budget = Duration::from_millis(broker.config().budget_ms());
                 match tokio::task::spawn_blocking(move || broker.cascade_in(&*gate, budget)).await {
@@ -299,10 +316,18 @@ impl Credentials {
             }
             tokio::select! {
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(RETRY) => {}
+                () = self.issued.notified() => look = true,
+                () = tokio::time::sleep(RETRY) => look |= looked.elapsed() >= ERASE,
                 _ = stop.changed() => break,
             }
         }
+    }
+
+    async fn has_old_secrets(&self, broker: &Arc<Broker>) -> bool {
+        let (broker, gate) = (broker.clone(), self.gate.clone());
+        tokio::task::spawn_blocking(move || broker.has_old_secrets(&*gate))
+            .await
+            .unwrap_or_default()
     }
 
     /// The credentials the broker issued through the gateway, for operators.

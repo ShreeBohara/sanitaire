@@ -828,6 +828,17 @@ impl Broker {
         has_work(&self.store, ledger)
     }
 
+    /// Whether `ledger` holds the secret of a credential that expired a day ago and whose revocation
+    /// nobody asked for. [`Broker::cascade_in`] erases it. Reads every grant.
+    #[must_use]
+    pub fn has_old_secrets(&self, ledger: &dyn Ledger) -> bool {
+        let now = now_ms();
+        self.store
+            .session_grants(ledger.id())
+            .iter()
+            .any(|grant| unasked_and_old(grant, now))
+    }
+
     /// Works on the revocations other sessions left open, for at most [`OTHERS_BUDGET`] in all.
     fn finish_others(&self, lock: &Lock, sessions: &[String]) -> Option<String> {
         let deadline = Instant::now() + OTHERS_BUDGET;
@@ -1414,11 +1425,7 @@ impl Broker {
                         || guard.has_queued_revocations(&grant.session)
                         || self.store.log_asks(&guard, &grant.session))
             };
-            if grant.sealed.is_some()
-                && grant.revocation.is_none()
-                && grant.expires_ms.saturating_add(EXPIRED_GRACE_MS) <= now
-                && !queued()
-            {
+            if unasked_and_old(&grant, now) && !queued() {
                 grant.sealed = None;
                 self.persist(&grant, report);
             }
@@ -1558,6 +1565,14 @@ fn still_to_deal_with(grant: &Grant) -> bool {
         Some(revocation) => !revocation.settled(),
         None => grant.expires_ms.saturating_add(EXPIRED_GRACE_MS) > now_ms(),
     }
+}
+
+/// Whether a grant's secret is still kept a day after the expiry, though its revocation was never
+/// taken up.
+fn unasked_and_old(grant: &Grant, now: u64) -> bool {
+    grant.sealed.is_some()
+        && grant.revocation.is_none()
+        && grant.expires_ms.saturating_add(EXPIRED_GRACE_MS) <= now
 }
 
 /// Whether too little time is left to start another request.

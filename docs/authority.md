@@ -450,9 +450,11 @@ to its grant. It is erased once a probe sees the token dead. Otherwise it goes 2
 token expires, when an expired token is worth nothing to a thief, and never before one last probe if
 its revocation was requested. It stays longer if a probe saw the token working after its expiry, or
 if the broker does not run to erase it. It does whenever a session has something to revoke, and on
-every `sanitaire broker verify`. The grant files are mode 600 in a mode-700 directory. Sealing
-protects copies of the store, such as backups and sync, not a process that can read the key seed. As
-with the guard's logs, the sandbox must keep agents out of the state directory.
+every `sanitaire broker verify`. The secrets of a gateway's callers are erased only by that gateway:
+within an hour after those 24, or when it next starts. The grant files are mode 600 in a mode-700
+directory. Sealing protects copies of the store, such as backups and sync, not a process that can
+read the key seed. As with the guard's logs, the sandbox must keep agents out of the state
+directory.
 
 These choices follow two broker failures. A breach of Composio's broker exposed more than ten
 thousand stored credentials, so the broker stores as few secrets as possible, for as short a time

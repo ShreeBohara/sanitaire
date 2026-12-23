@@ -137,7 +137,9 @@ against that rule, we found places where it does not hold:
 ## Consequences
 - **Fewer receipts are complete,** and the ones that are mean it.
 - **A sealed GitHub secret stays on disk for up to 25 hours,** 24 of them after its expiry, and longer
-  if a probe saw it live after that, or if the broker does not run to erase it.
+  if a probe saw it live after that, or if the broker does not run to erase it. Only a gateway can
+  erase its own, as only it can read its queue: it looks when it starts, after it issues a caller a
+  credential, and once an hour.
 - **A receipt tells its reader about the whole session:** file paths, hosts, issue addresses and every
   decision. Commands that hand the user a receipt say so.
 - **Hooks do a little more.** A session with nothing owed still pays only for a few file checks: 14 to

@@ -494,6 +494,41 @@ async fn a_caller_trades_a_delegation_token_for_its_own_credential() {
     assert_eq!(bao.live_tokens(), 0);
 }
 
+/// Only the gateway can erase them, and it may run for months with nothing to revoke. Seals stand in
+/// for a GitHub App's: OpenBao needs none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_gateway_erases_the_secrets_of_credentials_that_expired_a_day_ago() {
+    let (gateway, _bao) = start(&[]).await;
+    let home = gateway.home.path().to_path_buf();
+    let grants = |holder: &str| {
+        std::fs::read_dir(home.join("broker/grants"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| {
+                let grant = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                Some((path, grant))
+            })
+            .find(|(_, grant): &(_, Value)| grant["holder"] == holder)
+            .unwrap()
+    };
+    let now = sanitaire_guard::engine::now_ms();
+    for (caller, hours_ago) in [(MAILER, 25), (OTHER, 23)] {
+        gateway.tool("vault", caller, "read_note", json!({})).await;
+        let (path, mut grant) = grants(caller);
+        grant["sealed"] = json!("AAAA");
+        grant["expires_ms"] = json!(now - hours_ago * 3_600_000);
+        std::fs::write(path, grant.to_string()).unwrap();
+    }
+    gateway
+        .tool("vault", RESEARCHER, "read_note", json!({}))
+        .await;
+    eventually("the older secret is erased", || {
+        grants(MAILER).1.get("sealed").is_none()
+    })
+    .await;
+    assert_eq!(grants(OTHER).1["sealed"], "AAAA", "not a day old yet");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_the_queue_lost_is_carried_out_after_a_restart() {
     let (mut gateway, bao) = start(&[]).await;
