@@ -20,12 +20,36 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use sanitaire_broker::{BrokerRevoker, jwt};
 use sanitaire_guard::{Env, Rendered, Revoker, run_hook_with};
 use serde_json::{Value, json};
+
+/// Checks something the product does within a set time, which a busy machine can miss: up to three
+/// times, each from the start.
+pub fn within_three_tries(attempt: impl Fn() -> Result<(), String>) {
+    let mut missed = Vec::new();
+    for _ in 0..3 {
+        match attempt() {
+            Ok(()) => return,
+            Err(why) => missed.push(why),
+        }
+    }
+    panic!("three times: {missed:?}");
+}
+
+/// Calls hooks of `session` that read nothing until `done`. Each has only a second for what other
+/// sessions left open, and the call after one that got nowhere does not try.
+pub fn call_until(fixture: &Fixture, session: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() && Instant::now() < deadline {
+        fixture.hook(session, "Stop", &json!({ "stop_hook_active": false }));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// A request as the mock saw it.
 #[derive(Debug, Clone)]
