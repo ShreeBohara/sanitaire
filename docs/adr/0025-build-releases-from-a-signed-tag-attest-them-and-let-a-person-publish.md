@@ -23,10 +23,10 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   | Job | What it does | What its token allows |
   |---|---|---|
   | build, one per system | tests, then builds | reading |
-  | package | checks the tag, stops if a file is missing, writes the checksums and the installer | reading |
+  | package | checks the tag, takes only what the build jobs made, writes the checksums and the installer | reading |
   | try, one per system | installs the result, runs the guard's self-test, sees a changed archive refused | nothing |
-  | attest | signs a GitHub build attestation for every file | signing |
-  | draft | creates a draft release | writing releases |
+  | attest | takes only what `package` made, signs a GitHub build attestation for every file | signing |
+  | draft | takes only what `package` made, creates a draft release | writing releases |
 
 - **Systems.** Linux x64 and arm64, macOS arm64 and Windows x64. Others, Intel Macs included, build
   with `cargo install --git`.
@@ -46,7 +46,8 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   ```
 
   It puts one file in `~/.local/bin` and names the next step, `sanitaire guard install`. On
-  Windows it runs in Git Bash.
+  Windows it runs in Git Bash. An older installer passes the same check, so it stops if it finds a
+  newer version, unless the user names the older one.
 - **Install without a logged-in `gh`.** People download an archive and compare its SHA-256 by hand.
   That proves less, and `docs/install.md` says so: the file is the one on the release page, whoever
   built it.
@@ -60,9 +61,15 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 - There is no stored secret to steal: each job's token ends with the job.
 - Only GitHub's own actions run, pinned by commit, and no caches, which other workflows can write.
 - No job can both run our code and sign or draft. A file changed after signing fails the check.
+- **Files on their way between jobs.** Jobs pass files on as artifacts, and any job of the run can
+  replace those. So each job also puts out its files' checksums, and the next one compares them
+  first. One missing, extra or changed file stops the release before anything is signed. Every
+  system has a build job of its own, because the jobs of a matrix can overwrite each other's outputs.
 - **What remains:**
-  - A bad dependency or commit on `main` is built and attested like any other. An attestation says
-    where a file was built, not that it is safe.
+  - A bad dependency or commit on `main` is built and attested like any other, and so is whatever
+    a build job makes after somebody took it over. An attestation says where a file was built, not
+    that it is safe.
+  - The checksums are worth as much as GitHub's promise that a job sets only its own outputs.
   - Every branch and tag brings its own copy of the workflow, so the check inside it catches
     mistakes, not attackers. Against them, a repository rule lets only the owner create tags, and
     the install command accepts only what was signed for a version tag.
@@ -83,7 +90,8 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 - We maintain two recipes, one script, one workflow and one installer.
 - In a static Linux program the main thread seems to have little stack left, so Cedar refuses to
   evaluate and the guard blocks every action. The command line therefore runs on a thread with a
-  fixed stack. With that, all 365 tests pass.
+  fixed stack. With that, every test passes. One of them checks that the guard still blocks when
+  that thread cannot start.
 - The static file takes about 2 ms longer to hold a push (4.7 against 2.9 ms on x64). Ordinary calls
   take no longer.
 - **The owner's steps** are in `docs/releasing.md`, all free: immutable releases, turned on before

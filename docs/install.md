@@ -72,7 +72,11 @@ newest.
 
 ## Update or remove it
 
-To update, install it again. To remove it, take the guard out of Claude Code's settings first:
+To update, install it again. An installer that is older than your version stops, because an old
+release is as validly signed as a new one. If you do want version 0.1.0 back, add `v0.1.0` after
+`gh release download`, and `--version 0.1.0` after `sh install.sh`.
+
+To remove it, take the guard out of Claude Code's settings first:
 
 ```sh
 sanitaire guard uninstall
