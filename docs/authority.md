@@ -316,8 +316,8 @@ The launcher starts the real server as its child and relays MCP between them:
   In the last minute, new calls wait for the running ones, which get until just before the expiry.
   One cut off then is told that it may or may not have completed: check before repeating it. While
   it waits, your answers to the server's questions and your cancellations still go to the old
-  server. The restart takes back the questions left open, so that no answer reaches a server that
-  did not ask. The old credential is revoked right after the restart, without a receipt. That holds
+  server. A call you cancel while it is held back is dropped: no server sees it. The restart takes
+  back the questions left open, so that no answer reaches a server that did not ask. The old credential is revoked right after the restart, without a receipt. That holds
   up the next call for at most about a second; a later hook call finishes the rest. If no fresh
   credential is issued, the server keeps the old one until it expires; then calls are refused with
   the reason. If one is, the old server is stopped before the new one starts. A new one that does

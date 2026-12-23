@@ -12,7 +12,7 @@ use std::{
 };
 
 use common::{Client, FakeSpawner, Scripted, is_error, text};
-use sanitaire_mcp::proxy::Verdict;
+use sanitaire_mcp::proxy::{Policy, Verdict};
 use serde_json::json;
 
 fn env(token: &str) -> Vec<(String, String)> {
@@ -408,6 +408,85 @@ fn a_cancellation_reaches_only_the_server_that_has_the_request() {
     client.call("whoami");
     assert_eq!(record.lock().unwrap().cancelled, [(1, json!(hanging))]);
     client.close();
+}
+
+fn cancel(client: &mut Client, request: u64) {
+    client.send(
+        &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": request, "reason": "the user pressed Esc" } }),
+    );
+}
+
+/// Whichever is cancelled, the call the relay is asking the policy about or one behind it.
+#[test]
+fn a_call_cancelled_while_it_is_held_back_never_runs() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let wait = Verdict::Wait(Duration::from_secs(20));
+    let verdicts = VecDeque::from([Verdict::Forward, wait]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let slow = client.request("tools/call", json!({ "name": "slow", "arguments": {} }));
+    let first = client.request("tools/call", json!({ "name": "first", "arguments": {} }));
+    let second = client.request("tools/call", json!({ "name": "second", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(200));
+    cancel(&mut client, first);
+    cancel(&mut client, second);
+    let last = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let seen = client.until(last);
+    assert!(seen.iter().any(|message| message["id"] == slow), "{seen:?}");
+    for cancelled in [first, second] {
+        assert!(seen.iter().all(|m| m["id"] != cancelled), "{seen:?}");
+    }
+    let record = record.lock().unwrap();
+    assert_eq!(record.calls, ["slow", "whoami"]);
+    assert!(record.cancelled.is_empty(), "no server had them");
+    drop(record);
+    client.close();
+}
+
+/// Takes its time over each call, as the launcher does while it renews.
+struct Slow(Verdict);
+
+impl Policy for Slow {
+    fn first_environment(&mut self) -> Vec<(String, String)> {
+        env("ghs_one")
+    }
+
+    fn check(&mut self, _message: &serde_json::Value, _busy: bool) -> Verdict {
+        std::thread::sleep(Duration::from_millis(500));
+        std::mem::replace(&mut self.0, Verdict::Forward)
+    }
+}
+
+#[test]
+fn a_call_cancelled_while_the_policy_is_asked_never_runs() {
+    for first in [Verdict::Forward, Verdict::Restart(env("ghs_two"))] {
+        let spawner = FakeSpawner::default();
+        let record = spawner.record.clone();
+        let mut client = Client::start(Slow(first), spawner);
+        client.handshake();
+        let held = client.request("tools/call", json!({ "name": "held", "arguments": {} }));
+        std::thread::sleep(Duration::from_millis(200));
+        cancel(&mut client, held);
+        let last = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+        let seen = client.until(last);
+        assert!(seen.iter().all(|m| m["id"] != held), "{seen:?}");
+        assert_eq!(record.lock().unwrap().calls, ["whoami"]);
+        client.close();
+    }
+}
+
+#[test]
+fn what_a_client_sent_before_it_left_is_still_relayed() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(Slow(Verdict::Forward), spawner);
+    client.handshake();
+    client.request("tools/call", json!({ "name": "one", "arguments": {} }));
+    client.request("tools/call", json!({ "name": "two", "arguments": {} }));
+    client.close();
+    assert_eq!(record.lock().unwrap().calls, ["one", "two"]);
 }
 
 /// A server that could make the relay panic would keep its credential: nothing would revoke it.

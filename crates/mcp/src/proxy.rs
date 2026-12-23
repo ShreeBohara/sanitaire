@@ -94,6 +94,9 @@ const CUT_OFF: &str = "sanitaire restarted the server to change its credentials 
 /// What either side sends to take back a request.
 const CANCELLED: &str = "notifications/cancelled";
 
+/// How many events to take in at once, so that a server that never stops talking holds up no call.
+const CATCH_UP: usize = 1000;
+
 /// How many verdicts one message may take: a wait, a restart, and what comes of them.
 const VERDICTS: usize = 6;
 
@@ -160,6 +163,10 @@ struct Relay<'a> {
     initialize: Option<Value>,
     initialized: bool,
     waiting: VecDeque<Event>,
+    /// The request the policy is being asked about.
+    judging: Option<String>,
+    /// Whether the client has cancelled it since.
+    taken_back: bool,
     last_tick: Instant,
     client_gone: bool,
     /// How the first server described itself.
@@ -239,6 +246,8 @@ pub fn relay(
         initialize: None,
         initialized: false,
         waiting: VecDeque::new(),
+        judging: None,
+        taken_back: false,
         last_tick: Instant::now(),
         client_gone: false,
         described: None,
@@ -324,21 +333,42 @@ impl Relay<'_> {
                     self.waiting.push_back(event);
                     break;
                 }
-                Ok(Event::ClientClosed) => {
-                    self.waiting.push_back(Event::ClientClosed);
-                    self.client_gone = true;
-                }
-                Ok(Event::Client(line)) => {
-                    let message = serde_json::from_str(&line).unwrap_or_default();
-                    if !self.reply(&message) && !self.cancel(&line, &message) {
-                        self.waiting.push_back(Event::Client(line));
-                    }
-                }
+                Ok(Event::ClientClosed) => self.hold_back(Event::ClientClosed),
+                Ok(Event::Client(line)) => self.hear(line),
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(())
+    }
+
+    /// Takes in what arrived while the policy was asked, which can take seconds: the client may have
+    /// cancelled the very request.
+    fn catch_up(&mut self) -> io::Result<()> {
+        for _ in 0..CATCH_UP {
+            match self.events.try_recv() {
+                Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
+                    self.server_line(&line)?;
+                }
+                Ok(Event::Client(line)) => self.hear(line),
+                // What the client sent before it left is still dealt with.
+                Ok(event @ Event::ClientClosed) => self.waiting.push_back(event),
+                Ok(event @ Event::ServerClosed(generation)) if generation == self.generation => {
+                    self.waiting.push_back(event);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Passes on what belongs to the current server and holds back the rest.
+    fn hear(&mut self, line: String) {
+        let message = serde_json::from_str(&line).unwrap_or_default();
+        if !self.reply(&message) && !self.cancel(&line, &message) {
+            self.hold_back(Event::Client(line));
+        }
     }
 
     fn write_client(&mut self, line: &str) -> io::Result<()> {
@@ -469,7 +499,10 @@ impl Relay<'_> {
             }
             Some(plumbing) if PLUMBING.contains(&plumbing) => {}
             Some(method) => {
+                self.judging = id.map(key);
+                self.taken_back = false;
                 let judged = self.judge(&message, spawner, policy);
+                self.judging = None;
                 if let (Err(error), Some(id)) = (&judged, id) {
                     // The last thing the client hears.
                     let answer = json!({
@@ -479,7 +512,12 @@ impl Relay<'_> {
                     });
                     self.write_client(&answer.to_string())?;
                 }
-                if let Some(text) = judged? {
+                let refused = judged?;
+                if self.taken_back {
+                    // No server has seen it, and the client waits for no answer.
+                    return Ok(());
+                }
+                if let Some(text) = refused {
                     let Some(id) = id else {
                         // A notification cannot be answered; it just does not arrive.
                         return Ok(());
@@ -525,11 +563,22 @@ impl Relay<'_> {
             if self.client_gone {
                 return Ok(Some("sanitaire: the client has gone".to_owned()));
             }
-            match policy.check(message, !self.in_flight.is_empty()) {
+            if self.taken_back {
+                return Ok(None);
+            }
+            let verdict = policy.check(message, !self.in_flight.is_empty());
+            self.catch_up()?;
+            match verdict {
                 Verdict::Forward => return Ok(None),
                 Verdict::Refuse(text) => return Ok(Some(text)),
-                Verdict::Wait(limit) => self.settle(limit, policy)?,
-                Verdict::Restart(env) => self.restart(spawner, &env, policy)?,
+                Verdict::Wait(limit) => {
+                    self.client_gone |= self.client_left();
+                    self.settle(limit, policy)?;
+                }
+                Verdict::Restart(env) => {
+                    self.client_gone |= self.client_left();
+                    self.restart(spawner, &env, policy)?;
+                }
             }
         }
         Ok(Some(
@@ -670,7 +719,45 @@ impl Relay<'_> {
 
     fn hold_back(&mut self, event: Event) {
         self.client_gone |= matches!(event, Event::ClientClosed);
-        self.waiting.push_back(event);
+        if !self.take_back(&event) {
+            self.waiting.push_back(event);
+        }
+    }
+
+    /// Whether the client's leaving is among what waits.
+    fn client_left(&self) -> bool {
+        self.waiting
+            .iter()
+            .any(|event| matches!(event, Event::ClientClosed))
+    }
+
+    /// Drops a request held back that `event` cancels: no server has seen it. Returns whether it
+    /// did.
+    fn take_back(&mut self, event: &Event) -> bool {
+        let Event::Client(line) = event else {
+            return false;
+        };
+        let message: Value = serde_json::from_str(line).unwrap_or_default();
+        if message["method"] != CANCELLED {
+            return false;
+        }
+        let id = key(&message["params"]["requestId"]);
+        if self.judging.as_ref() == Some(&id) {
+            self.taken_back = true;
+            return true;
+        }
+        let held = self.waiting.iter().position(|event| {
+            let Event::Client(line) = event else {
+                return false;
+            };
+            let request: Value = serde_json::from_str(line).unwrap_or_default();
+            // MCP does not let a client cancel its `initialize`.
+            request["method"]
+                .as_str()
+                .is_some_and(|method| method != "initialize")
+                && request.get("id").is_some_and(|held| key(held) == id)
+        });
+        held.is_some_and(|index| self.waiting.remove(index).is_some())
     }
 
     fn stop_now(&mut self) {
