@@ -35,6 +35,7 @@ use sanitaire_guard::{
     engine::{BROKER_CREDENTIALS, now_ms},
     ops,
 };
+use sanitaire_scan::text::escape;
 use sanitaire_schema::{EventBody, NodeId, Unproven};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -176,7 +177,7 @@ pub struct CascadeReport {
 }
 
 /// Who retries, and when nobody does.
-const RETRIES: &str = "later calls of any session on this machine retry, and so does `sanitaire broker verify`; if neither runs, they work until they expire";
+const RETRIES: &str = "later calls of any session on this machine retry for a moment, and `sanitaire broker verify` waits longer for a slow server; if neither gets through, they work until they expire";
 
 /// `1 credential`, `2 credentials`.
 fn credentials(count: usize) -> String {
@@ -2047,10 +2048,12 @@ impl Revoker for BrokerRevoker {
         unreadable.grants.extend(more.grants);
         unreadable.notes.extend(more.notes);
         let unreadable = unreadable.notice(env, session, said.as_deref());
-        match (said, unreadable) {
+        let said = match (said, unreadable) {
             (Some(said), Some(unreadable)) => Some(format!("{said} {unreadable}")),
             (said, unreadable) => said.or(unreadable),
-        }
+        };
+        // It may quote a server, and is shown in a terminal.
+        said.map(|said| escape(&said).into_owned())
     }
 }
 

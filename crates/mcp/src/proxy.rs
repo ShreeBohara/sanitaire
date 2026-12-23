@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 
 /// How long a restart waits for calls in flight to finish.
@@ -213,6 +214,14 @@ fn is_response(message: &Value) -> bool {
     message.get("method").is_none()
         && message.get("id").is_some()
         && (message.get("result").is_some() || message.get("error").is_some())
+}
+
+/// What says which request a message answers. Read alone where the whole cannot be: servers write
+/// halves of surrogate pairs and deep nesting, and [`Value`] takes neither.
+#[derive(Deserialize)]
+struct Envelope {
+    id: Option<Value>,
+    method: Option<IgnoredAny>,
 }
 
 /// Relays between `client_in`/`client_out` and servers `spawner` starts, until the client goes
@@ -651,6 +660,13 @@ impl Relay<'_> {
 
     fn server_line(&mut self, line: &str) -> io::Result<()> {
         let Ok(mut message) = serde_json::from_str::<Value>(line) else {
+            if let Ok(Envelope {
+                id: Some(id),
+                method: None,
+            }) = serde_json::from_str(line)
+            {
+                self.in_flight.remove(&key(&id));
+            }
             return self.write_client(line);
         };
         if message["method"] == CANCELLED {
@@ -709,6 +725,7 @@ impl Relay<'_> {
             server.stdin = Box::new(io::sink());
             let deadline = Instant::now() + GRACE;
             while Instant::now() < deadline
+                && !self.client_gone
                 && self
                     .server
                     .as_mut()
@@ -716,6 +733,10 @@ impl Relay<'_> {
             {
                 self.pause(Duration::from_millis(20), policy)?;
             }
+        }
+        if self.client_gone {
+            // Nobody needs a new server. The credentials go first, then this one, as at any leaving.
+            return Ok(());
         }
         self.stop_now();
         self.abandon(CUT_OFF)?;

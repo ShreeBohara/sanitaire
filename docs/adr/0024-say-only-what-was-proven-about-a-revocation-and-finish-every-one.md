@@ -121,7 +121,8 @@ against that rule, we found places where it does not hold:
 - **Any later session on the machine finishes it.** A hook call in any session retries what other
   sessions left open, when a retry is due, and tells the user the outcome. So does `broker verify`.
   `broker status` only reads files. Nothing runs in the background. If no session runs, nobody
-  retries, and the credential works until it expires. The notice says exactly that.
+  retries, and the credential works until it expires. The notice says so, and that `broker verify`
+  waits longer for a slow server.
 - **Retries wait and are bounded.** A failed revocation waits as long as a failed probe does, and the
   wait is on disk, so sessions share it. Other sessions' work gets about one second per hook, and each
   request may take no longer than what is left of the budget. When that second runs out, all of it
@@ -129,10 +130,12 @@ against that rule, we found places where it does not hold:
   sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
 - **A clean session waits a second too.** What it has open is mostly a credential it no longer uses, and
   a silent server would otherwise hold up its hooks for the whole budget. The call that exposes a
-  session, and every call while it is exposed, keep the whole budget. The price: a server that needs
-  longer than that second is only waited for by the launcher as it leaves, and by `broker verify`.
+  session, and every call while it is exposed, keep the whole budget. The price: a proof takes
+  two answers, so a server that needs more than about half a second for each is only waited for by
+  `broker verify`. The launcher does not get that far as it leaves: Claude Code gives it half a second.
 - **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
   broker's own record says what became of its credentials. If the file comes back, the log gets it.
+  Only what was requested before the file went is still revoked.
 - **What still works goes first.** Credentials that are still valid are revoked before expired ones.
 
 ### Where credentials really derive from one another

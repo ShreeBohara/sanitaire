@@ -569,6 +569,8 @@ fn verify_and_status_show_a_refused_credential_that_may_still_work() {
     let (_, output) = run(&fixture, &["broker", "status"]);
     assert!(output.contains("revocation requested"), "{output}");
     assert!(output.contains("never handed out"), "{output}");
+    assert!(output.contains("minted for"), "{output}");
+    assert!(!output.contains("held by"), "{output}");
     fixture.github.state.lock().unwrap().fail_revokes = 0;
     let (success, output) = run(&fixture, &["broker", "verify", "--budget", "10"]);
     assert!(success, "{output}");

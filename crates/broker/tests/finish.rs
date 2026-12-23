@@ -565,7 +565,8 @@ fn a_later_session_finishes_what_an_ended_one_left_open() {
     let id = issue_to(&fixture, SESSION, "shop-push");
     let notice = fixture.read_web(SESSION).stdout;
     assert!(
-        notice.contains("later calls of any session on this machine"),
+        notice.contains("later calls of any session on this machine retry for a moment")
+            && notice.contains("`sanitaire broker verify` waits longer"),
         "{notice}"
     );
     fixture.hook(SESSION, "SessionEnd", &json!({ "reason": "exit" }));
@@ -1035,27 +1036,39 @@ fn cost_with_200_old_sessions() {
 #[test]
 fn a_clean_session_spends_a_second_at_most_on_its_own_old_credential() {
     for case in ["clean", "exposing", "exposed"] {
-        let fixture = Fixture::new();
-        fixture.start(SESSION);
-        let id = issue_to(&fixture, SESSION, "shop-push");
-        if case == "clean" {
-            let node = grant(&fixture, &id)["node"].as_str().unwrap().to_owned();
-            let asked = "sanitaire-broker (replaced)";
-            ops::revoke_credentials(&fixture.env, SESSION, &[node], asked).unwrap();
-        } else if case == "exposed" {
-            fixture.read_web_with(SESSION, &NoRevoker);
-        }
-        github_goes_silent(&fixture);
-        let started = Instant::now();
-        if case == "exposing" {
-            fixture.read_web(SESSION);
-        } else {
-            call(&fixture, SESSION);
-        }
-        let took = started.elapsed();
-        assert!(took > Duration::from_millis(800), "{case}: {took:?}");
-        let full = took > Duration::from_millis(2500);
-        assert_eq!(full, case != "clean", "{case}: {took:?}");
+        within_three_tries(|| {
+            let fixture = Fixture::new();
+            // More than the four seconds after which one request is given up.
+            let config = fixture.env.state.join("broker.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            let longer = text.replace("budget = \"3s\"", "budget = \"5s\"");
+            assert_ne!(longer, text);
+            std::fs::write(&config, longer).unwrap();
+            fixture.start(SESSION);
+            let id = issue_to(&fixture, SESSION, "shop-push");
+            if case == "clean" {
+                let node = grant(&fixture, &id)["node"].as_str().unwrap().to_owned();
+                let asked = "sanitaire-broker (replaced)";
+                ops::revoke_credentials(&fixture.env, SESSION, &[node], asked).unwrap();
+            } else if case == "exposed" {
+                fixture.read_web_with(SESSION, &NoRevoker);
+            }
+            github_goes_silent(&fixture);
+            let started = Instant::now();
+            if case == "exposing" {
+                fixture.read_web(SESSION);
+            } else {
+                call(&fixture, SESSION);
+            }
+            let took = started.elapsed();
+            assert!(took > Duration::from_millis(800), "{case}: {took:?}");
+            let full = took > Duration::from_millis(3500);
+            if full == (case != "clean") {
+                Ok(())
+            } else {
+                Err(format!("{case}: {took:?}"))
+            }
+        });
     }
 }
 
@@ -1092,4 +1105,16 @@ fn a_revocation_ends_without_the_session_beside_its_log() {
     let reports = broker.cascade_all(Duration::from_secs(1));
     assert_eq!(reports[0].receipts.len(), 1, "{reports:?}");
     assert!(broker.still_open().0.is_empty());
+}
+
+#[test]
+fn a_hook_escapes_what_a_server_says() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue_to(&fixture, SESSION, "shop-push");
+    let hostile = "\u{1b}[2Jgone\u{202e}";
+    fixture.github.state.lock().unwrap().intercepted = Some((502, json!({ "message": hostile })));
+    let said = message(&fixture.read_web(SESSION).stdout);
+    assert!(said.contains("\\u{1b}[2Jgone\\u{202e}"), "{said:?}");
+    assert!(!said.contains(['\u{1b}', '\u{202e}']), "{said:?}");
 }

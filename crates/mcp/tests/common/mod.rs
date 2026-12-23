@@ -53,7 +53,12 @@ fn fake_server(
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
-        let _ = writeln!(stdout, "{message}");
+        // Valid JSON to a JavaScript server, but not to serde_json's `Value`.
+        let line = message
+            .to_string()
+            .replace(r#""<half>""#, r#""\ud83d""#)
+            .replace(r#""<deep>""#, &("[".repeat(200) + &"]".repeat(200)));
+        let _ = writeln!(stdout, "{line}");
         let _ = stdout.flush();
     };
     // Like the SDKs, each server numbers its questions from 0.
@@ -102,6 +107,8 @@ fn fake_server(
                 record.lock().unwrap().calls.push(name.clone());
                 match name.as_str() {
                     "hang" => {}
+                    "half" | "deep" => send(json!({ "jsonrpc": "2.0", "id": id,
+                        "result": { "odd": format!("<{name}>") } })),
                     // Asks questions no client can answer, and takes them back as badly.
                     "malformed" => {
                         for id in [Value::Null, json!([1]), json!({})] {
@@ -307,7 +314,9 @@ impl Client {
         thread::spawn(move || {
             for line in BufReader::new(from_relay_reader).lines() {
                 let Ok(line) = line else { break };
-                if sender.send(serde_json::from_str(&line).unwrap()).is_err() {
+                // As text if it is one that `Value` does not take.
+                let message = serde_json::from_str(&line).unwrap_or(Value::String(line));
+                if sender.send(message).is_err() {
                     break;
                 }
             }

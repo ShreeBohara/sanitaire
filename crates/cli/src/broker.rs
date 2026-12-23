@@ -172,7 +172,12 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
             grant.status(env.now_ms),
             ago(env, grant.issued_ms)
         );
-        say!("    held by {} (session {})", grant.holder, grant.session);
+        let holds = if grant.failed.is_some() {
+            "minted for"
+        } else {
+            "held by"
+        };
+        say!("    {holds} {} (session {})", grant.holder, grant.session);
         if let Some(parent) = &grant.parent {
             say!("    derived from {parent}");
         }

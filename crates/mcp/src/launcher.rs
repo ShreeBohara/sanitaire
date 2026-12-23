@@ -432,15 +432,16 @@ impl Launcher {
         )))
     }
 
-    /// Whether a credential minted for the session, but never handed out, may still work.
-    fn refused_open(&self) -> bool {
+    /// Whether a credential minted for the session, but never handed out, was not proven dead. One
+    /// that expired since was not either.
+    fn refused_unproven(&self) -> bool {
         let (Some(broker), Some(session)) = (&self.broker, &self.held.session) else {
             return false;
         };
         let (grants, _) = broker.store().session_grants(session);
         grants
             .iter()
-            .any(|grant| grant.failed.is_some() && grant.pending())
+            .any(|grant| grant.failed.is_some() && !grant.verified())
     }
 
     /// Refuses, and revokes what is held, if an operator revoked what the server holds or, during a
@@ -527,9 +528,18 @@ impl Launcher {
                 let old = self.held.grants.clone();
                 match self.issue_all(session) {
                     Ok(vars) => {
+                        // One left over from an earlier renewal that somebody has revoked since is
+                        // no part of this one.
+                        if let Some(broker) = &self.broker {
+                            self.replaced = unrevoked(broker, &self.replaced);
+                        }
                         self.replaced.extend(old);
                         self.renewing = true;
-                        if let Some(refusal) = self.refuse_stopped(session) {
+                        // If the log cannot be read, the next call asks again. The server must get
+                        // these first: they count as what it holds from here on.
+                        if let Some(refusal) = self.refuse_stopped(session)
+                            && self.held.stopped
+                        {
                             return refusal;
                         }
                         log(&format!(
@@ -574,11 +584,11 @@ impl Launcher {
             let dead = self
                 .records()
                 .is_ok_and(|grants| grants.iter().all(Grant::verified))
-                && !self.refused_open();
+                && !self.refused_unproven();
             return if dead {
                 " were revoked (they had been revoked already)"
             } else {
-                " were to be revoked already, but that is not proven: see `sanitaire broker verify`"
+                " were to be revoked already, but that is not proven: see `sanitaire broker status`"
             }
             .to_owned();
         }

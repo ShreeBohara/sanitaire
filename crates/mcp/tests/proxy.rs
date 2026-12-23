@@ -7,7 +7,10 @@ mod common;
 
 use std::{
     collections::VecDeque,
-    sync::atomic::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -753,4 +756,77 @@ fn an_answer_that_arrives_after_the_old_server_has_ended_is_passed_on() {
     assert!(answer.get("result").is_some(), "{answer}");
     assert!(text(&client.until(next).pop().unwrap()).contains("generation=2"));
     client.close();
+}
+
+/// Notes in which order the relay stops servers and gives the credentials back, and how often it
+/// looks whether one has ended. These never do by themselves.
+#[derive(Clone, Default)]
+struct Endless {
+    servers: FakeSpawner,
+    finished: Arc<AtomicUsize>,
+    stopped_first: Arc<AtomicUsize>,
+    looks: Arc<AtomicUsize>,
+}
+
+struct Unending(Box<dyn Handle>, Endless);
+
+impl Handle for Unending {
+    fn ended(&mut self) -> bool {
+        self.1.looks.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+
+    fn stop(&mut self, grace: Duration) -> Option<i32> {
+        if self.1.finished.load(Ordering::SeqCst) == 0 {
+            self.1.stopped_first.fetch_add(1, Ordering::SeqCst);
+        }
+        self.0.stop(grace)
+    }
+}
+
+impl Spawner for Endless {
+    fn spawn(&mut self, env: &[(String, String)]) -> std::io::Result<Started> {
+        let mut started = self.servers.spawn(env)?;
+        started.handle = Box::new(Unending(started.handle, self.clone()));
+        Ok(started)
+    }
+}
+
+/// A server that takes its time to end holds nothing up then, and no new one starts.
+#[test]
+fn a_client_that_leaves_while_the_old_server_ends_has_the_credentials_revoked_first() {
+    let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+    let mut policy = Scripted::new(env("ghs_one"), verdicts);
+    let spawner = Endless::default();
+    policy.finished = spawner.finished.clone();
+    let mut client = Client::start(policy, spawner.clone());
+    client.handshake();
+    call(&mut client, "whoami");
+    let _ = client.leave();
+    assert_eq!(spawner.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(spawner.stopped_first.load(Ordering::SeqCst), 0);
+    assert_eq!(spawner.servers.record.lock().unwrap().environments.len(), 1);
+    let looks = spawner.looks.load(Ordering::SeqCst);
+    assert!(looks < 500, "looked {looks} times");
+}
+
+/// Servers in JavaScript write both, and the client reads them.
+#[test]
+fn an_answer_the_relay_cannot_read_whole_still_answers_the_call() {
+    for tool in ["half", "deep"] {
+        let verdicts = VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]);
+        let policy = Scripted::new(env("ghs_one"), verdicts);
+        let mut client = Client::start(policy, FakeSpawner::default());
+        client.handshake();
+        let odd = call(&mut client, tool);
+        let answer = client.recv();
+        let line = answer.as_str().expect("not one that `Value` takes");
+        assert!(line.contains(&format!("\"id\":{odd}")), "{line}");
+        // The restart neither waits for that call nor answers it a second time.
+        let next = call(&mut client, "whoami");
+        let seen = client.until(next);
+        assert!(seen.iter().all(|message| message["id"] != odd), "{seen:?}");
+        assert!(text(seen.last().unwrap()).contains("generation=2"));
+        client.close();
+    }
 }

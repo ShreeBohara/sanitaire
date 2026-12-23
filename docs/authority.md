@@ -1,6 +1,6 @@
 ---
 title: The authority plane
-description: The broker issues short-lived credentials only to clean agents, the MCP launcher hands them to servers below the model, and a fenced agent's credentials are revoked. The receipt says which were proven dead, which only expired and which are still open.
+description: The broker issues short-lived credentials only to clean agents, the MCP launcher hands them to servers below the model, and a fenced agent's high-sensitivity credentials are revoked. A receipt says which were proven dead, which only expired and which could not be revoked.
 ---
 
 The guard (Phase 3) keeps credentials away from a session once it has read untrusted content.
@@ -21,9 +21,10 @@ issues, and can therefore take back:
   hops narrow it and record what each delegator had read. Every credential carries its holder's
   chain as an RFC 8693 `act` claim.
 
-In short: Sanitaire revokes every credential it issued to the agent and checks each one. The receipt
-says which were proven dead, which only expired and which are still open. For credentials it did not
-issue, it tells you what to rotate.
+In short: Sanitaire revokes the high-sensitivity credentials it issued to the agent and checks each
+one. Once none of an incident's is open any more, a receipt says which were proven dead, which only
+expired and which could not be revoked. Until then, `sanitaire broker status` shows what is open. For
+credentials it did not issue, Sanitaire tells you what to rotate.
 
 This page grows with Phase 4. It covers the broker, with OpenBao and GitHub App backends, the
 [MCP launcher](#mcp-servers) that gives servers their credentials, and
@@ -243,14 +244,15 @@ Nothing runs in the background. What a call could not finish within its budget i
   how a session that has ended still gets its credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
-If neither runs, nobody retries, and the credential works until it expires. A server that needs more
-than that second for each answer is only waited for by an exposed session's hooks, by the launcher as
-it leaves, and by `broker verify`.
+If neither runs, nobody retries, and the credential works until it expires. One proof takes two
+answers, to the revocation and to the probe. So a server that needs more than about half a second for
+each is only waited for by an exposed session's hooks and by `broker verify`. The launcher does not
+get that far either: Claude Code gives it half a second as it leaves.
 
-If a session's `session.json` is gone, nothing can be added to its log. Its credentials are revoked
-and probed all the same. The outcome is then in the broker's own record, which `broker status` shows,
-and `broker verify` goes by that. There is no receipt. If the file comes back, `broker verify` adds
-the outcome to the log.
+If a session's `session.json` is gone, nothing can be added to its log. Only what was requested
+before that is still revoked and probed. The outcome is then in the broker's own record, which
+`broker status` shows, and `broker verify` goes by that. There is no receipt. If the file comes back,
+`broker verify` adds the outcome to the log.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
@@ -444,11 +446,12 @@ Each **incident** gets its own receipt: one fence, or one request by an operator
 revocation of the incident has ended, the broker signs a checkpoint over the session's log and writes
 `~/.sanitaire/broker/receipts/<session>-<seq>.json`. The receipt holds the whole log up to that
 checkpoint and a `Receipt` naming the incident and the probes. The broker then signs the receipt
-itself with the same key. To check one:
+itself with the same key. To check one, print the key and its id on the machine that wrote it. Then
+verify the receipt on any machine, with the key's 64 hex digits as `KEY`:
 
 ```bash
-sanitaire guard key                                  # on the machine that wrote it: the key and its id
-sanitaire broker receipt verify receipt.json --key <the key's 64 hex digits>
+sanitaire guard key
+sanitaire broker receipt verify receipt.json --key KEY
 ```
 
 `--key` is required, and only the whole key counts. Without a pin, anyone could re-sign a doctored

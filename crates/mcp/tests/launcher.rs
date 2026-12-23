@@ -798,3 +798,104 @@ fn a_log_that_cannot_be_read_as_a_renewal_ends_is_asked_again() {
     assert_stopped(&policy.check(&json!({}), false));
     assert_eq!(fixture.github.live_tokens(), 0);
 }
+
+/// The launcher could not ask for its revocation, so a person did. That says nothing about what the
+/// server holds now.
+#[test]
+fn a_left_over_credential_an_operator_revokes_does_not_stop_the_next_renewal() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    let first = grants(&fixture)[0].id.clone();
+    let record = fixture.env.state.join("broker").join("grants");
+    let record = record.join(format!("{first}.json"));
+    expire_in(&fixture, 4 * 60_000);
+    let verdict = policy.check(&json!({}), false);
+    assert!(matches!(verdict, Verdict::Restart(_)), "{verdict:?}");
+    let kept = std::fs::read(&record).unwrap();
+    std::fs::write(&record, "{").unwrap();
+    policy.restarted(None);
+    std::fs::write(&record, kept).unwrap();
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    broker.revoke(&[first], Duration::from_secs(3)).unwrap();
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+    expire_in(&fixture, 4 * 60_000);
+    let verdict = policy.check(&json!({}), false);
+    assert!(matches!(verdict, Verdict::Restart(_)), "{verdict:?}");
+}
+
+/// Issuing goes on from the snapshot, so it works although the log cannot be read. The server must
+/// get what was issued then: the launcher goes by the new expiry from there on.
+#[test]
+fn a_log_that_cannot_be_read_right_after_issuing_does_not_keep_the_server_from_its_credential() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    // Pages make the log long enough for a snapshot.
+    for index in 0..40 {
+        let mut read = json!({
+            "tool_name": "WebFetch",
+            "tool_input": { "url": format!("https://site{index}.example/"), "prompt": "read" },
+            "tool_use_id": format!("w{index}"),
+        });
+        fixture.hook(SESSION, "PreToolUse", &read);
+        read["tool_response"] = json!({ "result": "" });
+        fixture.hook(SESSION, "PostToolUse", &read);
+    }
+    let dir = fixture.env.store().session_dir(SESSION);
+    assert!(dir.join("snapshot.json").exists());
+    ops::release(&fixture.env, SESSION).unwrap();
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    expire_in(&fixture, 4 * 60_000);
+    let log = dir.join("log.jsonl");
+    let kept = std::fs::read_to_string(&log).unwrap();
+    let first = kept.find('\n').unwrap();
+    // As long as before: the snapshot knows its place in the log.
+    std::fs::write(&log, "x".repeat(first) + &kept[first..]).unwrap();
+    assert!(ops::log(&fixture.env, SESSION).is_err());
+    let verdict = policy.check(&json!({}), false);
+    assert!(matches!(verdict, Verdict::Restart(_)), "{verdict:?}");
+    policy.restarted(None);
+    // Whether an operator revoked it meanwhile is not known, so no call passes before it is.
+    let refused = policy.check(&json!({}), false);
+    assert!(matches!(refused, Verdict::Refuse(_)), "{refused:?}");
+    let damaged = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, kept[..first].to_owned() + &damaged[first..]).unwrap();
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+}
+
+/// A day after it expired nobody looks for it any more. It was still never proven dead.
+#[test]
+fn a_refused_credential_that_expired_unproven_is_not_called_revoked() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    expire_in(&fixture, 4 * 60_000);
+    let exposed = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        exposed.read_web(SESSION);
+        exposed.github.state.lock().unwrap().fail_revokes = 1;
+    }));
+    client.call("whoami");
+    let refused = grants(&fixture)
+        .into_iter()
+        .find(|grant| grant.failed.is_some())
+        .unwrap();
+    let path = fixture
+        .env
+        .state
+        .join("broker")
+        .join("grants")
+        .join(format!("{}.json", refused.id));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["revocation"]["expired_ms"] = json!(sanitaire_guard::engine::now_ms());
+    std::fs::write(&path, record.to_string()).unwrap();
+    let said = text(&client.call("whoami"));
+    assert!(said.contains("that is not proven"), "{said}");
+    assert!(!said.contains("had been revoked already"), "{said}");
+    client.close();
+}

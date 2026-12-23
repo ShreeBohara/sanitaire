@@ -189,7 +189,11 @@ Never committed; ask the owner before any new download or paid API call.
   - Not fixed: the gateway does not revoke a credential it replaces when it renews.
   - Afterwards, the leftovers of its review: an operator's revocation also holds during a renewal,
     every held-back call is answered, a clean session's hook waits a second at most for its own old
-    credential, and a revocation ends although `session.json` is gone.
+    credential, and a revocation ends although `session.json` is gone. A new credential reaches the
+    server although the log cannot be read just then, a client that leaves during a renewal is not
+    waited for, and an answer the launcher cannot parse still answers its call.
+  - Left as it is: a clean session's hooks and the launcher give up on a credential server that needs
+    more than about half a second per answer. `broker verify` waits longer.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.
