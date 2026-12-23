@@ -33,6 +33,11 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read # check out the repository
+    outputs: # the checksum of each archive. The jobs of a matrix share these, so each has its own
+      aarch64-apple-darwin: ${{ steps.pack.outputs.aarch64-apple-darwin }}
+      aarch64-unknown-linux-musl: ${{ steps.pack.outputs.aarch64-unknown-linux-musl }}
+      x86_64-pc-windows-msvc: ${{ steps.pack.outputs.x86_64-pc-windows-msvc }}
+      x86_64-unknown-linux-musl: ${{ steps.pack.outputs.x86_64-unknown-linux-musl }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,9 +78,12 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo build --release --locked -p sanitaire-cli --bins --target "${TARGET}"
       - name: Pack
+        id: pack
         run: |
           tar -czf "sanitaire-${TARGET}.tar.gz" LICENSE -C "target/${TARGET}/release" "${PROGRAM}"
           tar -tzvf "sanitaire-${TARGET}.tar.gz"
+          sum="$(shasum -a 256 "sanitaire-${TARGET}.tar.gz")"
+          echo "${TARGET}=${sum%% *}" >> "${GITHUB_OUTPUT}"
       - name: Hand over the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -92,6 +100,8 @@ jobs:
     permissions:
       contents: read # check out the repository, and look up main and the tag
       checks: read # see whether CI OK passed
+    outputs:
+      files: ${{ steps.files.outputs.files }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,10 +122,18 @@ jobs:
           pattern: archive-*
           merge-multiple: true
           path: dist
+      # Our programs run in the jobs before and after this one, and while a run lasts, any of its jobs
+      # can replace an artifact. No job can change what another one put out. So the checksums travel
+      # that way, and every later job compares its files with them.
       - name: Write the checksums and the installer
+        id: files
+        env:
+          BUILT: ${{ toJSON(needs.build.outputs) }}
+          LC_ALL: C
         run: |
-          python3 .github/scripts/release.py package dist
+          python3 .github/scripts/release.py package dist "${BUILT}"
           ls -l dist
+          { echo 'files<<END'; (cd dist && shasum -a 256 -- *); echo END; } >> "${GITHUB_OUTPUT}"
           cat dist/SHA256SUMS
       - name: Keep the files of the release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -144,6 +162,15 @@ jobs:
         with:
           name: release
           path: dist
+      - name: Refuse files that are not the packaged ones
+        env:
+          PACKAGED: ${{ needs.package.outputs.files }}
+          LC_ALL: C # sorts the names as `package` does
+        shell: bash
+        run: |
+          shopt -s dotglob
+          found="$(cd dist && shasum -a 256 -- *)"
+          diff <(echo "${PACKAGED}") <(echo "${found}")
       # Only the address differs from what people run. On Windows, curl needs the path `pwd -W` gives.
       - name: Install it
         run: sh dist/install.sh --from "file:///$(pwd -W 2>/dev/null || pwd)/dist"
@@ -176,6 +203,15 @@ jobs:
         with:
           name: release
           path: dist
+      - name: Refuse files that are not the packaged ones
+        env:
+          PACKAGED: ${{ needs.package.outputs.files }}
+          LC_ALL: C # sorts the names as `package` does
+        shell: bash
+        run: |
+          shopt -s dotglob
+          found="$(cd dist && shasum -a 256 -- *)"
+          diff <(echo "${PACKAGED}") <(echo "${found}")
       - name: Say where they were built, and sign it
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -183,7 +219,7 @@ jobs:
 
   draft:
     name: Draft the release
-    needs: attest
+    needs: [package, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -194,6 +230,15 @@ jobs:
         with:
           name: release
           path: dist
+      - name: Refuse files that are not the packaged ones
+        env:
+          PACKAGED: ${{ needs.package.outputs.files }}
+          LC_ALL: C # sorts the names as `package` does
+        shell: bash
+        run: |
+          shopt -s dotglob
+          found="$(cd dist && shasum -a 256 -- *)"
+          diff <(echo "${PACKAGED}") <(echo "${found}")
       - name: Create the draft
         env:
           GH_REPO: ${{ github.repository }}

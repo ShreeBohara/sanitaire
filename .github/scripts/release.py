@@ -3,7 +3,9 @@
 release.py version              prints the version in Cargo.toml
 release.py set-version 0.1.0    changes every copy of it (`just release-version`)
 release.py check COMMIT [TAG]   says why they may not be released, if they may not
-release.py package FOLDER       adds the installer and the checksums to the archives in FOLDER
+release.py package FOLDER [SUMS]
+                                adds the installer and the checksums to the archives in FOLDER,
+                                if they have the SUMS that release.yml's build jobs put out
 
 release.yml and the justfile run this. docs/releasing.md has the steps; test_release.py tests it.
 """
@@ -96,7 +98,7 @@ def problems(
     return found
 
 
-def package(folder: Path, version: str) -> None:
+def package(folder: Path, version: str, built: dict[str, str] | None = None) -> None:
     """Writes install.sh, which holds each archive's SHA-256, and SHA256SUMS."""
     archives = {f"sanitaire-{target}.tar.gz": target for target in TARGETS}
     present = {file.name for file in folder.iterdir()}
@@ -105,6 +107,9 @@ def package(folder: Path, version: str) -> None:
         extra = ", ".join(sorted(present - set(archives))) or "nothing"
         sys.exit(f"{folder} is not a complete release. Missing: {missing}. Unexpected: {extra}")
     sums = {name: sha256(folder / name) for name in sorted(archives)}
+    for name, digest in sums.items():
+        if built is not None and built.get(archives[name]) != digest:
+            sys.exit(f"{name} is not the archive that its build job made")
     cases = "\n".join(f"    {archives[name]}) echo {digest} ;;" for name, digest in sums.items())
     template = (ROOT / ".github/scripts/install.sh").read_text()
     installer = template.replace("@VERSION@", version).replace("    # @CHECKSUMS@", cases)
@@ -129,8 +134,8 @@ def main(arguments: list[str]) -> int:
             for problem in found:
                 print(f"Not ready: {problem}", file=sys.stderr)
             return 1 if found else 0
-        case ["package", folder]:
-            package(Path(folder), current_version())
+        case ["package", folder, *rest] if len(rest) <= 1:
+            package(Path(folder), current_version(), json.loads(rest[0]) if rest else None)
         case _:
             sys.exit(__doc__)
     return 0

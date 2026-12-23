@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -95,7 +97,9 @@ class Files(unittest.TestCase):
         with tarfile.open(self.dist / f"sanitaire-{target}.tar.gz", "w:gz") as tar:
             tar.add(program, program.name)
 
-    def install(self, system: str = "Linux x86_64", path: str = "") -> tuple[int, str]:
+    def install(
+        self, system: str = "Linux x86_64", path: str = "", version: str = ""
+    ) -> tuple[int, str]:
         """Runs the installer as if on `system`. The program would go to self.folder/home."""
         commands = self.folder / "commands"
         commands.mkdir(exist_ok=True)
@@ -107,7 +111,8 @@ class Files(unittest.TestCase):
         for command in commands.iterdir():
             command.chmod(0o755)
         done = subprocess.run(
-            ["sh", self.dist / "install.sh", "--from", self.dist.as_uri()],
+            ["sh", self.dist / "install.sh", "--from", self.dist.as_uri()]
+            + (["--version", version] if version else []),
             # Only the system's own commands: this machine may have a sanitaire of its own.
             env={
                 "HOME": str(self.folder / "home"),
@@ -204,6 +209,59 @@ class Files(unittest.TestCase):
         (self.dist / gone).unlink()
         with self.assertRaisesRegex(SystemExit, f"Missing: {re.escape(gone)}. Unexpected: nothing"):
             package(self.dist, self.version)
+
+    def test_an_archive_has_to_be_the_one_that_was_built(self) -> None:
+        built = {target: sha256(self.dist / f"sanitaire-{target}.tar.gz") for target in TARGETS}
+        lost = {target: "" for target in TARGETS}
+        for wrong in ({**built, TARGETS[3]: built[TARGETS[0]]}, lost, {}):
+            with self.assertRaisesRegex(SystemExit, "not the archive that its build job made"):
+                package(self.dist, self.version, wrong)
+        package(self.dist, self.version, built)
+
+    def test_later_jobs_refuse_other_files(self) -> None:
+        """Runs the step of release.yml that guards trying, signing and drafting, word for word."""
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        step = r"- name: Refuse files that are not the packaged ones\n(?: {8}.*\n)*? {8}run: \|\n"
+        scripts = re.findall(rf"{step}((?: {{10}}.*\n)+)", workflow)
+        self.assertEqual([len(scripts), len(set(scripts))], [3, 1])
+        for act in ("sh dist/install.sh", "uses: actions/attest@", "gh release create"):
+            job = workflow[: workflow.index(act)].rsplit("\n    steps:\n", 1)[1]
+            self.assertIn("- name: Refuse files that are not the packaged ones", job, act)
+
+        def refuses(packaged: str) -> bool:
+            done = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", textwrap.dedent(scripts[0])],
+                cwd=self.folder,
+                env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "PACKAGED": packaged},
+                capture_output=True,
+                check=False,
+            )
+            return done.returncode != 0
+
+        package(self.dist, self.version)
+        names = sorted(file.name for file in self.dist.iterdir())
+        packaged = "\n".join(f"{sha256(self.dist / name)}  {name}" for name in names)
+        self.assertFalse(refuses(packaged))
+        self.assertTrue(refuses(""))
+        good = self.folder / "good"
+        self.dist.rename(good)
+        for what, change in {
+            "changed": lambda: (self.dist / "install.sh").write_text("changed"),
+            "missing": lambda: (self.dist / "install.sh").unlink(),
+            "extra": lambda: (self.dist / "notes.txt").write_text(""),
+            "hidden": lambda: (self.dist / ".notes").write_text(""),
+            "folder": lambda: shutil.copytree(good, self.dist / "more"),
+            "swapped": lambda: shutil.copy(good / names[-1], self.dist / names[-2]),
+        }.items():
+            with self.subTest(what):
+                shutil.copytree(good, self.dist)
+                self.assertFalse(refuses(packaged))
+                change()
+                self.assertTrue(refuses(packaged))
+                shutil.rmtree(self.dist)
+        self.dist.mkdir()
+        self.assertTrue(refuses(packaged))
+        self.assertTrue(refuses(""))
 
     def test_the_checksums_cover_every_file(self) -> None:
         package(self.dist, self.version)
