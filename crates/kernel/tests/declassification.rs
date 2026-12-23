@@ -6,11 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sanitaire_kernel::{Kernel, value};
+use sanitaire_kernel::{Kernel, token, value};
 use sanitaire_schema::{
-    Argument, BindingRequest, ClockConfig, Confidentiality, EdgeKind, EventBody, GateAction,
-    GateRequest, Grant, Integrity, KernelConfig, Label, NodeId, NodeKind, Seiqr, Sensitivity,
-    SinkProfile, ValueType, Verdict,
+    Argument, BindingRequest, ClockConfig, Confidentiality, EdgeKind, Endorsement, EventBody,
+    GateAction, GateRequest, Grant, Hlc, Integrity, KernelConfig, Label, NodeId, NodeKind, Seiqr,
+    Sensitivity, SinkProfile, ValueType, Verdict,
 };
 use serde_json::{Value, json};
 
@@ -26,6 +26,10 @@ fn node(id: &str) -> NodeId {
 }
 
 fn kernel() -> Kernel {
+    kernel_trusting(Vec::new())
+}
+
+fn kernel_trusting(trusted_kernels: Vec<String>) -> Kernel {
     let mut kernel = Kernel::new(KernelConfig {
         kernel: node("spiffe://example.org/sanitaire/kernel"),
         episode: "declassification".to_owned(),
@@ -35,7 +39,7 @@ fn kernel() -> Kernel {
         },
         key_seed: Some("0d".repeat(32)),
         policies: String::new(),
-        trusted_kernels: Vec::new(),
+        trusted_kernels,
         trust_domains: BTreeMap::new(),
     })
     .unwrap();
@@ -328,6 +332,79 @@ fn a_sink_with_an_unusable_type_is_refused() {
     assert!(error.contains("max_length"), "{error}");
 }
 
+/// A trusted kernel passes a value on and repeats its endorsement. This kernel recorded that
+/// endorsement for this value, sink and argument, so it counts again (§5.3). Nothing else that the
+/// other kernel says about a value does.
+#[test]
+fn an_endorsement_recorded_here_counts_when_a_trusted_kernel_repeats_it() {
+    let at = |wall_ms: u64| Hlc {
+        wall_ms: 1_795_000_000_000 + wall_ms,
+        logical: 0,
+        node: "spiffe://example.org/other/kernel".to_owned(),
+    };
+    let other = token::keypair_from_seed(&[7; 32]).unwrap();
+    let mut kernel = kernel_trusting(vec![other.public().to_bytes_hex()]);
+    let root = token::parse_public_key(&kernel.info().unwrap().token_key).unwrap();
+    let endorsement = Endorsement {
+        id: "release-2.4.1".to_owned(),
+        sink: PUBLISH.to_owned(),
+        validator: "release-review".to_owned(),
+        fields: vec!["version".to_owned()],
+        expires: at(1_000_000),
+    };
+    let reviewed = value::reference(&json!("2.4.1")).unwrap();
+    kernel
+        .endorse(reviewed.clone(), endorsement.clone(), Some(node(ALICE)))
+        .unwrap();
+    let endorsed = Label {
+        endorsements: vec![endorsement.clone()],
+        ..untrusted()
+    };
+    let token = kernel.mint_token(&node(AGENT), &endorsed).unwrap();
+    let repeated = token::append_hop(&token, &[root], &other, &endorsed, &at(1_000)).unwrap();
+
+    let label = kernel.verify_token(&repeated).unwrap().label;
+    assert_eq!(label.endorsements, [endorsement]);
+    let decide = |value: &str, label: &Label| {
+        let mut request = request(PUBLISH, &[]);
+        let argument = Argument {
+            value: Some(value.to_owned()),
+            data: None,
+            label: label.clone(),
+        };
+        request.arguments.insert("version".to_owned(), argument);
+        let ruling = kernel.evaluate(&request).unwrap();
+        (ruling.verdict, ruling.reasons)
+    };
+    let (verdict, reasons) = decide(&reviewed, &label);
+    assert_eq!(verdict, Verdict::Allow, "{reasons:?}");
+    assert!(
+        reasons.contains(&"endorsed:version".to_owned()),
+        "{reasons:?}"
+    );
+
+    // Another value, under the same label.
+    let unseen = value::reference(&json!("6.6.6")).unwrap();
+    // An endorsement that only the other kernel knows.
+    let mut foreign = label.clone();
+    foreign.endorsements[0].id = "release-6.6.6".to_owned();
+    // The endorsement recorded here, claimed for an argument it does not cover.
+    let mut wider = label.clone();
+    wider.endorsements[0].fields.push("tag".to_owned());
+    for (value, label) in [
+        (&unseen, &label),
+        (&reviewed, &foreign),
+        (&reviewed, &wider),
+    ] {
+        let (verdict, reasons) = decide(value, label);
+        assert_eq!(verdict, Verdict::Deny, "{reasons:?}");
+        assert!(
+            reasons.contains(&"untrusted_authority:version".to_owned()),
+            "{reasons:?}"
+        );
+    }
+}
+
 fn grant(action: &str, resource: &str) -> Grant {
     Grant {
         action: action.to_owned(),
@@ -424,6 +501,58 @@ fn a_principal_binds_only_within_its_grants() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("outside every grant"), "{error}");
+}
+
+#[test]
+fn a_long_request_costs_one_search_of_the_bindings() {
+    let mut kernel = kernel();
+    let helper = "spiffe://example.org/agent/helper";
+    kernel
+        .register_node(node(helper), NodeKind::Agent, None, None)
+        .unwrap();
+    // 256 bound arguments, each narrowed to 64 grants: 16,384 bindings, the one for `to` last.
+    let mut bindings = (1..256)
+        .map(|n| bind("tool://*", &format!("a{n}"), &[json!(n)]))
+        .collect::<Vec<_>>();
+    bindings.push(bind("tool://*", "to", &[json!("boss@example.com")]));
+    let (root, _, _) = kernel
+        .mint_delegation(
+            &node(ALICE),
+            &node(AGENT),
+            vec![grant("call_tool", "tool://*")],
+            &bindings,
+            3_600_000,
+            1,
+        )
+        .unwrap();
+    let mut grants = (1..64)
+        .map(|n| grant("call_tool", &format!("tool://a/{n}")))
+        .collect::<Vec<_>>();
+    grants.push(grant("call_tool", SEND));
+    let (_, facts, _) = kernel
+        .delegate(&root, &node(helper), &grants, None, None)
+        .unwrap();
+    assert_eq!(facts.bindings.len(), 256 * 64);
+    kernel
+        .record_edge(&node(FEED), &node(helper), EdgeKind::Reads, untrusted())
+        .unwrap();
+    // One argument with many values, and many arguments: for a sink without a profile, each counts.
+    let mut send = request(SEND, &[("to", json!(vec!["boss@example.com"; 50_000]))]);
+    let names = (0..50_000).map(|n| format!("x{n}")).collect::<Vec<_>>();
+    let arguments = names
+        .iter()
+        .map(|name| (name.as_str(), json!("boss@example.com")))
+        .collect::<Vec<_>>();
+    let mut other = request("tool://a/1", &arguments);
+    for (request, verdict) in [(&mut send, Verdict::Allow), (&mut other, Verdict::Deny)] {
+        request.subject = node(helper);
+        let start = std::time::Instant::now();
+        let answer = kernel.evaluate(request).unwrap();
+        let took = start.elapsed();
+        assert_eq!(answer.verdict, verdict);
+        // What takes time here is hashing the values: about a second in a debug build.
+        assert!(took.as_secs() < 20, "{took:?}");
+    }
 }
 
 #[test]

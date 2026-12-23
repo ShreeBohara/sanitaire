@@ -3,7 +3,7 @@ title: "ADR-0017: Delegate authority as Biscuit chains the verifier combines"
 description: Every delegation edge carries a Biscuit token whose hops kernels co-sign with the delegator's compartment; the verifier, not Datalog, combines the blocks so authority only narrows and exposure cannot be stripped; the chain reads as an RFC 8693 act claim, bound to SPIFFE trust domains, and buys credentials through token exchange.
 ---
 
-**Status:** accepted · 2026-11-20
+**Status:** accepted · 2026-11-20. Amended by ADR-0027: what a token may hold.
 
 ## Context
 The guard records a `delegates` edge when a conversation starts a subagent, and exposure travels

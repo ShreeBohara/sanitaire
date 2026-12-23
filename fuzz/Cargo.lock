@@ -2327,6 +2327,7 @@ dependencies = [
 name = "sanitaire-kernel"
 version = "0.0.0"
 dependencies = [
+ "base64 0.13.1",
  "biscuit-auth",
  "cedar-policy",
  "ed25519-dalek",

@@ -1,6 +1,9 @@
 //! The kernel: state, operations, and the JSON API every binding exposes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::LazyCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use ed25519_dalek::SigningKey;
 use sanitaire_schema::{
@@ -920,6 +923,9 @@ impl Kernel {
             Some(names) => names.iter().collect(),
             None => request.arguments.keys().collect(),
         };
+        // Looked up at most once: a request may hold far more arguments than there are bindings.
+        let bound =
+            LazyCell::new(|| self.bound(&request.subject, request.action, &request.resource, now));
         let mut authority = Standing::Trusted;
         let mut untrusted_names = Vec::new();
         let mut endorsed_names = Vec::new();
@@ -942,14 +948,10 @@ impl Kernel {
             if standing == Standing::Untrusted
                 && let Some(reference) = reference
             {
-                let how = if self.bound(
-                    &request.subject,
-                    request.action,
-                    &request.resource,
-                    name,
-                    (&reference, argument.data.as_ref()),
-                    now,
-                ) {
+                let how = if bound
+                    .get(name.as_str())
+                    .is_some_and(|values| binds(values, &reference, argument.data.as_ref()))
+                {
                     Some(Acceptance::Bound)
                 } else {
                     profile
@@ -1937,43 +1939,28 @@ impl Kernel {
         Ok(events)
     }
 
-    /// Whether `subject`'s principal bound `argument` of `action` on `resource` to its value,
-    /// through a delegation still in force at `now` (§5.5): the value itself (by `reference`), or,
-    /// for a non-empty array, every element of it (a list of recipients each the principal named).
+    /// What `subject`'s principal bound each argument of `action` on `resource` to, through a
+    /// delegation still in force at `now` (§5.5): the references of the values.
     fn bound(
         &self,
         subject: &NodeId,
         action: GateAction,
         resource: &NodeId,
-        argument: &str,
-        (reference, data): (&str, Option<&serde_json::Value>),
         now: &Hlc,
-    ) -> bool {
-        self.authority.get(subject).is_some_and(|authority| {
-            let binds = |reference: &str| {
-                delegation::binds(
-                    &authority.bindings,
-                    action_name(action),
-                    &resource.0,
-                    argument,
-                    reference,
-                )
-            };
-            now.wall_ms <= authority.expires_ms
-                && !authority
-                    .revocation_ids
-                    .iter()
-                    .any(|id| self.revoked_delegations.contains(id))
-                && (binds(reference)
-                    || data
-                        .and_then(serde_json::Value::as_array)
-                        .filter(|items| !items.is_empty())
-                        .is_some_and(|items| {
-                            items.iter().all(|item| {
-                                value::reference(item).is_some_and(|element| binds(&element))
-                            })
-                        }))
-        })
+    ) -> BTreeMap<&str, BTreeSet<&str>> {
+        self.authority
+            .get(subject)
+            .filter(|authority| {
+                now.wall_ms <= authority.expires_ms
+                    && !authority
+                        .revocation_ids
+                        .iter()
+                        .any(|id| self.revoked_delegations.contains(id))
+            })
+            .map(|authority| {
+                delegation::bound(&authority.bindings, action_name(action), &resource.0)
+            })
+            .unwrap_or_default()
     }
 
     /// Whether `action` on `resource` is within the authority delegated to `subject` at `now`
@@ -2026,6 +2013,20 @@ fn reference(name: &str, argument: &Argument) -> Result<Option<String>, KernelEr
         )));
     }
     Ok(derived)
+}
+
+/// Whether the bound `values` include an argument's value (by `reference`) or, for a non-empty
+/// array, every element of it: a list of recipients each the principal named.
+fn binds(values: &BTreeSet<&str>, reference: &str, data: Option<&serde_json::Value>) -> bool {
+    values.contains(reference)
+        || data
+            .and_then(serde_json::Value::as_array)
+            .filter(|items| !items.is_empty())
+            .is_some_and(|items| {
+                items.iter().all(|item| {
+                    value::reference(item).is_some_and(|element| values.contains(element.as_str()))
+                })
+            })
 }
 
 fn sink_type(kind: NodeKind) -> Option<SinkType> {
