@@ -1,10 +1,14 @@
 # Continuous integration for the Sanitaire monorepo.
 #
 # What runs where: Rust, Python and TypeScript are tested on Linux, macOS and Windows, everything
-# else on Linux. A pull request leaves out Python and TypeScript on a Mac, so it waits for one Mac
-# instead of three: GitHub is short of them, and a job can wait an hour or never get one. Rust keeps
-# its Mac, because only the Rust code differs by system. On `main` and in runs started by hand
-# nothing is left out, and `CI OK` fails if one of those two jobs is missing.
+# else on Linux. GitHub is short of the newer Macs: a job can wait an hour for one, or never get it.
+# So for a pull request this asks for none of them. It tests Rust on an Intel Mac, which comes much
+# faster, and leaves out Python and TypeScript on a Mac, because only the Rust code differs by
+# system. On `main` and in runs started by hand, all three run on a newer Mac, as most people have.
+# `CI OK` fails if one of these jobs is missing.
+#
+# GitHub will end this Intel Mac on 29 November 2027:
+# https://github.com/actions/runner-images/issues/15456. Its successor is `macos-26-intel`.
 #
 # Hardening: every action is pinned to a full commit SHA (Dependabot bumps the SHA and the
 # trailing version comment together), the default token is read-only (`permissions: {}` here,
@@ -42,7 +46,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
     defaults:
       run:
         shell: bash
