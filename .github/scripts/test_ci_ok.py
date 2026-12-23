@@ -5,27 +5,49 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import unittest
 from pathlib import Path
 
-from ci_ok import DEPENDABOT, MACS, SELF, Skip, macs_for, problems
+from ci_ok import (
+    DEPENDABOT,
+    IN_PULL_REQUESTS,
+    MAC,
+    ON_MAIN,
+    SELF,
+    MacWork,
+    Skip,
+    mac_work,
+    problems,
+)
 
+HERE = Path(__file__).parent
 # The jobs API's answer for the first attempt of run 51121767756, without the fields the rule does
-# not read. Two macOS jobs never got a machine, and the rule of the time passed.
-NEVER_RAN = json.loads((Path(__file__).parent / "testdata" / "jobs_never_ran.json").read_text())
+# not read. Two macOS jobs never got a machine, and the rule of the time passed. Back then, each
+# language had a Mac of its own.
+NEVER_RAN = json.loads((HERE / "testdata" / "jobs_never_ran.json").read_text())
 NEEDS = {"rust": {"result": "success"}, "docs": {"result": "success"}}
-INTEL = "Rust (macos-26-intel)"
+
+
+def mac(work: MacWork = ON_MAIN, **changes: object) -> dict:
+    """The job on a Mac when it has done all of `work`, except for what `changes` says."""
+    steps = [{"name": part, "conclusion": "success"} for part in work.parts]
+    job = {"name": MAC, "status": "completed", "conclusion": "success"}
+    return {**job, "labels": [work.machine], "steps": steps, **changes}
 
 
 def jobs_with(**docs: object) -> list[dict]:
-    """That run with every job a success, except for what `docs` changes in its docs job."""
-    jobs = copy.deepcopy(NEVER_RAN)
+    """A run of `main` with every job a success, except for what `docs` changes in its docs job."""
+    jobs = [copy.deepcopy(job) for job in NEVER_RAN if "macos" not in job["name"]]
     for job in jobs:
-        job["conclusion"] = "success"
-        job["steps"] = job["steps"] or [{"name": "Set up job", "conclusion": "success"}]
         if job["name"] == "Docs build":
             job.update(docs)
-    return jobs
+    return [*jobs, mac()]
+
+
+def with_mac(*macs: dict) -> list[dict]:
+    """The same run with these jobs on a Mac."""
+    return [*(job for job in jobs_with() if job["name"] != MAC), *macs]
 
 
 class CiOk(unittest.TestCase):
@@ -33,7 +55,8 @@ class CiOk(unittest.TestCase):
         self.assertEqual(problems(NEEDS, jobs_with()), [])
 
     def test_jobs_that_never_ran_fail_even_if_needs_calls_them_a_success(self) -> None:
-        names = [problem.split(": never ran")[0] for problem in problems(NEEDS, NEVER_RAN)]
+        found = problems(NEEDS, [*NEVER_RAN, mac()])
+        names = [problem.split(": never ran")[0] for problem in found]
         self.assertEqual(names, ["Python (macos-latest)", "Rust (macos-latest)"])
 
     def test_only_success_in_needs_passes(self) -> None:
@@ -66,33 +89,78 @@ class CiOk(unittest.TestCase):
         self.assertEqual(len(problems({}, jobs_with())), 1)
         self.assertIn("nothing was checked", problems(NEEDS, [])[0])
 
-    def test_every_event_has_its_own_macs(self) -> None:
-        def missing(jobs: list[dict], event: str, author: str = "me", actor: str = "me") -> list:
-            macs = macs_for(event, {"pull_request": {"user": {"login": author}}}, actor)
-            return [found.split(": missing")[0] for found in problems(NEEDS, jobs, macs=macs)]
+    def test_every_event_has_its_own_work_for_the_mac(self) -> None:
+        def work(event: str, author: str = "me", actor: str = "me") -> MacWork | None:
+            return mac_work(event, {"pull_request": {"user": {"login": author}}}, actor)
 
-        others = [job for job in jobs_with() if job["name"] not in MACS]
-        with_intel = [*others, {**others[0], "name": INTEL}]
-        self.assertEqual(missing(with_intel, "pull_request"), [])
-        self.assertEqual(missing(others, "pull_request"), [INTEL])
+        self.assertEqual(work("pull_request"), IN_PULL_REQUESTS)
+        # These two have no pull request in their event.
         for event in ("push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assertEqual(missing(jobs_with(), event), [])
-                # The Mac of a pull request does not stand in for the others.
-                self.assertEqual(missing(with_intel, event), list(MACS))
+            self.assertEqual(mac_work(event, {"ref": "refs/heads/main"}, "me"), ON_MAIN)
         # Only what Dependabot itself pushed to its own pull request needs no Mac.
-        self.assertEqual(missing(others, "pull_request", DEPENDABOT, DEPENDABOT), [])
-        self.assertEqual(missing(others, "pull_request", DEPENDABOT, "me"), [INTEL])
-        self.assertEqual(missing(others, "pull_request", "me", DEPENDABOT), [INTEL])
-        self.assertEqual(missing(others, "push", DEPENDABOT, DEPENDABOT), list(MACS))
+        self.assertIsNone(work("pull_request", DEPENDABOT, DEPENDABOT))
+        self.assertEqual(work("pull_request", DEPENDABOT, "me"), IN_PULL_REQUESTS)
+        self.assertEqual(work("pull_request", "me", DEPENDABOT), IN_PULL_REQUESTS)
+        self.assertEqual(work("push", DEPENDABOT, DEPENDABOT), ON_MAIN)
 
-    def test_a_mac_that_dependabot_did_start_still_has_to_pass(self) -> None:
-        others = [job for job in jobs_with() if job["name"] not in MACS]
-        failed = [*others, {**others[0], "name": INTEL, "conclusion": "failure"}]
-        self.assertEqual(problems(NEEDS, failed, macs=()), [f"{INTEL}: ended as 'failure'"])
+    def test_a_run_needs_its_mac(self) -> None:
+        for work in (ON_MAIN, IN_PULL_REQUESTS):
+            for jobs, problem in (
+                (with_mac(), "missing"),
+                (with_mac(mac(work, conclusion="cancelled", steps=[])), "never ran"),
+                (with_mac(mac(work, conclusion="skipped", steps=[])), "was skipped"),
+                (with_mac(mac(work, conclusion="failure")), "ended as 'failure'"),
+            ):
+                with self.subTest(machine=work.machine, problem=problem):
+                    found = problems(NEEDS, jobs, work=work)
+                    self.assertEqual(len(found), 1)
+                    self.assertTrue(found[0].startswith(f"{MAC}: {problem}"), found[0])
+            self.assertEqual(problems(NEEDS, with_mac(mac(work)), work=work), [])
 
-    def test_a_push_has_no_pull_request_in_its_event(self) -> None:
-        self.assertEqual(macs_for("push", {"ref": "refs/heads/main"}, "me"), MACS)
+    def test_a_part_that_was_skipped_was_not_tested(self) -> None:
+        for part in ON_MAIN.parts:
+            steps = [
+                {**step, "conclusion": "skipped" if step["name"] == part else "success"}
+                for step in mac()["steps"]
+            ]
+            with self.subTest(part=part):
+                found = problems(NEEDS, with_mac(mac(steps=steps)))
+                self.assertEqual(found, [f"{MAC}: {part} was not tested"])
+
+    def test_the_mac_of_a_pull_request_is_not_enough_for_main(self) -> None:
+        self.assertEqual(
+            problems(NEEDS, with_mac(mac(IN_PULL_REQUESTS))),
+            [
+                f"{MAC}: Python was not tested",
+                f"{MAC}: TypeScript was not tested",
+                f"{MAC}: ran on macos-26-intel, not on macos-latest",
+            ],
+        )
+
+    def test_only_dependabot_may_skip_the_mac(self) -> None:
+        needs = {**NEEDS, "mac": {"result": "skipped"}}
+        skipped = with_mac(mac(conclusion="skipped", steps=[]))
+        self.assertEqual(problems(needs, skipped, work=None), [])
+        self.assertEqual(len(problems(needs, skipped, work=IN_PULL_REQUESTS)), 2)
+        # If it did start, it has to pass.
+        failed = with_mac(mac(IN_PULL_REQUESTS, conclusion="failure"))
+        self.assertEqual(problems(NEEDS, failed, work=None), [f"{MAC}: ended as 'failure'"])
+
+    def test_ci_yml_starts_one_mac_with_these_parts(self) -> None:
+        workflow = (HERE.parent / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        code = re.sub(r"^ *#.*\n", "", workflow, flags=re.MULTILINE)
+        before, job, after = re.split(r"^  mac:\n((?:    .*\n|\n)+)", code, flags=re.MULTILINE)
+        self.assertNotIn("macos", before + after)
+        pull_request = "github.event_name == 'pull_request'"
+        machines = f"{pull_request} && '{IN_PULL_REQUESTS.machine}' || '{ON_MAIN.machine}'"
+        self.assertIn(f"    runs-on: ${{{{ {machines} }}}}\n", job)
+        _, *steps = job.split("\n      - name: ")
+        names = [step.split("\n")[0] for step in steps]
+        self.assertEqual([name for name in names if name in ON_MAIN.parts], list(ON_MAIN.parts))
+        # What comes after Rust runs even if something failed, and never for a pull request.
+        condition = "if: ${{ !cancelled() && github.event_name != 'pull_request' }}"
+        later = steps[names.index("Rust") + 1 :]
+        self.assertEqual([step for step in later if condition not in step], [])
 
     def test_a_job_may_be_skipped_only_by_name(self) -> None:
         may_skip = (Skip("docs", "Docs build", "an example"),)

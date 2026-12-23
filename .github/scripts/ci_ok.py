@@ -21,6 +21,8 @@ from typing import NamedTuple
 
 # This job's own name on GitHub: the only one that may still be running.
 SELF = "CI OK"
+# The only job on a Mac.
+MAC = "Mac"
 
 
 class Skip(NamedTuple):
@@ -31,36 +33,63 @@ class Skip(NamedTuple):
     reason: str
 
 
+class MacWork(NamedTuple):
+    """What an event needs from the job on a Mac. The comment at the top of ci.yml says why."""
+
+    machine: str
+    parts: tuple[str, ...]  # the names of the steps that have to succeed
+
+
 # A skipped job checked nothing, so add one only if its reason says what covers it instead.
 MAY_SKIP: tuple[Skip, ...] = ()
+# This one only for what Dependabot itself pushes to its own pull requests.
+NO_MAC = Skip("mac", MAC, "`main` tests on a Mac what Dependabot changed, after the merge")
 
-# The jobs on a Mac. The comment at the top of ci.yml says which event starts which. GitHub does not
-# list a job that a matrix leaves out, so without this nobody would notice if one were missing.
-MACS = ("Python (macos-latest)", "Rust (macos-latest)", "TypeScript (macos-latest)")
-MACS_IN_PULL_REQUESTS = ("Rust (macos-26-intel)",)
+ON_MAIN = MacWork("macos-latest", ("Rust", "Python", "TypeScript"))
+IN_PULL_REQUESTS = MacWork("macos-26-intel", ("Rust",))
 DEPENDABOT = "dependabot[bot]"
 
 
-def macs_for(event: str, payload: dict, actor: str) -> tuple[str, ...]:
-    """The jobs on a Mac that this event has to start. `actor` is who pushed."""
+def mac_work(event: str, payload: dict, actor: str) -> MacWork | None:
+    """What this event has to run on a Mac, or None. `actor` is who pushed."""
     if event != "pull_request":
-        return MACS
+        return ON_MAIN
     if payload["pull_request"]["user"]["login"] == actor == DEPENDABOT:
-        return ()
-    return MACS_IN_PULL_REQUESTS
+        return None
+    return IN_PULL_REQUESTS
+
+
+def left_out(jobs: list[dict], work: MacWork) -> list[str]:
+    """What was not tested on a Mac, although no job failed.
+
+    GitHub does not miss a job that ci.yml no longer starts, and it calls a job a success even if
+    some of its steps were skipped. So this looks at the machine and at every part.
+    """
+    job = next((job for job in jobs if job["name"] == MAC), None)
+    if job is None:
+        return [f"{MAC}: missing. ci.yml has to start it for this event"]
+    if job["conclusion"] != "success":
+        return []  # `problems` has a line for it already
+    done = {step["name"] for step in job["steps"] if step["conclusion"] == "success"}
+    found = [f"{MAC}: {part} was not tested" for part in work.parts if part not in done]
+    if work.machine not in job["labels"]:
+        found.append(f"{MAC}: ran on {', '.join(job['labels'])}, not on {work.machine}")
+    return found
 
 
 def problems(
     needs: dict,
     jobs: list[dict],
     may_skip: tuple[Skip, ...] = MAY_SKIP,
-    macs: tuple[str, ...] = MACS,
+    work: MacWork | None = ON_MAIN,
 ) -> list[str]:
-    """Why this run is not a success, a line for each job. Empty if every job ran and succeeded."""
+    """Why this run is not a success, line by line. Empty if every job ran and succeeded."""
     others = sorted((job for job in jobs if job["name"] != SELF), key=lambda job: job["name"])
     found = [] if needs and others else ["no jobs are listed, so nothing was checked"]
-    missing = set(macs) - {job["name"] for job in others}
-    found += [f"{name}: missing. ci.yml has to start it for this event" for name in sorted(missing)]
+    if work:
+        found += left_out(others, work)
+    else:
+        may_skip = (*may_skip, NO_MAC)
     for job_id, need in sorted(needs.items()):
         result = need["result"]
         if result == "skipped" and any(skip.job == job_id for skip in may_skip):
@@ -105,7 +134,9 @@ def finished_jobs() -> list[dict]:
     for pause in (5, 10, 20):
         try:
             jobs = fetch_jobs()
-            if all(job["status"] == "completed" for job in jobs if job["name"] != SELF):
+            others = [job for job in jobs if job["name"] != SELF]
+            steps = [step for job in others for step in job["steps"]]
+            if all(each["status"] == "completed" for each in (*others, *steps)):
                 return jobs
         except OSError as error:
             print(f"could not list the jobs, trying again: {error}")
@@ -117,14 +148,14 @@ def main() -> int:
     env = os.environ
     needs = json.loads(env["NEEDS"])
     payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    macs = macs_for(env["GITHUB_EVENT_NAME"], payload, env["GITHUB_ACTOR"])
+    work = mac_work(env["GITHUB_EVENT_NAME"], payload, env["GITHUB_ACTOR"])
     jobs = finished_jobs()
     print("needs:", json.dumps({job_id: need["result"] for job_id, need in needs.items()}))
     for job in sorted(jobs, key=lambda job: job["name"]):
         state = job["conclusion"] or job["status"]
         print(f"{state:>12} {len(job['steps']):>3} steps  {job['name']}")
-    print("on a Mac:", ", ".join(macs) or "nothing, because this is Dependabot's pull request")
-    found = problems(needs, jobs, macs=macs)
+    print("on a Mac:", ", ".join(work.parts) if work else f"nothing, because {NO_MAC.reason}")
+    found = problems(needs, jobs, work=work)
     for problem in found:
         print(f"::error::{problem}")
     return 1 if found else 0

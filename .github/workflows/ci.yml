@@ -2,7 +2,7 @@
 #
 # What runs where: Rust, Python and TypeScript are tested on Linux, macOS and Windows, everything
 # else on Linux. GitHub is short of Macs with Apple silicon: a job can wait an hour for one, or
-# never get it.
+# never get it. So a run asks for one Mac at most, and the job `mac` does all the work there.
 #
 # - `main` tests all three on Apple silicon, because that is what we ship. So does a run started by
 #   hand.
@@ -11,7 +11,7 @@
 # - Dependabot's pull requests use no Mac, because several come at once. `main` tests them after the
 #   merge. If somebody else pushes to one, it is tested like any other.
 #
-# `CI OK` knows these rules, and fails if a Mac is missing.
+# `CI OK` knows these rules, and fails if the Mac is missing or left something out.
 #
 # GitHub has two Intel Macs, both free for public repositories, and one comes as fast as the other.
 # This is the newer one, because it lasts longer: GitHub expects to keep `macos-26-intel` until
@@ -54,14 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
-        exclude: # no Mac for Dependabot, as explained at the top
-          - os: >-
-              ${{ github.event.pull_request.user.login == 'dependabot[bot]'
-              && github.actor == 'dependabot[bot]' && 'macos-26-intel' || 'none' }}
+        os: [ubuntu-latest, windows-latest]
     defaults:
       run:
         shell: bash
@@ -102,9 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        exclude: # no Mac for pull requests, as explained at the top
-          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
+        os: [ubuntu-latest, windows-latest]
     defaults:
       run:
         shell: bash
@@ -177,9 +168,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        exclude: # no Mac for pull requests, as explained at the top
-          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
+        os: [ubuntu-latest, windows-latest]
     defaults:
       run:
         shell: bash
@@ -209,6 +198,61 @@ jobs:
         run: pnpm -r run typecheck
       - name: Test
         run: pnpm -r run test
+
+  # The only Mac, as explained at the top. Each part does what the job of the same name does on
+  # Windows, but without ruff, which finds the same on every system. If a part fails, the next ones
+  # still run. ci_ok.py looks for the parts by name.
+  mac:
+    name: Mac
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]'
+      || github.actor != 'dependabot[bot]'
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+    timeout-minutes: 45 # Rust alone took up to 23 on an Intel Mac
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Rust
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked --no-fail-fast
+      - name: Set up uv
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+      - name: Python
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: |
+          uv sync --locked
+          uv run pytest
+      - name: Set up pnpm (version from package.json "packageManager")
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Set up Node.js
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: TypeScript
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm -r run typecheck
+          pnpm -r run test
 
   codegen:
     name: Codegen drift
@@ -407,12 +451,12 @@ jobs:
 
   # Single status to require in branch protection instead of every matrix leg. A job that never got
   # a machine is neither a `failure` nor `cancelled` in `needs`, so the rule asks the jobs API too.
-  # It is in .github/scripts/ci_ok.py, with the jobs that may be skipped (none) and why.
+  # It is in .github/scripts/ci_ok.py, with the jobs that may be skipped and why.
   ci-ok:
     name: CI OK
     if: always()
     needs:
-      [rust, python, contextforge, typescript, codegen, tla, docs, actions-lint, scan, openbao]
+      [rust, python, contextforge, typescript, mac, codegen, tla, docs, actions-lint, scan, openbao]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
