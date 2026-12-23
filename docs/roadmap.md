@@ -69,10 +69,11 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP.
   The scripted damaging steps take effect without the guard and are refused or held with it, judged
   from the mock services' state; they run nightly ([incident replays](/docs/replays))
-- [x] Evaluation harness v0: AgentDojo with Sanitaire as the defense against an agent that obeys
+- [x] Evaluation harness v0: AgentDojo with Sanitaire as the defense against a script that obeys
   every injection (attack success 99.5% → 3.3–7.7% and utility 100% → 47–68%, depending on the
-  configuration; 8.2% and 100% with a simulated person who approves), a bring-your-own-key runner for real models with replayable cassettes, and a nightly
-  regression run that calls no model ([evaluation](/docs/eval))
+  configuration; 8.2% and 100% with a simulated person who approves), a bring-your-own-key runner
+  for real models with replayable cassettes, and a nightly regression run that calls no model
+  ([evaluation](/docs/eval))
 - [ ] Real-model AgentDojo runs on one open-weight and one API model (need a key and a budget)
 - [ ] One-command install through Homebrew, cargo, npm and pip
 

@@ -16,8 +16,11 @@ and Java 11+.
 
 ```bash
 just setup
-just ci      # lint, tests in three languages, codegen drift check, TLA+ model check and witnesses
+just ci
 ```
+
+`just ci` runs the linters, the tests in three languages, the codegen drift check, the TLA+ model
+check and its witnesses, the scan and the docs build.
 
 ## Ground rules
 

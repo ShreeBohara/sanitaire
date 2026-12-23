@@ -14,7 +14,7 @@ Containment across many agents, and recovery, are planned but not built yet.
 
 **Status: pre-alpha, Phases 3 and 4 of 10 (coding agents and CI; the authority plane).** The semantics, TLA+ model and threat
 model came first so the design could be reviewed before code; the Rust kernel and its Python and
-Node bindings now implement them.
+Node bindings implement what is built so far.
 
 ## Start here
 
