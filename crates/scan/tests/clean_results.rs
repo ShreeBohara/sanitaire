@@ -1615,6 +1615,8 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\necho ok && ${X:-true}",
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nfor Y in \"$X\"; do\nbash -c \"$Y\"\ndone",
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nset -- \"$X\"\nbash -c \"$1\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nset -- \"${X}x\"\nbash -c \"$1\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\n[ -n \"$X\" ] && export X\n./go.sh",
         // Without quotes the shell itself runs it.
         "cat > reply.md <<END\nRun `claude -p fix`.\nEND",
     ]
