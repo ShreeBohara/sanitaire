@@ -1,6 +1,6 @@
 ---
 title: The authority plane
-description: The broker issues short-lived credentials only to clean agents, the MCP launcher hands them to servers below the model, and a fenced agent's credentials are revoked. The receipt says which were proven dead, which only expired and which are still open.
+description: The broker issues short-lived credentials only to clean agents, the MCP launcher hands them to servers below the model, and a fenced agent's high-sensitivity credentials are revoked. A receipt says which were proven dead, which only expired and which could not be revoked.
 ---
 
 The guard (Phase 3) keeps credentials away from a session once it has read untrusted content.
@@ -21,9 +21,10 @@ issues, and can therefore take back:
   hops narrow it and record what each delegator had read. Every credential carries its holder's
   chain as an RFC 8693 `act` claim.
 
-In short: Sanitaire revokes every credential it issued to the agent and checks each one. The receipt
-says which were proven dead, which only expired and which are still open. For credentials it did not
-issue, it tells you what to rotate.
+In short: Sanitaire revokes the high-sensitivity credentials it issued to the agent and checks each
+one. Once none of an incident's is open any more, a receipt says which were proven dead, which only
+expired and which could not be revoked. Until then, `sanitaire broker status` shows what is open. For
+credentials it did not issue, Sanitaire tells you what to rotate.
 
 This page grows with Phase 4. It covers the broker, with OpenBao and GitHub App backends, the
 [MCP launcher](#mcp-servers) that gives servers their credentials, and
@@ -38,7 +39,9 @@ and [ADR-0024](/docs/adr/0024-say-only-what-was-proven-about-a-revocation-and-fi
 
 The broker reads `~/.sanitaire/broker.toml` (or `$SANITAIRE_HOME/broker.toml`). The file sits in
 the guard's state directory, which agents may not read or write, so an agent cannot add a
-credential, widen one or point the broker elsewhere.
+credential, widen one or point the broker elsewhere. Paths of files start with `/` or `~/`, and an
+address is a server and a path at most. An error about the file names the line or the setting, never
+the value, as somebody may have pasted a token there.
 
 ```toml
 [backends.bao]
@@ -236,13 +239,28 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 ### Who finishes what is left open
 
 Nothing runs in the background. What a call could not finish within its budget is retried by:
-- **any later hook call of any session on the machine.** A session's own work comes first. If it has
-  none, a call spends at most about a second on what other sessions left open, and says how it came
-  out. A session whose files another process is using right now is left for a later call. This is
-  how a session that has ended still gets its credentials revoked;
+- **any later hook call of any session on the machine.** A session's own work comes first, with
+  the whole budget. Only if the session is clean, and nothing is due but credentials the launcher
+  replaced, does a call spend at most about a second on it. If it has none, a call spends as long on
+  what other sessions left open, and says how it came out. A session whose files another process is
+  using right now is left for a later call. This is how a session that has ended still gets its
+  credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
-If neither runs, nobody retries, and the credential works until it expires.
+If neither runs, nobody retries, and the credential works until it expires. One proof takes two
+answers, to the revocation and to the probe. So a server that needs more than about half a second for
+each is only waited for by `broker verify`, and by the session's own hooks if a fence or a person asked
+for the revocation. The launcher does not
+get that far either: Claude Code gives it half a second as it leaves.
+
+If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
+What was requested before that is still revoked and probed. `broker revoke` still works too, also on
+what was derived from the grant: the broker keeps the request in its own record. The outcome is then
+in that record, which `broker status` shows, and `broker verify` goes by that. If the file comes back,
+`broker verify` adds the outcome of every request the log has. A request may have been lost with the
+file, so `broker verify --session` also names each credential that may still work without a recorded
+request, and exits 1. If the log cannot take a request for another reason, such as a damaged file, the
+credential is revoked all the same. The command then says so and exits 1.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
@@ -317,15 +335,19 @@ The launcher starts the real server as its child and relays MCP between them:
   Claude Code moves on to a new session after `/clear`, the next call does three things. It revokes
   what the server still holds, issues credentials for the session now running, and restarts the
   server with them, replaying the MCP handshake. A credential an operator revoked while the session
-  stayed clean is not reissued.
+  stayed clean is not reissued. If that happens while it is being replaced, its replacement is
+  revoked too. If the server was given several credentials, the others are also revoked, as its calls
+  are refused from then on.
 - **It renews credentials before they expire.** Renewing is issuing: the session's gate is asked
   again, and the server is restarted with the new credential. This happens when a call arrives with
   less than five minutes left, or a quarter of the credential's life, and no other call is running.
   In the last minute, new calls wait for the running ones, which get until just before the expiry.
   One cut off then is told that it may or may not have completed: check before repeating it. While
   it waits, your answers to the server's questions and your cancellations still go to the old
-  server. A call you cancel while it is held back is dropped: no server sees it. The restart takes
-  back the questions left open, so that no answer reaches a server that did not ask. The old
+  server. A call you cancel while it is held back is dropped: no server sees it. Every other call
+  held back gets an answer, also if the server dies meanwhile or does not start again. The old server
+  gets up to three seconds to end, and what it still answers in that time is passed on. The restart
+  takes back the questions left open, so that no answer reaches a server that did not ask. The old
   credential is revoked right after the restart, without a receipt. That holds up the next call for
   at most about a second; a later hook call finishes the rest. If the old credential's record cannot
   be read just then, the launcher tries again when it leaves. If no fresh credential is issued, the
@@ -433,11 +455,12 @@ Each **incident** gets its own receipt: one fence, or one request by an operator
 revocation of the incident has ended, the broker signs a checkpoint over the session's log and writes
 `~/.sanitaire/broker/receipts/<session>-<seq>.json`. The receipt holds the whole log up to that
 checkpoint and a `Receipt` naming the incident and the probes. The broker then signs the receipt
-itself with the same key. To check one:
+itself with the same key. To check one, print the key and its id on the machine that wrote it. Then
+verify the receipt on any machine, with the key's 64 hex digits as `KEY`:
 
 ```bash
-sanitaire guard key                                  # on the machine that wrote it: the key and its id
-sanitaire broker receipt verify receipt.json --key <the key's 64 hex digits>
+sanitaire guard key
+sanitaire broker receipt verify receipt.json --key KEY
 ```
 
 `--key` is required, and only the whole key counts. Without a pin, anyone could re-sign a doctored

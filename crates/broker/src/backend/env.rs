@@ -41,7 +41,13 @@ impl Backend for Env {
             .as_deref()
             .ok_or_else(|| "no variable configured".to_owned())?;
         let secret = std::env::var(variable)
-            .map_err(|_| format!("{variable} is not set in the broker's environment"))?;
+            // Its name is not shown: somebody may have written the secret itself there.
+            .map_err(|_| {
+                format!(
+                    "what `variable` in {} names is not set in the broker's environment",
+                    crate::config::FILE
+                )
+            })?;
         Ok(Minted {
             secret: Zeroizing::new(secret),
             handle: json!({ "variable": variable }),
@@ -66,5 +72,30 @@ impl Backend for Env {
             probe: "none".to_owned(),
             observed: "a static secret cannot be probed".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::config::Config;
+
+    /// Somebody may have written the secret itself there.
+    #[test]
+    fn a_variable_that_is_not_set_is_not_shown() {
+        let text = "[backends.dev]\nkind = \"env\"\n[credentials.old]\nbackend = \"dev\"\nvariable = \"ghs_FAKE0000000000pasted\"\n";
+        let config = Config::parse(text, None).unwrap();
+        let scope = Scope {
+            grant: "g-1",
+            credential: &config.credentials["old"],
+            ttl_secs: 60,
+            parent: None,
+            on_behalf: None,
+        };
+        let error = Env.mint(&scope, 0).err().unwrap();
+        assert!(!error.contains("pasted"), "{error}");
+        assert!(error.contains("variable"), "{error}");
     }
 }

@@ -161,14 +161,11 @@ impl Backend for OpenBao {
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            if let Some(extra) = policies
+            if policies
                 .iter()
-                .find(|policy| !allowed.contains(&policy.as_str()))
+                .any(|policy| !allowed.contains(&policy.as_str()))
             {
-                return Err(format!(
-                    "policy {extra} is not one of the parent's ({})",
-                    allowed.join(", ")
-                ));
+                return Err("its policies are not all among the parent's".to_owned());
             }
         }
         let ttl = format!("{}s", scope.ttl_secs);

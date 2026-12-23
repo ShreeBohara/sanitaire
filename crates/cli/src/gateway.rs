@@ -87,7 +87,8 @@ pub(crate) fn run(command: GatewayCommand) -> Result<()> {
                         .id
                 }
             };
-            let ttl = sanitaire_broker::config::parse_duration(&ttl).map_err(anyhow::Error::msg)?;
+            let ttl = sanitaire_broker::config::parse_duration(&ttl)
+                .map_err(|why| anyhow::anyhow!("--ttl {why}"))?;
             let issuer =
                 DevIssuer::open(&env.state, parsed.trust_domain).map_err(anyhow::Error::msg)?;
             let now = env.now_ms / 1000;

@@ -39,7 +39,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] Python binding passing the conformance vectors
 - [x] Node binding passing the conformance vectors
 - [ ] WebAssembly build (blocked on `biscuit-auth` 7 for WASI; see the [kernel guide](/docs/kernel))
-- [ ] Invariants checked over one million generated cases in CI (`just proptest-deep`, weekly)
+- [ ] Invariants checked over one million generated cases (`just proptest-deep`, started by hand)
 - [ ] Pre-release wheels and npm packages published (needs the package names reserved)
 - [ ] Kani harness on the gate (stretch)
 

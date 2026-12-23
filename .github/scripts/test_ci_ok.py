@@ -8,12 +8,13 @@ import json
 import unittest
 from pathlib import Path
 
-from ci_ok import NOT_IN_PULL_REQUESTS, SELF, Skip, problems
+from ci_ok import DEPENDABOT, MACS, SELF, Skip, macs_for, problems
 
 # The jobs API's answer for the first attempt of run 51121767756, without the fields the rule does
 # not read. Two macOS jobs never got a machine, and the rule of the time passed.
 NEVER_RAN = json.loads((Path(__file__).parent / "testdata" / "jobs_never_ran.json").read_text())
 NEEDS = {"rust": {"result": "success"}, "docs": {"result": "success"}}
+INTEL = "Rust (macos-26-intel)"
 
 
 def jobs_with(**docs: object) -> list[dict]:
@@ -65,14 +66,33 @@ class CiOk(unittest.TestCase):
         self.assertEqual(len(problems({}, jobs_with())), 1)
         self.assertIn("nothing was checked", problems(NEEDS, [])[0])
 
-    def test_only_pull_requests_leave_out_jobs(self) -> None:
-        jobs = [job for job in jobs_with() if job["name"] not in NOT_IN_PULL_REQUESTS]
-        self.assertEqual(problems(NEEDS, jobs, event="pull_request"), [])
+    def test_every_event_has_its_own_macs(self) -> None:
+        def missing(jobs: list[dict], event: str, author: str = "me", actor: str = "me") -> list:
+            macs = macs_for(event, {"pull_request": {"user": {"login": author}}}, actor)
+            return [found.split(": missing")[0] for found in problems(NEEDS, jobs, macs=macs)]
+
+        others = [job for job in jobs_with() if job["name"] not in MACS]
+        with_intel = [*others, {**others[0], "name": INTEL}]
+        self.assertEqual(missing(with_intel, "pull_request"), [])
+        self.assertEqual(missing(others, "pull_request"), [INTEL])
         for event in ("push", "workflow_dispatch"):
             with self.subTest(event=event):
-                self.assertEqual(problems(NEEDS, jobs_with(), event=event), [])
-                found = problems(NEEDS, jobs, event=event)
-                self.assertEqual([p.split(": missing")[0] for p in found], [*NOT_IN_PULL_REQUESTS])
+                self.assertEqual(missing(jobs_with(), event), [])
+                # The Mac of a pull request does not stand in for the others.
+                self.assertEqual(missing(with_intel, event), list(MACS))
+        # Only what Dependabot itself pushed to its own pull request needs no Mac.
+        self.assertEqual(missing(others, "pull_request", DEPENDABOT, DEPENDABOT), [])
+        self.assertEqual(missing(others, "pull_request", DEPENDABOT, "me"), [INTEL])
+        self.assertEqual(missing(others, "pull_request", "me", DEPENDABOT), [INTEL])
+        self.assertEqual(missing(others, "push", DEPENDABOT, DEPENDABOT), list(MACS))
+
+    def test_a_mac_that_dependabot_did_start_still_has_to_pass(self) -> None:
+        others = [job for job in jobs_with() if job["name"] not in MACS]
+        failed = [*others, {**others[0], "name": INTEL, "conclusion": "failure"}]
+        self.assertEqual(problems(NEEDS, failed, macs=()), [f"{INTEL}: ended as 'failure'"])
+
+    def test_a_push_has_no_pull_request_in_its_event(self) -> None:
+        self.assertEqual(macs_for("push", {"ref": "refs/heads/main"}, "me"), MACS)
 
     def test_a_job_may_be_skipped_only_by_name(self) -> None:
         may_skip = (Skip("docs", "Docs build", "an example"),)

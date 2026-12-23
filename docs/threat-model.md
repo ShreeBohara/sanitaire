@@ -68,7 +68,7 @@ Out of scope:
 | TB1 | Model ↔ kernel | **The model is untrusted.** Nothing the model says changes a label, a compartment or a decision (G1, ADR-0006) |
 | TB2 | Kernel ↔ control plane | Authenticated, encrypted; the kernel keeps deciding if this link is down (ADR-0003) |
 | TB3 | MCP and A2A protocol boundaries | Provenance tokens are verified; missing or invalid means untrusted (§5.4) |
-| TB4 | Broker ↔ secret backends | Credentials are injected below the model and never enter model context (§6.4) |
+| TB4 | Broker ↔ secret backends | The credentials the broker hands out are injected below the model and do not enter its context (§6.4). A clean session can still read a credential file itself |
 | TB5 | Agent runtime ↔ operating system | Hooks are cooperative; OS isolation is the enforcement backstop |
 | TB6 | Approval channel | Approvals are bound to a canonical hash of the resolved action (§5.3) |
 | TB7 | Source ↔ CI/CD ↔ registries | Pinned actions, least-privilege tokens, signed provenance on releases |
@@ -93,7 +93,7 @@ Out of scope:
 | Broker | Impersonated requester → issuing is a gate decision in the requester's own ledger: its guard session, or the gateway's graph, where remote requesters prove a SPIFFE identity | Upstream credential overridden by client header (the ContextForge flaw) → never accept client-supplied upstream credentials | Unattributed issuance → each grant is a node with a `derives` edge and a decision in the holder's log | Broker breach leaks stored secrets (Composio) → short TTLs, accessors instead of secrets where possible, sealed, and erased once proven dead or a day after expiry | Backend slow or silent → revocation runs in a budget and is retried with growing waits that all sessions share; unverified revocations stay visible | Derived authority outliving its parent → derivation closure (§8.1), revoked and probed member by member |
 | Actuators | Fake "succeeded" → outcomes recorded, revocations verified by probes | — | Unrecorded actions → `containment_action` events | Frozen state leaked → evidence store access control | Mass quarantine → cascade budget, quorum (§7.2) | Actuator credentials abused → least privilege per actuator |
 | Control plane / UI | Session theft → OAuth, short sessions | Log rewritten → hash chain plus signed checkpoints, optional Rekor anchoring | Disputed incident → receipts (§10.3) | Evidence leaks secrets → secrets never logged; labels only | Event floods → rate limits, backpressure | Policy widened silently → narrowing check plus principal approval (§6.6) |
-| CI/CD and releases | Compromised maintainer token → OIDC trusted publishing, no long-lived tokens | Poisoned cache or action → SHA-pinned actions, no PR cache writes, zizmor | Unsigned artifacts → Sigstore signatures, SLSA provenance | Secrets in logs → masked; no secrets in PR workflows | Runner abuse → concurrency limits | `pull_request_target` with untrusted checkout → forbidden |
+| CI/CD and releases | Compromised maintainer token → no long-lived tokens; packages come later, through OIDC trusted publishing | Poisoned cache or action → SHA-pinned actions, no PR cache writes, zizmor | Unsigned artifacts → Sigstore signatures, SLSA provenance | Secrets in logs → masked; no secrets in PR workflows | Runner abuse → concurrency limits | `pull_request_target` with untrusted checkout → forbidden |
 
 ## 7. Attack trees
 
@@ -131,9 +131,9 @@ a signed checkpoint. Anchoring checkpoints publicly (Rekor) defeats a compromise
 
 | Path | Mitigation |
 |---|---|
-| Poison a dependency | Lockfiles, Dependabot, cargo-deny/pip-audit, review |
+| Poison a dependency | Lockfiles; Dependabot's monthly updates, which wait a week after a release; review |
 | Poison CI | SHA-pinned actions, zizmor, least privilege, no PR cache writes |
-| Steal a publish token | OIDC trusted publishing; no long-lived tokens exist |
+| Steal a publish token | No long-lived tokens exist; the first release has programs only, and packages come later, through OIDC trusted publishing |
 
 **AT6: Get a guarded coding agent past `sanitaire guard` (A1).**
 

@@ -22,12 +22,16 @@ use sanitaire_mcp::{
     proxy::{Policy, Verdict},
 };
 use serde_json::json;
-use support::Fixture;
+use support::{Fixture, within_three_tries};
 
 const SESSION: &str = "3b8e0c2f-6a41-4d97-b5e3-9c1f7a2d4e68";
 const NEXT: &str = "9d2a7f14-0b3c-4e85-a6d9-2f8c1b5e7a03";
 
 fn launcher(fixture: &Fixture, claimed: &str) -> Launcher {
+    launcher_with(fixture, claimed, &["shop-push=GITHUB_TOKEN"])
+}
+
+fn launcher_with(fixture: &Fixture, claimed: &str, credentials: &[&str]) -> Launcher {
     let parent = vec![
         ("PATH".to_owned(), "/usr/bin".to_owned()),
         ("SECRET_FROM_PARENT".to_owned(), "do-not-pass".to_owned()),
@@ -36,7 +40,10 @@ fn launcher(fixture: &Fixture, claimed: &str) -> Launcher {
         fixture.env.clone(),
         Broker::open(&fixture.env).unwrap(),
         "github".to_owned(),
-        vec![CredentialArg::parse("shop-push=GITHUB_TOKEN").unwrap()],
+        credentials
+            .iter()
+            .map(|credential| CredentialArg::parse(credential).unwrap())
+            .collect(),
         env::build(parent, &[]).vars,
         Attribution {
             claimed: Some(claimed.to_owned()),
@@ -322,29 +329,42 @@ fn expire_in(fixture: &Fixture, left: u64) {
     }
 }
 
+/// How many receipts were written. One being written has another name until it is whole.
 fn receipts(fixture: &Fixture) -> usize {
-    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, Iterator::count)
+    let whole = |path: std::path::PathBuf| path.extension().is_some_and(|end| end == "json");
+    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| whole(entry.path()))
+            .count()
+    })
 }
 
 #[test]
 fn a_credential_about_to_expire_is_replaced_and_the_old_one_revoked() {
-    let fixture = Fixture::new();
-    fixture.start(SESSION);
-    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
-    client.handshake();
-    let first = token(&client.call("whoami"));
-    assert_eq!(token(&client.call("whoami")), first, "an hour is left");
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+        client.handshake();
+        let first = token(&client.call("whoami"));
+        assert_eq!(token(&client.call("whoami")), first, "an hour is left");
 
-    expire_in(&fixture, 4 * 60_000);
-    let second = token(&client.call("whoami"));
-    assert!(second.starts_with("ghs_") && second != first, "{second}");
-    // The call goes first; the old credential right after it.
-    let third = token(&client.call("whoami"));
-    assert_eq!(third, second);
-    assert_eq!(fixture.github.live_tokens(), 1, "the old one was revoked");
-    assert_eq!(receipts(&fixture), 0, "housekeeping leaves no receipt");
-    client.close();
-    assert_eq!(fixture.github.live_tokens(), 0);
+        expire_in(&fixture, 4 * 60_000);
+        let second = token(&client.call("whoami"));
+        assert!(second.starts_with("ghs_") && second != first, "{second}");
+        // The call goes first; the old credential right after it.
+        let third = token(&client.call("whoami"));
+        assert_eq!(third, second);
+        // The launcher gives it a second, and leaves the rest to the hooks.
+        if fixture.github.live_tokens() != 1 {
+            return Err("the old one was not revoked in a second".to_owned());
+        }
+        assert_eq!(receipts(&fixture), 0, "housekeeping leaves no receipt");
+        client.close();
+        assert_eq!(fixture.github.live_tokens(), 0);
+        Ok(())
+    });
 }
 
 /// `sanitaire broker verify` may be at work for minutes. The call right after a renewal waits for
@@ -633,5 +653,312 @@ fn a_replaced_credential_whose_record_could_not_be_read_is_revoked_when_the_laun
     assert_eq!(fixture.github.live_tokens(), 2);
     std::fs::write(&file, kept).unwrap();
     client.close();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+// ----- An operator during a renewal -------------------------------------------------------------
+
+/// The grants on record, oldest first.
+fn grants(fixture: &Fixture) -> Vec<sanitaire_broker::store::Grant> {
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let mut grants = broker.store().read_grants().0;
+    grants.sort_by_key(|grant| grant.expires_ms);
+    grants
+}
+
+fn assert_stopped(verdict: &Verdict) {
+    assert!(
+        matches!(verdict, Verdict::Refuse(why) if why.contains("by an operator")),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn an_operator_who_revokes_a_credential_while_it_is_replaced_revokes_both() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(launcher(&fixture, SESSION), spawner);
+    client.handshake();
+    client.call("whoami");
+    expire_in(&fixture, 4 * 60_000);
+    let old = grants(&fixture)[0].id.clone();
+    let operator = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        let broker = Broker::open(&operator.env).unwrap().unwrap();
+        broker.revoke(&[old], Duration::from_secs(3)).unwrap();
+    }));
+    for _ in 0..2 {
+        let refused = client.call("whoami");
+        assert!(text(&refused).contains("by an operator"), "{refused}");
+        assert_eq!(fixture.github.live_tokens(), 0);
+    }
+    assert_eq!(record.lock().unwrap().calls.len(), 1);
+    client.close();
+}
+
+/// The request is in the log at once, but in the credential's record only once whoever asked has the
+/// broker's lock.
+#[test]
+fn an_operators_request_counts_from_when_the_log_has_it() {
+    for running_on_the_new_one in [false, true] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let mut policy = launcher(&fixture, SESSION);
+        policy.first_environment();
+        expire_in(&fixture, 4 * 60_000);
+        let old = grants(&fixture)[0].node.clone();
+        assert!(matches!(
+            policy.check(&json!({}), false),
+            Verdict::Restart(_)
+        ));
+        if running_on_the_new_one {
+            assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+        }
+        ops::revoke_credentials(&fixture.env, SESSION, &[old], "sanitaire-broker").unwrap();
+        if !running_on_the_new_one {
+            assert_stopped(&policy.check(&json!({}), false));
+        }
+        policy.restarted(None);
+        assert_eq!(
+            fixture.github.live_tokens(),
+            0,
+            "{running_on_the_new_one}: the new one is revoked too"
+        );
+        assert_stopped(&policy.check(&json!({}), false));
+    }
+}
+
+#[test]
+fn a_replaced_credential_an_operator_revokes_later_stops_nothing() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    expire_in(&fixture, 4 * 60_000);
+    let old = grants(&fixture)[0].id.clone();
+    assert!(matches!(
+        policy.check(&json!({}), false),
+        Verdict::Restart(_)
+    ));
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+    policy.restarted(None);
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    broker.revoke(&[old], Duration::from_secs(3)).unwrap();
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+    assert_eq!(fixture.github.live_tokens(), 1);
+}
+
+#[test]
+fn a_session_exposed_and_released_between_two_looks_gets_fresh_credentials() {
+    for renewing in [false, true] {
+        let fixture = Arc::new(Fixture::new());
+        fixture.start(SESSION);
+        let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+        client.handshake();
+        let first = token(&client.call("whoami"));
+        let session = fixture.clone();
+        let passes = move || {
+            session.read_web(SESSION);
+            ops::release(&session.env, SESSION).unwrap();
+        };
+        if renewing {
+            expire_in(&fixture, 4 * 60_000);
+            *fixture.github.at_mint.lock().unwrap() = Some(Box::new(passes));
+        } else {
+            passes();
+        }
+        for _ in 0..2 {
+            let response = client.call("whoami");
+            let fresh = token(&response);
+            assert!(fresh.starts_with("ghs_") && fresh != first, "{response}");
+        }
+        assert_eq!(fixture.github.live_tokens(), 1, "{renewing}");
+        client.close();
+        assert_eq!(fixture.github.live_tokens(), 0);
+    }
+}
+
+#[test]
+fn a_log_that_cannot_be_read_as_a_renewal_ends_is_asked_again() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    expire_in(&fixture, 4 * 60_000);
+    let old = grants(&fixture)[0].node.clone();
+    assert!(matches!(
+        policy.check(&json!({}), false),
+        Verdict::Restart(_)
+    ));
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+    ops::revoke_credentials(&fixture.env, SESSION, &[old], "sanitaire-broker").unwrap();
+    let kept = session_files(&fixture);
+    for (path, _) in &kept {
+        std::fs::write(path, "{").unwrap();
+    }
+    policy.restarted(None);
+    for (path, bytes) in kept {
+        std::fs::write(path, bytes).unwrap();
+    }
+    assert_stopped(&policy.check(&json!({}), false));
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// The launcher could not ask for its revocation, so a person did. That says nothing about what the
+/// server holds now.
+#[test]
+fn a_left_over_credential_an_operator_revokes_does_not_stop_the_next_renewal() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    let first = grants(&fixture)[0].id.clone();
+    let record = fixture.env.state.join("broker").join("grants");
+    let record = record.join(format!("{first}.json"));
+    expire_in(&fixture, 4 * 60_000);
+    let verdict = policy.check(&json!({}), false);
+    assert!(matches!(verdict, Verdict::Restart(_)), "{verdict:?}");
+    let kept = std::fs::read(&record).unwrap();
+    std::fs::write(&record, "{").unwrap();
+    policy.restarted(None);
+    std::fs::write(&record, kept).unwrap();
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    broker.revoke(&[first], Duration::from_secs(3)).unwrap();
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+    expire_in(&fixture, 4 * 60_000);
+    let verdict = policy.check(&json!({}), false);
+    assert!(matches!(verdict, Verdict::Restart(_)), "{verdict:?}");
+}
+
+/// Issuing goes on from the snapshot, so it works although the log cannot be read. The server must
+/// get what was issued then: the launcher goes by the new expiry from there on.
+#[test]
+fn a_log_that_cannot_be_read_right_after_issuing_does_not_keep_the_server_from_its_credential() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    // Pages make the log long enough for a snapshot.
+    for index in 0..40 {
+        let mut read = json!({
+            "tool_name": "WebFetch",
+            "tool_input": { "url": format!("https://site{index}.example/"), "prompt": "read" },
+            "tool_use_id": format!("w{index}"),
+        });
+        fixture.hook(SESSION, "PreToolUse", &read);
+        read["tool_response"] = json!({ "result": "" });
+        fixture.hook(SESSION, "PostToolUse", &read);
+    }
+    let dir = fixture.env.store().session_dir(SESSION);
+    assert!(dir.join("snapshot.json").exists());
+    ops::release(&fixture.env, SESSION).unwrap();
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    expire_in(&fixture, 4 * 60_000);
+    let log = dir.join("log.jsonl");
+    let kept = std::fs::read_to_string(&log).unwrap();
+    let first = kept.find('\n').unwrap();
+    // As long as before: the snapshot knows its place in the log.
+    std::fs::write(&log, "x".repeat(first) + &kept[first..]).unwrap();
+    assert!(ops::log(&fixture.env, SESSION).is_err());
+    let verdict = policy.check(&json!({}), false);
+    assert!(matches!(verdict, Verdict::Restart(_)), "{verdict:?}");
+    policy.restarted(None);
+    // Whether an operator revoked it meanwhile is not known, so no call passes before it is.
+    let refused = policy.check(&json!({}), false);
+    assert!(matches!(refused, Verdict::Refuse(_)), "{refused:?}");
+    let damaged = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, kept[..first].to_owned() + &damaged[first..]).unwrap();
+    assert_eq!(policy.check(&json!({}), false), Verdict::Forward);
+}
+
+/// A day after it expired nobody looks for it any more. It was still never proven dead.
+#[test]
+fn a_refused_credential_that_expired_unproven_is_not_called_revoked() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    expire_in(&fixture, 4 * 60_000);
+    let exposed = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        exposed.read_web(SESSION);
+        exposed.github.state.lock().unwrap().fail_revokes = 1;
+    }));
+    client.call("whoami");
+    let refused = grants(&fixture)
+        .into_iter()
+        .find(|grant| grant.failed.is_some())
+        .unwrap();
+    let path = fixture
+        .env
+        .state
+        .join("broker")
+        .join("grants")
+        .join(format!("{}.json", refused.id));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["revocation"]["expired_ms"] = json!(sanitaire_guard::engine::now_ms());
+    std::fs::write(&path, record.to_string()).unwrap();
+    let said = text(&client.call("whoami"));
+    assert!(said.contains("that is not proven"), "{said}");
+    assert!(!said.contains("had been revoked already"), "{said}");
+    client.close();
+}
+
+/// The log could not take the request, so only the broker's record says who asked.
+#[test]
+fn an_operators_revocation_holds_although_the_log_does_not_have_it() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    let held = grants(&fixture)[0].id.clone();
+    let state = fixture.env.store().session_dir(SESSION);
+    let state = state.join("session.json");
+    let kept = std::fs::read(&state).unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    broker.revoke(&[held], Duration::from_secs(3)).unwrap();
+    assert_eq!(fixture.github.live_tokens(), 0);
+    std::fs::write(&state, kept).unwrap();
+    for _ in 0..2 {
+        assert_stopped(&policy.check(&json!({}), false));
+    }
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn a_launcher_that_leaves_revokes_its_credentials_without_the_sessions_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    assert_eq!(fixture.github.live_tokens(), 1);
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    policy.finish();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// Its calls are refused from then on, so nothing uses the other one any more.
+#[test]
+fn an_operator_who_revokes_one_credential_of_a_server_ends_its_others() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let both = ["shop-push=GITHUB_TOKEN", "reports=BAO_TOKEN"];
+    let mut policy = launcher_with(&fixture, SESSION, &both);
+    policy.first_environment();
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    let one = grants(&fixture)
+        .into_iter()
+        .find(|grant| grant.credential == "reports");
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let asked = [one.unwrap().id];
+    broker.revoke(&asked, Duration::from_secs(3)).unwrap();
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_stopped(&policy.check(&json!({}), false));
     assert_eq!(fixture.github.live_tokens(), 0);
 }

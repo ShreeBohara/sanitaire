@@ -299,7 +299,7 @@ response = kernel.call({"op": "exposure"})
 | Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, `evaluate` predicts `decide`, the log verifies, replay is byte-identical, and a kernel resumed from the log or from a snapshot behaves like the original |
 | Non-vacuity witnesses | Random operations really reach every transition, revocations, and allowed high-sensitivity actions, so the properties are not passing vacuously |
 | Conformance vectors | `conformance/vectors/*.json`: the Rust, Python and Node runtimes reproduce every response exactly |
-| Fuzzing | `fuzz/`: API requests, policies, log entries, whole tokens, and blocks signed by a token's holder, a stranger or a trusted kernel (`just fuzz <target>`), weekly in CI |
+| Fuzzing | `fuzz/`: API requests, policies, log entries, whole tokens, and blocks signed by a token's holder, a stranger or a trusted kernel (`just fuzz <target>`), started by hand; CI checks that the targets compile |
 | TLA+ | The cascade protocol itself (`specs/tla`) |
 
 ## Performance

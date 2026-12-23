@@ -93,6 +93,20 @@ against that rule, we found places where it does not hold:
   is exposed first. A renewal is not derived from what it replaces. The launcher revokes it as it
   replaces it. That is housekeeping, not an incident: no receipt, and no notice unless it stays open.
   A fence before the restart is done revokes both, and a call is not let through on the old one.
+- **An operator's revocation is final, also during a renewal.** The kernel requests each credential
+  once, and the log keeps that first request. So the launcher asks the log who came first, and the
+  broker's record of a request the log could not take. If an operator revoked the credential being
+  replaced, its replacement is revoked too, and calls are refused. If a fence did, and the session was
+  released since, the server gets fresh credentials. While the log cannot be read, calls are refused.
+- **A server loses all its credentials with one.** If an operator revokes one of two credentials a
+  server was given, the launcher revokes the other as well. Its calls are refused from then on, so
+  nothing uses that one any more.
+- **No request is left without an answer.** If the server dies or does not start again, each call in
+  flight is told that it may have completed, and each one held back that no server saw it. One that
+  was held back and then passed on to a server that had just died is told that it may have completed,
+  though no server saw it: the launcher cannot tell, and this is the careful answer. A server's own
+  question that the launcher cannot read whole, such as one with half an emoji, is answered with an
+  error, as the client's answer could not be led back to it.
 - **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
   server's name, version and capabilities with the first handshake, and says so on standard error,
   which Claude Code keeps in the server's log, if they differ.
@@ -114,12 +128,27 @@ against that rule, we found places where it does not hold:
 - **Any later session on the machine finishes it.** A hook call in any session retries what other
   sessions left open, when a retry is due, and tells the user the outcome. So does `broker verify`.
   `broker status` only reads files. Nothing runs in the background. If no session runs, nobody
-  retries, and the credential works until it expires. The notice says exactly that.
+  retries, and the credential works until it expires. The notice says so, and that `broker verify`
+  waits longer for a slow server.
 - **Retries wait and are bounded.** A failed revocation waits as long as a failed probe does, and the
   wait is on disk, so sessions share it. Other sessions' work gets about one second per hook, and each
   request may take no longer than what is left of the budget. When that second runs out, all of it
   waits, however many sessions it is for. Against a backend that never answers, 50 hook calls of two
   sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
+- **A clean session waits a second for what the launcher replaced.** It no longer uses that credential,
+  and a silent server would otherwise hold up its hooks for the whole budget. What a fence or a person
+  asked for gets the whole budget, also after a release, when a try at it is due. So does every call
+  while the session is exposed. The price: a proof takes two answers, so a replaced credential at a
+  server that needs more than about half a second for each is only waited for by `broker verify`, and
+  so is what other sessions left open. The launcher does not get that far as it leaves: Claude Code
+  gives it half a second.
+- **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
+  broker's own record says what became of its credentials. If the file comes back, the log gets it.
+- **Whoever asks for a revocation gets it, even if the log cannot take the request.** The broker then
+  keeps the request in its own record, with who asked, and requests what was derived from the
+  credential as well. The price is evidence: the log does not show the request, and no receipt is
+  written. Refusing would keep the evidence whole and leave the credential working. If only
+  `session.json` is gone, nothing can be repaired, so that is no error. Anything else is one.
 - **What still works goes first.** Credentials that are still valid are revoked before expired ones.
 
 ### Where credentials really derive from one another

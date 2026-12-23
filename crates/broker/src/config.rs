@@ -156,6 +156,29 @@ pub struct RevocationConfig {
     pub budget: Option<String>,
 }
 
+/// What is wrong with `text` and in which line, without quoting it: somebody may have pasted a token
+/// there, and hooks show this to the agent.
+fn wrong(text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    // Messages quote a value or a key. What was expected instead comes from here, as does the name of
+    // a missing field.
+    let (found, expected) = match message.rfind(", expected") {
+        _ if message.starts_with("missing field") => ("", message),
+        Some(at) => message.split_at(at),
+        None => (message, ""),
+    };
+    let quote = |c| matches!(c, '"' | '`');
+    let found = match found.find(quote).zip(found.rfind(quote)) {
+        Some((first, last)) => format!("{}(not shown){}", &found[..first], &found[last + 1..]),
+        None => found.to_owned(),
+    };
+    let message = format!("{found}{expected}");
+    match error.span().and_then(|span| text.get(..span.start)) {
+        Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+        None => message,
+    }
+}
+
 impl Config {
     /// Reads the configuration from the state directory, or `None` if there is none.
     ///
@@ -168,8 +191,8 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        let mut config: Self =
-            toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut config: Self = toml::from_str(&text)
+            .map_err(|error| format!("{}: {}", path.display(), wrong(&text, &error)))?;
         config.expand(home);
         config
             .validate()
@@ -182,7 +205,7 @@ impl Config {
     /// # Errors
     /// Fails if it does not parse or validate.
     pub fn parse(text: &str, home: Option<&str>) -> Result<Self, String> {
-        let mut config: Self = toml::from_str(text).map_err(|error| error.to_string())?;
+        let mut config: Self = toml::from_str(text).map_err(|error| wrong(text, &error))?;
         config.expand(home);
         config.validate()?;
         Ok(config)
@@ -214,29 +237,58 @@ impl Config {
         }
     }
 
-    /// Checks that every credential names a backend of a fitting kind, with a narrow scope.
+    /// Checks that every credential names a backend of a fitting kind, with a narrow scope. Like
+    /// those of the parser, its messages quote no value: somebody may have pasted a token there.
     ///
     /// # Errors
     /// Fails with the first problem found.
     pub fn validate(&self) -> Result<(), String> {
         for (name, backend) in &self.backends {
-            check_name("backend", name)?;
-            if let BackendConfig::Openbao { role, .. } = backend {
-                check_name("token role", role)?;
-            }
-            if let BackendConfig::Openbao { address, .. }
-            | BackendConfig::GithubApp { api: address, .. } = backend
-                && !(address.starts_with("https://") || is_loopback_http(address))
-            {
-                return Err(format!(
-                    "backend {name}: {address} must use https (plain http only on this machine)"
-                ));
+            check_name("the name of a backend", name)?;
+            let (field, address, files) = match backend {
+                BackendConfig::Openbao {
+                    address,
+                    token_file,
+                    role,
+                    ca_file,
+                    ..
+                } => {
+                    check_name(&format!("backend {name}: role"), role)?;
+                    let files = [
+                        ("token_file", Some(token_file)),
+                        ("ca_file", ca_file.as_ref()),
+                    ];
+                    ("address", address, files)
+                }
+                BackendConfig::GithubApp {
+                    private_key_file,
+                    api,
+                    ..
+                } => {
+                    let files = [("private_key_file", Some(private_key_file)), ("", None)];
+                    ("api", api, files)
+                }
+                BackendConfig::Env {} => continue,
+            };
+            check_address(address).map_err(|why| format!("backend {name}: {field} {why}"))?;
+            for (field, file) in files {
+                // Errors about a file name its path. Nor would a relative one be found from the
+                // folder of every hook.
+                if file.is_some_and(|file| !(file.has_root() || file.starts_with("~"))) {
+                    return Err(format!(
+                        "backend {name}: {field} must be a path that starts with / or ~/"
+                    ));
+                }
             }
         }
         for (name, credential) in &self.credentials {
-            check_name("credential", name)?;
+            check_name("the name of a credential", name)?;
             let backend = self.backends.get(&credential.backend).ok_or_else(|| {
-                format!("credential {name}: no backend named {}", credential.backend)
+                let known: Vec<&str> = self.backends.keys().map(String::as_str).collect();
+                format!(
+                    "credential {name}: its backend is not one of those configured ({})",
+                    known.join(", ")
+                )
             })?;
             let fail = |problem: &str| Err(format!("credential {name}: {problem}"));
             let foreign = |fields: &[(&str, bool)]| {
@@ -261,7 +313,8 @@ impl Config {
                         return fail(&format!("{field} does not apply to openbao"));
                     }
                     if let Some(ttl) = &credential.ttl {
-                        let seconds = parse_duration(ttl)?;
+                        let seconds = parse_duration(ttl)
+                            .map_err(|why| format!("credential {name}: ttl {why}"))?;
                         if !(60..=86_400).contains(&seconds) {
                             return fail("ttl must be between 1m and 24h");
                         }
@@ -276,14 +329,20 @@ impl Config {
                             "list the token's permissions; without them it would get every permission the App has",
                         );
                     }
-                    if let Some((permission, level)) = credential
-                        .permissions
-                        .iter()
-                        .find(|(_, level)| !matches!(level.as_str(), "read" | "write" | "admin"))
-                    {
-                        return fail(&format!(
-                            "permission {permission} = {level:?}: use read, write or admin"
-                        ));
+                    for (permission, level) in &credential.permissions {
+                        if !permission
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c == '_')
+                        {
+                            return fail(
+                                "the name of a permission has only lowercase letters and _",
+                            );
+                        }
+                        if !matches!(level.as_str(), "read" | "write" | "admin") {
+                            return fail(&format!(
+                                "permission {permission}: use read, write or admin"
+                            ));
+                        }
                     }
                     if credential.ttl.is_some() {
                         return fail("GitHub installation tokens always last an hour; remove ttl");
@@ -311,7 +370,8 @@ impl Config {
             }
         }
         if let Some(budget) = &self.revocation.budget {
-            let seconds = parse_duration(budget)?;
+            let seconds =
+                parse_duration(budget).map_err(|why| format!("revocation budget {why}"))?;
             if !(1..=12).contains(&seconds) {
                 return Err(
                     "revocation budget must be between 1s and 12s: it runs inside hook calls"
@@ -333,6 +393,8 @@ impl Config {
     }
 }
 
+const NOT_A_DURATION: &str = "is not a duration such as 90s, 15m or 1h";
+
 /// Names become path segments of credential nodes, so they are restricted.
 fn check_name(what: &str, name: &str) -> Result<(), String> {
     let mut chars = name.chars();
@@ -345,9 +407,29 @@ fn check_name(what: &str, name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{what} name {name:?}: use lowercase letters, digits, - and _"
+            "{what} is not valid: use lowercase letters, digits, - and _"
         ))
     }
+}
+
+/// Refuses an address the broker must not talk to, or that holds more than a server and a path: it is
+/// shown wherever a request to it is.
+fn check_address(address: &str) -> Result<(), &'static str> {
+    if !(address.starts_with("https://") || is_loopback_http(address)) {
+        return Err("must use https (plain http only on this machine)");
+    }
+    let rest = address.split_once("://").map_or("", |(_, rest)| rest);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+    if host.is_empty()
+        || !host.chars().all(named)
+        || !path
+            .chars()
+            .all(|c| named(c) || matches!(c, '/' | '_' | '~'))
+    {
+        return Err("must be a server and a path at most: no user, password or parameters");
+    }
+    Ok(())
 }
 
 fn is_loopback_http(address: &str) -> bool {
@@ -362,7 +444,8 @@ fn is_loopback_http(address: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Parses `90s`, `15m`, `1h` or a bare number of seconds.
+/// Parses `90s`, `15m`, `1h` or a bare number of seconds. An error does not quote the text, and reads
+/// on from what it is about.
 ///
 /// # Errors
 /// Fails if the text is not one of those.
@@ -371,18 +454,16 @@ pub fn parse_duration(text: &str) -> Result<u64, String> {
     let (number, unit) = text
         .find(|c: char| !c.is_ascii_digit())
         .map_or((text, ""), |at| text.split_at(at));
-    let number: u64 = number
-        .parse()
-        .map_err(|_| format!("{text:?} is not a duration such as 90s, 15m or 1h"))?;
+    let number: u64 = number.parse().map_err(|_| NOT_A_DURATION.to_owned())?;
     let scale = match unit {
         "" | "s" => 1,
         "m" => 60,
         "h" => 3600,
-        _ => return Err(format!("{text:?} is not a duration such as 90s, 15m or 1h")),
+        _ => return Err(NOT_A_DURATION.to_owned()),
     };
     number
         .checked_mul(scale)
-        .ok_or_else(|| format!("{text:?} is too long"))
+        .ok_or_else(|| "is too long".to_owned())
 }
 
 #[cfg(test)]
@@ -413,6 +494,103 @@ backend = "bao"
 policies = ["reports-read"]
 ttl = "15m"
 "#;
+
+    #[test]
+    fn an_error_does_not_show_what_was_pasted_into_a_line() {
+        const TOKEN: &str = "ghs_FAKE0000000000pasted";
+        for line in [
+            format!("token_file = \"{TOKEN}"),
+            format!("token_file = {TOKEN}"),
+            TOKEN.to_owned(),
+            format!("token = \"{TOKEN}\""),
+            format!("installation_id = \"{TOKEN}\""),
+            format!("installation_id = \"\\\"{TOKEN}\\\"\""),
+            format!("kind = \"{TOKEN}\""),
+            format!("kind = \"{TOKEN}, expected `x`\""),
+            format!("{TOKEN} = 1"),
+            format!("{TOKEN} = 1\n{TOKEN} = 2"),
+        ] {
+            let text = format!("[backends.github]\n{line}\n");
+            let error = Config::parse(&text, None).unwrap_err();
+            assert!(!error.contains("pasted"), "{line}: {error}");
+            assert!(error.starts_with("line "), "{line}: {error}");
+        }
+    }
+
+    /// It parses there, so the checks after the parser have to keep it to themselves too.
+    #[test]
+    fn a_check_does_not_show_what_was_pasted_into_a_value() {
+        const HERE: &str = "http://127.0.0.1:8200";
+        for token in ["ghs_FAKE0000000000pasted", "hvs.FAKE0000000000pasted"] {
+            let to = |old: &str, new: &str| {
+                assert!(GOOD.contains(old), "{old}");
+                GOOD.replacen(old, &new.replace("TOKEN", token), 1)
+            };
+            let github = "[credentials.shop-push]";
+            for (text, field) in [
+                (to("15m", "TOKEN"), "ttl"),
+                (to("15m", "99999999999999999999h TOKEN"), "ttl"),
+                (
+                    format!("{GOOD}[revocation]\nbudget = \"{token}\"\n"),
+                    "budget",
+                ),
+                (to("backend = \"bao\"", "backend = \"TOKEN\""), "backend"),
+                (to("write", "TOKEN"), "permission"),
+                (to("contents", "\"TOKEN\""), "permission"),
+                (to(HERE, "TOKEN"), "address"),
+                (to(HERE, "http://TOKEN"), "address"),
+                (to(HERE, "https://me:TOKEN@bao.internal"), "address"),
+                (to(HERE, "https://bao.internal/?token=TOKEN"), "address"),
+                (to(HERE, "https://bao.internal/#TOKEN"), "address"),
+                (
+                    to(github, "api = \"TOKEN\"\n[credentials.shop-push]"),
+                    "api",
+                ),
+                (
+                    to("[backends.github]", "role = \"TOKEN\"\n[backends.github]"),
+                    "role",
+                ),
+                (
+                    to("[credentials.reports]", "[credentials.\"TOKEN\"]"),
+                    "credential",
+                ),
+                (to("[backends.bao]", "[backends.\"TOKEN\"]"), "backend"),
+                (
+                    to("~/.sanitaire/broker/openbao.token", "TOKEN"),
+                    "token_file",
+                ),
+                (
+                    to("~/.sanitaire/broker/app.pem", "TOKEN"),
+                    "private_key_file",
+                ),
+                (
+                    to(
+                        "[backends.github]",
+                        "ca_file = \"TOKEN\"\n[backends.github]",
+                    ),
+                    "ca_file",
+                ),
+            ] {
+                let error = Config::parse(&text, Some("/home/dev")).unwrap_err();
+                assert!(!error.contains("pasted"), "{field}: {error}");
+                assert!(error.contains(field), "{field}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn addresses_may_have_a_port_and_a_path() {
+        for address in [
+            "https://bao.internal:8200",
+            "https://ghe.example.com/api/v3",
+            "https://[2001:db8::1]:8200/",
+            "http://localhost:8200",
+            "http://[::1]:8200",
+        ] {
+            let text = GOOD.replace("http://127.0.0.1:8200", address);
+            assert!(Config::parse(&text, None).is_ok(), "{address}");
+        }
+    }
 
     #[test]
     fn a_narrow_configuration_parses_and_expands_home() {
@@ -461,7 +639,7 @@ ttl = "15m"
             ),
             (
                 GOOD.replace("backend = \"bao\"", "backend = \"vault\""),
-                "no backend named vault",
+                "not one of those configured (bao, github)",
             ),
             (
                 format!("{GOOD}\n[revocation]\nbudget = \"30s\"\n"),

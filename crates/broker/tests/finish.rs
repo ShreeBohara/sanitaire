@@ -12,6 +12,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -28,7 +29,7 @@ use sanitaire_guard::{
 };
 use sanitaire_schema::{DelegationFacts, LogEntry};
 use serde_json::{Value, json};
-use support::Fixture;
+use support::{Fixture, call_until, within_three_tries};
 
 const SESSION: &str = "3c1e9a52-6f0d-4b7a-9d28-7e5f4a3b2c10";
 const LATER: &str = "b7d40f6e-1c92-4e35-8a6b-0f9e8d7c6b5a";
@@ -96,8 +97,15 @@ fn call(fixture: &Fixture, session: &str) -> String {
         .stdout
 }
 
+/// How many receipts were written. One being written has another name until it is whole.
 fn receipts(fixture: &Fixture) -> usize {
-    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, Iterator::count)
+    let whole = |path: std::path::PathBuf| path.extension().is_some_and(|end| end == "json");
+    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| whole(entry.path()))
+            .count()
+    })
 }
 
 fn verified(fixture: &Fixture, id: &str) -> bool {
@@ -136,7 +144,7 @@ fn a_request_an_ended_session_lost_is_carried_out_by_the_next_session() {
     fixture.read_web_with(SESSION, &NoRevoker);
     std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
     fixture.start(LATER);
-    call(&fixture, LATER);
+    call_until(&fixture, LATER, || verified(&fixture, &id));
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
 }
 
@@ -232,7 +240,8 @@ fn one_failure_does_not_stop_the_other_revocations() {
     let mut asked = vec!["g-unknown".to_owned()];
     asked.extend(ids);
     let reports = broker(&fixture).revoke(&asked, BUDGET).unwrap();
-    assert_eq!(fixture.github.live_tokens(), 1, "{reports:?}");
+    // Not even the one whose log cannot take the request, but that is an error to repair.
+    assert_eq!(fixture.github.live_tokens(), 0, "{reports:?}");
     let errors: Vec<&String> = reports.iter().flat_map(|report| &report.errors).collect();
     assert!(
         errors.iter().any(|error| error.contains("g-unknown"))
@@ -398,7 +407,7 @@ fn a_refused_credential_stays_open_until_a_probe_shows_it_dead() {
                 assert!(reports.iter().all(|r| r.errors.is_empty()), "{reports:?}");
             } else {
                 fixture.start(LATER);
-                call(&fixture, LATER);
+                call_until(&fixture, LATER, || verified(&fixture, &id));
             }
         }
         assert_eq!(fixture.github.live_tokens(), 0, "{finisher}");
@@ -515,6 +524,10 @@ fn a_session_whose_delegation_is_about_to_expire_gets_a_credential() {
 fn a_session_is_not_locked_while_a_credential_is_minted_and_exposure_in_between_counts() {
     let fixture = Fixture::new();
     fixture.start(SESSION);
+    let (sender, asked) = mpsc::channel();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        let _ = sender.send(());
+    }));
     // While this is held GitHub takes requests and answers none.
     let silent = fixture.github.state.lock().unwrap();
     let issued = std::thread::scope(|scope| {
@@ -527,7 +540,7 @@ fn a_session_is_not_locked_while_a_credential_is_minted_and_exposure_in_between_
                 delegation: None,
             })
         });
-        std::thread::sleep(Duration::from_millis(500));
+        asked.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(!issuing.is_finished(), "it waits for GitHub");
         let started = Instant::now();
         assert_eq!(fixture.read_web(SESSION).exit_code, 0);
@@ -553,7 +566,8 @@ fn a_later_session_finishes_what_an_ended_one_left_open() {
     let id = issue_to(&fixture, SESSION, "shop-push");
     let notice = fixture.read_web(SESSION).stdout;
     assert!(
-        notice.contains("later calls of any session on this machine"),
+        notice.contains("later calls of any session on this machine retry for a moment")
+            && notice.contains("`sanitaire broker verify` waits longer"),
         "{notice}"
     );
     fixture.hook(SESSION, "SessionEnd", &json!({ "reason": "exit" }));
@@ -562,11 +576,12 @@ fn a_later_session_finishes_what_an_ended_one_left_open() {
     github_forgets(&fixture);
     std::thread::sleep(Duration::from_millis(4100));
     fixture.start(LATER);
-    let notice = call(&fixture, LATER);
+    let pending = || broker(&fixture).store().has_pending(SESSION);
+    call_until(&fixture, LATER, || verified(&fixture, &id) && !pending());
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
     assert_eq!(receipts(&fixture), 1);
-    // Whichever of the two calls did it, nothing is left for a third.
-    assert!(!broker(&fixture).store().has_pending(SESSION), "{notice}");
+    // Whichever call did it, nothing is left for another.
+    assert!(!pending());
 }
 
 /// Its name says whose it is, so the work it stood for is done, and it is written again.
@@ -588,6 +603,9 @@ fn a_damaged_note_of_pending_work_is_named_and_the_work_done() {
     std::fs::write(&note, "{").unwrap();
     let said = call(&fixture, LATER);
     assert!(names_it(&said), "{said}");
+    call_until(&fixture, LATER, || {
+        verified(&fixture, &id) && !note.exists()
+    });
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
     assert!(!note.exists());
     let said = call(&fixture, LATER);
@@ -681,10 +699,11 @@ fn a_session_whose_lock_is_taken_is_left_for_a_later_call() {
     let started = Instant::now();
     call(&fixture, LATER);
     let took = started.elapsed();
-    assert!(took < Duration::from_millis(1500), "{took:?}");
+    // Its own session's hooks would wait five.
+    assert!(took < Duration::from_secs(4), "{took:?}");
     drop(held);
     assert!(!verified(&fixture, &id));
-    call(&fixture, LATER);
+    call_until(&fixture, LATER, || verified(&fixture, &id));
     assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
 }
 
@@ -784,15 +803,13 @@ fn an_expired_credentials_long_wait_does_not_hold_up_a_live_one() {
     ops::release(&fixture.env, SESSION).unwrap();
     let live = issue_to(&fixture, SESSION, "shop-push");
     fixture.read_web_with(SESSION, &NoRevoker);
+    // Not due yet, however slow this machine is, so the expired one goes first.
     change(&fixture, &live, |grant| {
         grant["revocation"] =
-            json!({ "requested_ms": now_ms(), "order": 9, "retry_ms": now_ms() + 2000 });
+            json!({ "requested_ms": now_ms(), "order": 9, "retry_ms": now_ms() + 30_000 });
     });
     github_goes_silent(&fixture);
-    broker(&fixture).cascade_in(
-        &GuardSession::new(&fixture.env, SESSION),
-        Duration::from_millis(1500),
-    );
+    broker(&fixture).cascade_in(&GuardSession::new(&fixture.env, SESSION), BUDGET);
     let wait = |id: &str, field: &str| {
         grant(&fixture, id)["revocation"][field]
             .as_u64()
@@ -835,24 +852,29 @@ fn many_sessions_waiting_on_a_silent_backend_share_one_wait() {
 /// The healthy backend's session is done, so there is a reason to go on at the next call.
 #[test]
 fn a_call_that_ran_out_of_time_but_got_somewhere_makes_nobody_wait() {
-    let fixture = Fixture::new();
-    let other = "c2a90e5d-3b71-4f68-9e04-5d6c7b8a9f10";
-    for session in [SESSION, other, LATER] {
-        fixture.start(session);
-    }
-    let healthy = issue_to(&fixture, SESSION, "reports");
-    fixture.read_web_with(SESSION, &NoRevoker);
-    issue_to(&fixture, other, "shop-push");
-    fixture.read_web_with(other, &NoRevoker);
-    github_goes_silent(&fixture);
-    let broker = broker(&fixture);
-    broker.store().set_pending(SESSION, Some(0)).unwrap();
-    broker.store().set_pending(other, Some(1)).unwrap();
-    let started = Instant::now();
-    call(&fixture, LATER);
-    assert!(started.elapsed() > Duration::from_millis(900), "ran out");
-    assert!(verified(&fixture, &healthy));
-    assert_eq!(broker.store().others_wait(), None);
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        let other = "c2a90e5d-3b71-4f68-9e04-5d6c7b8a9f10";
+        for session in [SESSION, other, LATER] {
+            fixture.start(session);
+        }
+        let healthy = issue_to(&fixture, SESSION, "reports");
+        fixture.read_web_with(SESSION, &NoRevoker);
+        issue_to(&fixture, other, "shop-push");
+        fixture.read_web_with(other, &NoRevoker);
+        github_goes_silent(&fixture);
+        let broker = broker(&fixture);
+        broker.store().set_pending(SESSION, Some(0)).unwrap();
+        broker.store().set_pending(other, Some(1)).unwrap();
+        let started = Instant::now();
+        call(&fixture, LATER);
+        assert!(started.elapsed() > Duration::from_millis(900), "ran out");
+        if !verified(&fixture, &healthy) {
+            return Err("not even the healthy one was done in that second".to_owned());
+        }
+        assert_eq!(broker.store().others_wait(), None);
+        Ok(())
+    });
 }
 
 /// No wait is ever longer than an hour, or a minute while the credential is valid. One that is was
@@ -898,7 +920,7 @@ fn a_wait_written_by_a_wrong_clock_does_not_hold_a_revocation_back() {
             json!([1, then + 250]).to_string(),
         )
         .unwrap();
-        call(&fixture, LATER);
+        call_until(&fixture, LATER, || verified(&fixture, &id));
         assert!(verified(&fixture, &id), "{ahead}: {}", grant(&fixture, &id));
     }
 }
@@ -1008,4 +1030,219 @@ fn cost_with_200_old_sessions() {
     verify("each with a request");
     issue_to(&fixture, LATER, "shop-push");
     time("200 old sessions, holding a credential itself", LATER);
+}
+
+/// What the launcher replaced can wait while the session is clean. What a fence or a person asked for
+/// cannot, not even once the session is clean again.
+#[test]
+fn a_clean_session_spends_a_second_at_most_on_what_was_only_replaced() {
+    const REPLACED: &str = "sanitaire-broker (replaced)";
+    for (case, whole) in [
+        ("replaced", false),
+        ("replaced, and a person's is not due", false),
+        ("a person asked", true),
+        ("released", true),
+        ("exposing", true),
+        ("exposed", true),
+    ] {
+        within_three_tries(|| {
+            let fixture = Fixture::new();
+            // More than the four seconds after which one request is given up.
+            let config = fixture.env.state.join("broker.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            let longer = text.replace("budget = \"3s\"", "budget = \"5s\"");
+            assert_ne!(longer, text);
+            std::fs::write(&config, longer).unwrap();
+            fixture.start(SESSION);
+            let id = issue_to(&fixture, SESSION, "shop-push");
+            let ask = |id: &str, who: &str| {
+                let node = grant(&fixture, id)["node"].as_str().unwrap().to_owned();
+                ops::revoke_credentials(&fixture.env, SESSION, &[node], who).unwrap();
+            };
+            match case {
+                "replaced" => ask(&id, REPLACED),
+                "a person asked" => ask(&id, "sanitaire-broker"),
+                "exposed" => {
+                    fixture.read_web_with(SESSION, &NoRevoker);
+                }
+                "released" => {
+                    fixture.read_web_with(SESSION, &NoRevoker);
+                    ops::release(&fixture.env, SESSION).unwrap();
+                }
+                "exposing" => {}
+                _ => {
+                    let other = issue_to(&fixture, SESSION, "shop-push");
+                    ask(&id, REPLACED);
+                    ask(&other, "sanitaire-broker");
+                    let later = now_ms() + 50_000;
+                    change(&fixture, &other, |grant| {
+                        grant["revocation"] =
+                            json!({ "requested_ms": 1, "order": 1, "tries": 9, "retry_ms": later });
+                    });
+                }
+            }
+            github_goes_silent(&fixture);
+            let started = Instant::now();
+            if case == "exposing" {
+                fixture.read_web(SESSION);
+            } else {
+                call(&fixture, SESSION);
+            }
+            let took = started.elapsed();
+            assert!(took > Duration::from_millis(800), "{case}: {took:?}");
+            if (took > Duration::from_millis(3500)) == whole {
+                Ok(())
+            } else {
+                Err(format!("{case}: {took:?}"))
+            }
+        });
+    }
+}
+
+/// Nothing can be added to that session's log any more, so the broker's record has the last word.
+#[test]
+fn a_revocation_ends_without_the_session_beside_its_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    let dir = fixture.env.store().session_dir(SESSION);
+    let (state, hidden) = (dir.join("session.json"), dir.join("hidden"));
+    std::fs::rename(&state, &hidden).unwrap();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    let broker = broker(&fixture);
+    let _ = broker.cascade_all(Duration::from_millis(500));
+    assert_eq!(broker.still_open().0.len(), 1, "it still works");
+
+    github_forgets(&fixture);
+    let reports = broker.cascade_all(Duration::from_secs(3));
+    assert!(verified(&fixture, &id), "{reports:?}");
+    assert!(
+        reports.iter().all(|report| report.errors.is_empty()),
+        "{reports:?}"
+    );
+    let (open, errors) = broker.still_open();
+    assert!(open.is_empty() && errors.is_empty(), "{open:?} {errors:?}");
+    assert!(broker.cascade_all(Duration::from_secs(1)).is_empty());
+    assert_eq!(broker.store().pending().0, [], "no hook looks again");
+
+    // It was only moved: the proof still gets into the log, and a receipt is written.
+    std::fs::rename(&hidden, &state).unwrap();
+    assert_eq!(broker.still_open().0.len(), 1);
+    let reports = broker.cascade_all(Duration::from_secs(1));
+    assert_eq!(reports[0].receipts.len(), 1, "{reports:?}");
+    assert!(broker.still_open().0.is_empty());
+}
+
+#[test]
+fn a_hook_escapes_what_a_server_says() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue_to(&fixture, SESSION, "shop-push");
+    let hostile = "\u{1b}[2Jgone\u{202e}";
+    fixture.github.state.lock().unwrap().intercepted = Some((502, json!({ "message": hostile })));
+    let said = message(&fixture.read_web(SESSION).stdout);
+    assert!(said.contains("\\u{1b}[2Jgone\\u{202e}"), "{said:?}");
+    assert!(!said.contains(['\u{1b}', '\u{202e}']), "{said:?}");
+}
+
+/// What the guard keeps about a session can be lost in part or as a whole. Its credentials work on.
+#[test]
+fn a_person_can_revoke_a_credential_whose_sessions_log_cannot_take_the_request() {
+    for lost in ["session.json", "directory", "damaged"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let broker = broker(&fixture);
+        let parent = issue_to(&fixture, SESSION, "shop-push");
+        let child = broker
+            .issue(&IssueRequest {
+                credential: "shop-read".to_owned(),
+                session: SESSION.to_owned(),
+                holder: None,
+                parent: Some(parent.clone()),
+                delegation: None,
+            })
+            .unwrap()
+            .grant
+            .id;
+        let other = issue_to(&fixture, SESSION, "shop-push");
+        let dir = fixture.env.store().session_dir(SESSION);
+        match lost {
+            "session.json" => std::fs::remove_file(dir.join("session.json")).unwrap(),
+            "directory" => std::fs::remove_dir_all(&dir).unwrap(),
+            _ => std::fs::write(dir.join("session.json"), "{").unwrap(),
+        }
+        let asked = std::slice::from_ref(&parent);
+        let reports = broker.revoke(asked, Duration::from_secs(5)).unwrap();
+        for id in [&parent, &child] {
+            assert!(verified(&fixture, id), "{lost}: {reports:?}");
+        }
+        assert_eq!(fixture.github.live_tokens(), 1, "{lost}: what nobody named");
+        assert!(grant(&fixture, &other)["revocation"].is_null(), "{lost}");
+        let order = |id: &str| grant(&fixture, id)["revocation"]["order"].as_u64();
+        assert!(order(&parent) < order(&child), "{lost}: parents first");
+        // A damaged file is still to be repaired, so it is named.
+        let fine = reports.iter().all(|report| report.errors.is_empty());
+        assert_eq!(fine, lost != "damaged", "{lost}: {reports:?}");
+        assert!(broker.still_open().0.is_empty(), "{lost}");
+        if fine {
+            assert!(broker.cascade_all(Duration::from_secs(2)).is_empty());
+            assert_eq!(
+                broker.store().pending().0,
+                [],
+                "{lost}: no hook looks again"
+            );
+        }
+    }
+}
+
+/// The request is only in the broker's record, so that must be enough for whoever retries.
+#[test]
+fn a_request_the_log_could_not_take_is_retried_until_a_probe_shows_it_dead() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.start(LATER);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    let broker = broker(&fixture);
+    let asked = std::slice::from_ref(&id);
+    let _ = broker.revoke(asked, Duration::from_secs(2)).unwrap();
+    assert_eq!(broker.still_open().0.len(), 1);
+    // The note that says so can be lost too.
+    broker.store().set_pending(SESSION, None).unwrap();
+    assert!(!broker.cascade_all(Duration::from_secs(2)).is_empty());
+    assert_eq!(broker.still_open().0.len(), 1);
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    call_until(&fixture, LATER, || verified(&fixture, &id));
+    assert!(broker.still_open().0.is_empty());
+}
+
+/// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
+/// has to get the outcome.
+#[test]
+fn a_fence_that_asks_again_gets_the_outcome_into_the_log() {
+    for moved in [true, false] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        let dir = fixture.env.store().session_dir(SESSION);
+        let (state, hidden) = (dir.join("session.json"), dir.join("hidden"));
+        std::fs::rename(&state, &hidden).unwrap();
+        let broker = broker(&fixture);
+        broker.revoke(&[id], Duration::from_secs(3)).unwrap();
+        if moved {
+            std::fs::rename(&hidden, &state).unwrap();
+            assert!(broker.standing(SESSION).unwrap().is_empty());
+        }
+        assert!(broker.still_open().0.is_empty(), "moved: {moved}");
+        call_until(&fixture, SESSION, || {
+            fixture.read_web(SESSION);
+            receipts(&fixture) == 1
+        });
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 1, "moved: {moved}");
+        assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    }
 }

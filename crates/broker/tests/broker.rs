@@ -224,6 +224,37 @@ fn derived_credentials_are_revoked_with_their_parent_even_where_the_backend_woul
     );
 }
 
+/// Somebody may have pasted a token there.
+#[test]
+fn a_child_that_asks_for_too_much_is_refused_without_showing_what() {
+    let fixture = Fixture::new();
+    let path = fixture.env.state.join("broker.toml");
+    let mut config = std::fs::read_to_string(&path).unwrap();
+    config.push_str(
+        r#"
+[credentials.other-repository]
+backend = "github"
+repositories = ["pasted"]
+permissions = { contents = "read" }
+
+[credentials.other-policy]
+backend = "bao"
+policies = ["pasted"]
+"#,
+    );
+    std::fs::write(&path, config).unwrap();
+    fixture.start(SESSION);
+    for (parent, child, field) in [
+        ("shop-push", "other-repository", "repositories"),
+        ("reports", "other-policy", "policies"),
+    ] {
+        let parent = issue(&fixture, parent, None).unwrap().grant;
+        let error = issue(&fixture, child, Some(&parent.id)).unwrap_err();
+        assert!(!error.contains("pasted"), "{error}");
+        assert!(error.contains(field), "{error}");
+    }
+}
+
 /// Recomputes sequence numbers and hashes, as a forger with the log (but not the key) could.
 fn rechain(mut entries: Vec<sanitaire_schema::LogEntry>) -> Vec<sanitaire_schema::LogEntry> {
     let mut prev = "0".repeat(64);
@@ -461,8 +492,8 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
         .store()
         .session_dir(SESSION)
         .join("session.json");
-    let hidden = state.with_extension("hidden");
-    std::fs::rename(&state, &hidden).unwrap();
+    let kept = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "{").unwrap();
     let report = broker(&fixture).cascade(SESSION, Duration::from_secs(3));
     assert_eq!(fixture.github.live_tokens(), 0, "revoked all the same");
     assert!(
@@ -485,7 +516,7 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
     );
     assert!(receipts(&fixture).is_empty());
     // Once the session can be opened again, the proof is recorded once and the receipt written.
-    std::fs::rename(&hidden, &state).unwrap();
+    std::fs::write(&state, kept).unwrap();
     let report = broker(&fixture).cascade(SESSION, Duration::from_secs(3));
     assert!(
         report.pending.is_empty() && report.errors.is_empty(),

@@ -136,13 +136,17 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
-/// The receipts the broker wrote for the gateway.
+/// The receipts the broker wrote for the gateway. One being written has another name until it is
+/// whole.
 fn receipts(home: &Path) -> Vec<Bundle> {
     std::fs::read_dir(home.join("broker/receipts"))
         .map(|entries| {
             entries
                 .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with("gateway_"))
+                .filter(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.starts_with("gateway_") && name.ends_with(".json")
+                })
                 .map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap())
                 .collect()
         })

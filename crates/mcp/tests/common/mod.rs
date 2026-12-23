@@ -50,14 +50,22 @@ fn fake_server(
     env: Vec<(String, String)>,
     generation: usize,
     version: String,
+    instructions: String,
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
-        let _ = writeln!(stdout, "{message}");
+        // Valid JSON to a JavaScript server, but not to serde_json's `Value`.
+        let line = message
+            .to_string()
+            .replace(r#""<half>""#, r#""\ud83d""#)
+            .replace(r#""<deep>""#, &("[".repeat(200) + &"]".repeat(200)));
+        let _ = writeln!(stdout, "{line}");
         let _ = stdout.flush();
     };
     // Like the SDKs, each server numbers its questions from 0.
     let mut asked: Vec<Value> = Vec::new();
+    // Calls it answers only when its input has ended.
+    let mut last: Vec<Value> = Vec::new();
     for line in BufReader::new(stdin).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -88,6 +96,7 @@ fn fake_server(
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": message["params"]["protocolVersion"],
                     "capabilities": { "tools": {} },
+                    "instructions": instructions,
                     "serverInfo": { "name": "fake", "version": version } } }));
             }
             Some("tools/list") => send(json!({ "jsonrpc": "2.0", "id": id, "result": {
@@ -100,6 +109,8 @@ fn fake_server(
                 record.lock().unwrap().calls.push(name.clone());
                 match name.as_str() {
                     "hang" => {}
+                    "half" | "deep" => send(json!({ "jsonrpc": "2.0", "id": id,
+                        "result": { "odd": format!("<{name}>") } })),
                     // Asks questions no client can answer, and takes them back as badly.
                     "malformed" => {
                         for id in [Value::Null, json!([1]), json!({})] {
@@ -118,11 +129,23 @@ fn fake_server(
                             "params": { "message": format!("question of server {generation}") } }));
                         asked.push(id);
                     }
+                    "ask-half" | "ask-deep" => {
+                        let odd = name.replace("ask-", "");
+                        send(json!({ "jsonrpc": "2.0", "id": asked.len(),
+                            "method": "elicitation/create",
+                            "params": { "message": format!("<{odd}>") } }));
+                        asked.push(id);
+                    }
                     "slow" => {
                         thread::sleep(Duration::from_millis(700));
                         send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
                     }
                     "exit" => return 3,
+                    "die" => {
+                        thread::sleep(Duration::from_millis(500));
+                        return 3;
+                    }
+                    "last" => last.push(id),
                     _ => send(
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{
                         "type": "text",
@@ -138,6 +161,10 @@ fn fake_server(
                 "error": { "code": -32601, "message": "not found" } })),
             _ => {}
         }
+    }
+    for id in last {
+        thread::sleep(Duration::from_millis(300));
+        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
     }
     0
 }
@@ -160,6 +187,8 @@ pub struct FakeSpawner {
     pub record: Arc<Mutex<Record>>,
     /// The version every server gives, instead of its place among them.
     pub version: Option<String>,
+    /// What every server says about its use.
+    pub instructions: String,
     /// How many servers can be started, if not any number.
     pub limit: Option<usize>,
     /// How many servers after the first exit as soon as they start.
@@ -179,6 +208,7 @@ impl Spawner for FakeSpawner {
             record.environments.len()
         };
         let (env, record) = (env.to_vec(), self.record.clone());
+        let instructions = self.instructions.clone();
         let version = self
             .version
             .clone()
@@ -196,7 +226,15 @@ impl Spawner for FakeSpawner {
             if broken {
                 return 1;
             }
-            fake_server(server_in, server_out, env, generation, version, record)
+            fake_server(
+                server_in,
+                server_out,
+                env,
+                generation,
+                version,
+                instructions,
+                record,
+            )
         });
         Ok(Started {
             stdin: Box::new(client_to_server),
@@ -213,6 +251,8 @@ pub struct Scripted {
     pub verdicts: VecDeque<Verdict>,
     /// How many ticks it was told about.
     pub ticks: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of them had come at each of its questions.
+    pub ticks_by_question: Arc<Mutex<Vec<usize>>>,
     /// How many of them came before the last restart was done.
     pub ticks_by_restart: Arc<std::sync::atomic::AtomicUsize>,
     /// What it was told about each restart.
@@ -227,6 +267,7 @@ impl Scripted {
             first,
             verdicts,
             ticks: Arc::default(),
+            ticks_by_question: Arc::default(),
             ticks_by_restart: Arc::default(),
             restarts: Arc::default(),
             finished: Arc::default(),
@@ -240,6 +281,8 @@ impl Policy for Scripted {
     }
 
     fn check(&mut self, _message: &Value, _busy: bool) -> Verdict {
+        let ticks = self.ticks.load(std::sync::atomic::Ordering::SeqCst);
+        self.ticks_by_question.lock().unwrap().push(ticks);
         self.verdicts.pop_front().unwrap_or(Verdict::Forward)
     }
 
@@ -291,7 +334,9 @@ impl Client {
         thread::spawn(move || {
             for line in BufReader::new(from_relay_reader).lines() {
                 let Ok(line) = line else { break };
-                if sender.send(serde_json::from_str(&line).unwrap()).is_err() {
+                // As text if it is one that `Value` does not take.
+                let message = serde_json::from_str(&line).unwrap_or(Value::String(line));
+                if sender.send(message).is_err() {
                     break;
                 }
             }

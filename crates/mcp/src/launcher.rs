@@ -132,6 +132,9 @@ struct Held {
     /// Set when the launcher revoked them because the session was fenced, so a clean session can
     /// have fresh ones; not set when an operator revoked them.
     fenced_out: bool,
+    /// Set once an operator is known to have revoked them, or those they were to replace. Then the
+    /// session gets no fresh ones.
+    stopped: bool,
 }
 
 /// Every credential the launcher was issued, so that whichever ends it, the client leaving or a
@@ -167,7 +170,7 @@ impl Leaving {
         if live.is_empty() {
             return;
         }
-        if let Some(error) = problems(&broker.revoke(&live, REVOKE_BUDGET)) {
+        if let Some(error) = problems(&broker.withdraw(&live, REVOKE_BUDGET)) {
             log(&format!(
                 "revoking the server's credentials went wrong ({error}): run `sanitaire broker verify`"
             ));
@@ -272,6 +275,9 @@ pub struct Launcher {
     renewal_failed: Option<(String, u64)>,
     /// Grants the server no longer uses, or is about to stop using, still to be revoked.
     replaced: Vec<String>,
+    /// Whether they are of a renewal that is not complete: until it is, revoking one of them is
+    /// revoking what the server holds.
+    renewing: bool,
     leaving: Arc<Leaving>,
 }
 
@@ -301,6 +307,7 @@ impl Launcher {
             renew: true,
             renewal_failed: None,
             replaced: Vec::new(),
+            renewing: false,
             guard,
             broker,
             name,
@@ -366,7 +373,7 @@ impl Launcher {
                 }
                 Err(error) => {
                     if !grants.is_empty() {
-                        let _ = broker.revoke(&grants, REVOKE_BUDGET);
+                        let _ = broker.withdraw(&grants, REVOKE_BUDGET);
                         self.replaced.extend(grants);
                     }
                     return Err(format!(
@@ -380,7 +387,9 @@ impl Launcher {
             session: Some(session.to_owned()),
             grants,
             fenced_out: false,
+            stopped: false,
         };
+        self.renewing = false;
         self.blocked = None;
         Ok(vars)
     }
@@ -423,15 +432,55 @@ impl Launcher {
         )))
     }
 
-    /// Whether a credential minted for the session, but never handed out, may still work.
-    fn refused_open(&self) -> bool {
+    /// Whether a credential minted for the session, but never handed out, was not proven dead. One
+    /// that expired since was not either.
+    fn refused_unproven(&self) -> bool {
         let (Some(broker), Some(session)) = (&self.broker, &self.held.session) else {
             return false;
         };
         let (grants, _) = broker.store().session_grants(session);
         grants
             .iter()
-            .any(|grant| grant.failed.is_some() && grant.pending())
+            .any(|grant| grant.failed.is_some() && !grant.verified())
+    }
+
+    /// Refuses, and revokes what is held, if an operator revoked what the server holds or, during a
+    /// renewal, what it held before.
+    fn refuse_stopped(&mut self, session: &str) -> Option<Verdict> {
+        if !self.held.stopped {
+            let broker = self.broker.as_ref()?;
+            let mut ids = self.held.grants.clone();
+            if self.renewing {
+                ids.extend(self.replaced.iter().cloned());
+            }
+            // Looked at before the log, which has a request first: once all of these are requested, the
+            // log says for good who asked first.
+            let requested = unrevoked(broker, &self.replaced).is_empty();
+            match broker.operator_revoked(session, &ids) {
+                Ok(false) => {
+                    self.renewing &= !requested;
+                    return None;
+                }
+                Ok(true) => self.held.stopped = true,
+                Err(error) => return Some(Verdict::Refuse(format!("sanitaire: {error}"))),
+            }
+        }
+        if !self.outstanding().is_empty() {
+            let outcome = self.revoke_held(RETIRE_BUDGET);
+            let when = if self.renewing {
+                " while it was being replaced"
+            } else {
+                ""
+            };
+            log(&format!(
+                "an operator revoked a credential of {}{when}, so the server's credentials{outcome}",
+                self.name
+            ));
+        }
+        Some(Verdict::Refuse(format!(
+            "sanitaire: {}'s credentials were revoked while the session stayed clean, by an operator; start a new session for fresh ones.",
+            self.name
+        )))
     }
 
     /// The records of what the current server holds, or which one is damaged or gone.
@@ -484,7 +533,20 @@ impl Launcher {
                 let old = self.held.grants.clone();
                 match self.issue_all(session) {
                     Ok(vars) => {
+                        // One left over from an earlier renewal that somebody has revoked since is
+                        // no part of this one.
+                        if let Some(broker) = &self.broker {
+                            self.replaced = unrevoked(broker, &self.replaced);
+                        }
                         self.replaced.extend(old);
+                        self.renewing = true;
+                        // If the log cannot be read, the next call asks again. The server must get
+                        // these first: they count as what it holds from here on.
+                        if let Some(refusal) = self.refuse_stopped(session)
+                            && self.held.stopped
+                        {
+                            return refusal;
+                        }
                         log(&format!(
                             "{}'s credentials are about to expire: restarting it with fresh ones",
                             self.name
@@ -527,15 +589,15 @@ impl Launcher {
             let dead = self
                 .records()
                 .is_ok_and(|grants| grants.iter().all(Grant::verified))
-                && !self.refused_open();
+                && !self.refused_unproven();
             return if dead {
                 " were revoked (they had been revoked already)"
             } else {
-                " were to be revoked already, but that is not proven: see `sanitaire broker verify`"
+                " were to be revoked already, but that is not proven: see `sanitaire broker status`"
             }
             .to_owned();
         }
-        let result = broker.revoke(&live, budget);
+        let result = broker.withdraw(&live, budget);
         let failed = problems(&result);
         let Ok(reports) = result else {
             return format!(
@@ -670,21 +732,38 @@ impl Policy for Launcher {
             None => {
                 let same_session = self.held.session.as_deref() == Some(current.as_str());
                 if same_session && !self.held.grants.is_empty() {
+                    if (self.held.stopped || self.renewing)
+                        && !self.held.fenced_out
+                        && let Some(refusal) = self.refuse_stopped(&current)
+                    {
+                        return refusal;
+                    }
                     match self.records() {
                         Ok(held) if held.iter().all(|grant| grant.revocation.is_none()) => {
-                            return match self.due(&held, busy) {
+                            let verdict = match self.due(&held, busy) {
                                 Renewal::Later => Verdict::Forward,
                                 Renewal::After(limit) => Verdict::Wait(limit),
                                 Renewal::Now => self.renew(&current, &held),
                             };
+                            // A renewal that failed took time, in which they may have been revoked.
+                            let revoked = verdict == Verdict::Forward
+                                && self.records().is_ok_and(|held| {
+                                    held.iter().any(|grant| grant.revocation.is_some())
+                                });
+                            if !revoked {
+                                return verdict;
+                            }
+                            if let Some(refusal) = self.refuse_stopped(&current) {
+                                return refusal;
+                            }
                         }
                         // After a fence they are replaced below, whatever became of them.
                         _ if self.held.fenced_out => {}
+                        // The session may have been fenced and released between two looks at it.
                         Ok(_) => {
-                            return Verdict::Refuse(format!(
-                                "sanitaire: {}'s credentials were revoked while the session stayed clean, by an operator; start a new session for fresh ones.",
-                                self.name
-                            ));
+                            if let Some(refusal) = self.refuse_stopped(&current) {
+                                return refusal;
+                            }
                         }
                         Err(why) => {
                             return Verdict::Refuse(format!(
@@ -726,9 +805,35 @@ impl Policy for Launcher {
                 self.name
             ));
         }
-        let replaced = std::mem::take(&mut self.replaced);
+        self.retire_replaced();
+        // Now the log says who asked first for each: an operator, or the launcher just now.
+        if self.renewing
+            && !self.held.fenced_out
+            && let Some(session) = self.held.session.clone()
+            && self.refuse_stopped(&session).is_some()
+            && !self.held.stopped
+        {
+            // The log could not be read. The next call asks it again, and is refused until it can.
+            return;
+        }
+        self.renewing = false;
+        // Those whose revocation could not even be requested are still to be revoked.
+        if let Some(broker) = &self.broker {
+            self.replaced = unrevoked(broker, &self.replaced);
+        }
+    }
+
+    fn finish(&mut self) {
+        // The server is going away; its credentials need not outlive it.
+        self.leaving.revoke_all();
+    }
+}
+
+impl Launcher {
+    /// Revokes what the server no longer uses.
+    fn retire_replaced(&mut self) {
         let Some(broker) = &self.broker else { return };
-        let live = unrevoked(broker, &replaced);
+        let live = unrevoked(broker, &self.replaced);
         if live.is_empty() {
             return;
         }
@@ -747,19 +852,14 @@ impl Policy for Launcher {
                 .join(", "),
             Err(error) => error,
         };
-        self.replaced = unrevoked(broker, &live);
+        let unrequested = unrevoked(broker, &live);
         if !open.is_empty() {
             log(&format!(
                 "revoking the credentials {} no longer uses is not finished: {open}. {}",
                 self.name,
-                goes_on(&self.replaced)
+                goes_on(&unrequested)
             ));
         }
-    }
-
-    fn finish(&mut self) {
-        // The server is going away; its credentials need not outlive it.
-        self.leaving.revoke_all();
     }
 }
 
