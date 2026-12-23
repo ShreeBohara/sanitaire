@@ -12,9 +12,12 @@
 //!
 //! A suppressed finding stays in the report with its reason, and in the counts. It only stops
 //! failing the scan.
+//!
+//! Whoever writes a start-up command decides what most of its finding says. So to accept one, all
+//! of the message has to be written down.
 
 use crate::{
-    report::{Finding, RULES},
+    report::{COMMAND, Finding, RULES},
     yaml::{self, Entry, Node},
 };
 
@@ -30,6 +33,8 @@ pub struct Suppression {
     pub file: String,
     /// Text the finding's message must contain, to accept one of several.
     pub contains: Option<String>,
+    /// The finding's whole message.
+    pub message: Option<String>,
     /// Why it is accepted.
     pub reason: String,
     /// The line it is written on.
@@ -46,6 +51,10 @@ impl Suppression {
                 .contains
                 .as_ref()
                 .is_none_or(|text| finding.message.contains(text))
+            && self
+                .message
+                .as_ref()
+                .is_none_or(|text| finding.message == *text)
     }
 }
 
@@ -77,7 +86,7 @@ pub fn parse(source: &str) -> (Vec<Suppression>, Vec<String>) {
 }
 
 fn suppression(entry: &Node) -> Result<Suppression, String> {
-    let known = ["rule", "file", "contains", "reason"];
+    let known = ["rule", "file", "contains", "message", "reason"];
     if let Some(Entry { key, .. }) = entry
         .entries()
         .iter()
@@ -97,14 +106,22 @@ fn suppression(entry: &Node) -> Result<Suppression, String> {
     if !RULES.iter().any(|known| known.id == rule) {
         return Err(format!("there is no rule `{rule}`"));
     }
-    let contains = field("contains");
-    if entry.get("contains").is_some() && contains.is_none() {
-        return Err("`contains` is empty".to_owned());
+    let optional = |key: &str| match field(key) {
+        None if entry.get(key).is_some() => Err(format!("`{key}` is empty")),
+        text => Ok(text),
+    };
+    let message = optional("message")?;
+    if rule == COMMAND && message.is_none() {
+        return Err(format!(
+            "a suppression of {COMMAND} needs a `message`: all that the finding says, such as \
+             `message: |-` with the text on the next line"
+        ));
     }
     Ok(Suppression {
         rule,
         file: required("file")?.trim_start_matches("./").to_owned(),
-        contains,
+        contains: optional("contains")?,
+        message,
         reason: required("reason")?,
         line: entry.line,
     })
@@ -113,6 +130,7 @@ fn suppression(entry: &Node) -> Result<Suppression, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Location;
 
     #[test]
     fn a_suppression_needs_a_rule_a_file_and_a_reason() {
@@ -132,5 +150,51 @@ mod tests {
         );
         assert_eq!(parse("suppres: []\n").1.len(), 2);
         assert_eq!(parse("a: [\n").1.len(), 1);
+    }
+
+    #[test]
+    fn a_whole_message_is_compared_exactly() {
+        let entry = |rule: &str, rest: &str| {
+            parse(&format!(
+                "suppress:\n  - rule: {rule}\n    file: a.json\n    reason: x\n{rest}"
+            ))
+        };
+        // A message has quotes, colons and the like in it, which mean nothing in such a block.
+        let message = r#"It runs, "once": 'a' # b: `x "\t" ${Y} & z`."#;
+        let block = format!("    message: |-\n      {message}\n");
+        for rule in [COMMAND, "SAN204"] {
+            let (found, problems) = entry(rule, &block);
+            assert!(problems.is_empty(), "{problems:?}");
+            for (text, is_covered) in [
+                (message.to_owned(), true),
+                (format!("{message} "), false),
+                (format!("It is new. {message}"), false),
+                (message.replace("b: ", ""), false),
+            ] {
+                let location = Location {
+                    file: "a.json".to_owned(),
+                    line: 1,
+                    column: 1,
+                };
+                let finding = Finding::new(COMMAND, text, location, Vec::new());
+                let finding = Finding { rule, ..finding };
+                assert_eq!(found[0].covers(&finding), is_covered, "{}", finding.message);
+            }
+        }
+        // What the end of a message says is up to whoever wrote the command.
+        for rest in ["", "    contains: '`x`.'\n"] {
+            let (found, problems) = entry(COMMAND, rest);
+            assert!(found.is_empty());
+            assert_eq!(
+                problems,
+                [
+                    "line 2: a suppression of SAN205 needs a `message`: all that the finding says, \
+                     such as `message: |-` with the text on the next line"
+                ]
+            );
+            assert_eq!(entry("SAN204", rest).0.len(), 1);
+        }
+        let empty = entry("SAN204", "    message: ' '\n");
+        assert_eq!(empty.1, ["line 2: `message` is empty"]);
     }
 }

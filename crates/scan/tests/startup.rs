@@ -1836,31 +1836,52 @@ fn personal_settings_count_only_under_version_control() {
 
 #[test]
 fn an_accepted_command_comes_back_when_it_changes() {
-    let accepted = json!({"suppress": [{
-        "rule": "SAN205",
-        "file": ".claude/settings.json",
-        "reason": "It checks the tools that the project needs.",
-        "contains": "trusted: `node check.js`.",
-    }]});
+    let scan = |name: &str, hook: &Value, accepted: &str| {
+        let settings = json!({"hooks": {"SessionStart": [{"hooks": [hook]}]}});
+        let files = [
+            (".claude/settings.json", settings),
+            (".sanitaire-scan.yml", json!(accepted)),
+        ];
+        repository(name, &files)
+    };
+    let entry = |rest: &str| {
+        format!(
+            "suppress:\n  - rule: SAN205\n    file: .claude/settings.json\n    \
+             reason: It checks the tools that the project needs.\n{rest}"
+        )
+    };
+    let hook = json!({"command": "node check.js \"$X\" # 'a': b"});
+    let report = scan("accepted", &hook, "suppress: []\n");
+    let message = &commands(&report)[0].message;
+    let accepted = entry(&format!("    message: |-\n      {message}\n"));
+    let command = hook["command"].as_str().unwrap();
     for (index, (hook, is_accepted)) in [
-        (json!({"command": "node check.js"}), true),
-        (json!({"command": "node check.js && node more.js"}), false),
+        (hook.clone(), true),
+        (json!({"command": "node check.js"}), false),
+        (json!({"command": command, "windows": "more.exe"}), false),
         (
-            json!({"command": "node check.js", "windows": "more.exe"}),
+            json!({"command": format!("cd .github && {command}")}),
             false,
         ),
-        (json!({"command": "cd .github && node check.js"}), false),
+        // The command can say all that stands before the end.
+        (
+            json!({"command": format!("node more.js # {}", message.trim_end_matches("`."))}),
+            false,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let settings = json!({"hooks": {"SessionStart": [{"hooks": [hook]}]}});
-        let files = [
-            (".claude/settings.json", settings),
-            (".sanitaire-scan.yml", accepted.clone()),
-        ];
-        let report = repository(&format!("accepted-{index}"), &files);
+        let report = scan(&format!("accepted-{index}"), &hook, &accepted);
         assert_eq!(report.suppressed.len(), usize::from(is_accepted));
         assert_eq!(commands(&report).is_empty(), is_accepted, "{hook}");
     }
+    // The end alone does not count.
+    let end = entry("    contains: \"trusted: `node check.js\"\n");
+    let report = scan("accepted-by-its-end", &hook, &end);
+    assert_eq!(commands(&report).len(), 1);
+    let unread = report.findings.iter().find(|one| one.rule == "SAN301");
+    let unread = unread.unwrap();
+    assert_eq!(unread.location.file, ".sanitaire-scan.yml");
+    assert!(unread.message.contains("needs a `message`"), "{unread:#?}");
 }

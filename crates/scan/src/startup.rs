@@ -13,7 +13,7 @@ use crate::{
     follow::{self, Repo},
     json::{Json, Lines, Value},
     launch::{Launch, launches, plain, servers, words},
-    report::{Finding, Location, Note, Severity},
+    report::{COMMAND, Finding, Location, Note, Severity},
     shown::{self, name},
     signs::{self, Place, When},
     tasks::{Tasks, names, runs_itself},
@@ -387,7 +387,7 @@ impl<'r> Startup<'r> {
         let message = format!("{what}{verdict}: {commands}.");
         if file.seen.insert(message.clone()) {
             let location = file.locate(at);
-            let finding = Finding::new("SAN205", message, location, Vec::new());
+            let finding = Finding::new(COMMAND, message, location, Vec::new());
             self.findings.push(finding.with_severity(severity));
         }
     }
