@@ -38,6 +38,13 @@ pub struct Options {
     pub command: Vec<OsString>,
 }
 
+/// Tells the user something on standard error. Once Claude Code has died nobody reads it, and a
+/// failed write must not stop the launcher (`eprintln!` panics): it has credentials to revoke.
+fn log(message: &str) {
+    use io::Write as _;
+    let _ = writeln!(io::stderr(), "sanitaire mcp: {message}");
+}
+
 /// Runs a server behind the launcher on this process's standard input and output, until the
 /// client goes away or the server exits. Returns the exit code to leave with.
 ///
@@ -54,20 +61,20 @@ pub fn run(options: Options) -> io::Result<i32> {
     };
     let parent: Vec<(String, String)> = std::env::vars().collect();
     let base = if options.keep_env {
-        eprintln!(
-            "sanitaire mcp: {} gets the whole environment (--keep-env)",
+        log(&format!(
+            "{} gets the whole environment (--keep-env)",
             options.name
-        );
+        ));
         parent
     } else {
         let built = env::build(parent, &options.env);
         if !built.withheld.is_empty() {
-            eprintln!(
-                "sanitaire mcp: withheld {} environment variables from {}: {}",
+            log(&format!(
+                "withheld {} environment variables from {}: {}",
                 built.withheld.len(),
                 options.name,
                 built.withheld.join(", ")
-            );
+            ));
         }
         built.vars
     };

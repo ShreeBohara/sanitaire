@@ -10,7 +10,7 @@ use sanitaire_broker::{Broker, CascadeReport, IssueRequest, store::Grant};
 use sanitaire_guard::{Env, engine::now_ms, ops};
 use serde_json::Value;
 
-use crate::{env, proxy::Policy, proxy::Verdict};
+use crate::{env, log, proxy::Policy, proxy::Verdict};
 
 /// How long the launcher waits for the guard to confirm the session before starting the server
 /// without broker credentials. `SessionStart` comes one to two seconds after the server starts.
@@ -275,10 +275,6 @@ impl std::fmt::Debug for Launcher {
             .field("credentials", &self.credentials)
             .finish_non_exhaustive()
     }
-}
-
-fn log(message: &str) {
-    eprintln!("sanitaire mcp: {message}");
 }
 
 impl Launcher {

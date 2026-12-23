@@ -133,7 +133,7 @@ fn started(fixture: &Fixture) -> (Child, std::process::ChildStdin) {
         .env("CLAUDE_CODE_SESSION_ID", SESSION)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -204,5 +204,32 @@ fn killed_at_claude_codes_timings_the_launcher_leaves_a_request_that_another_ses
     let later = "e2f4a6c8-1b3d-4f5a-8c7e-9d0b2a4c6e80";
     fixture.start(later);
     fixture.hook(later, "Stop", &json!({ "stop_hook_active": false }));
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// What its death does to the launcher: no signal, and every pipe closed, standard error too. The
+/// launcher says that it renews, and revokes both credentials when it finds the client gone.
+#[test]
+fn a_renewal_while_claude_code_dies_leaves_no_credential() {
+    let fixture = Fixture::new();
+    let (mut child, mut stdin) = started(&fixture);
+    let grants = fixture.env.state.join("broker/grants");
+    let path = std::fs::read_dir(grants).unwrap().next().unwrap().unwrap();
+    let mut grant: Value = serde_json::from_slice(&std::fs::read(path.path()).unwrap()).unwrap();
+    let now = sanitaire_guard::engine::now_ms();
+    grant["issued_ms"] = json!(now - 3_300_000);
+    grant["expires_ms"] = json!(now + 240_000);
+    std::fs::write(path.path(), grant.to_string()).unwrap();
+    drop(child.stderr.take());
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "whoami", "arguments": {} } })
+    )
+    .unwrap();
+    drop(stdin);
+    child.wait().unwrap();
+    assert_eq!(fixture.github.state.lock().unwrap().tokens.len(), 2);
     assert_eq!(fixture.github.live_tokens(), 0);
 }
