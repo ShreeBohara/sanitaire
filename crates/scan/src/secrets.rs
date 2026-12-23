@@ -361,7 +361,10 @@ fn matches(text: &str) -> Vec<(Secret, Range<usize>)> {
 
 /// The parts of `text` that [`mask`] hides.
 pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
-    let users = URL_USERINFO.captures_iter(text).filter_map(user);
+    let users = URL_USERINFO.captures_iter(text).filter_map(|hit| {
+        let user = hit.name("scheme")?.end()..hit.get(0)?.end() - 1;
+        Some(user)
+    });
     let found = matches(text).into_iter().map(|(_, value)| value);
     users.chain(found).collect()
 }
@@ -370,53 +373,35 @@ pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
 /// and anything a detector matches.
 #[must_use]
 pub fn mask(text: &str) -> String {
-    mask_unless(text, |_| false, |_, _| false)
+    let masked = URL_USERINFO.replace_all(text, "${scheme}***@").into_owned();
+    let found = find(&masked);
+    redacted(masked, found)
 }
 
-/// The same without what has to stay: a user or a password in a URL for which `is_code`, and the
-/// other passwords that `keep` wants to see, given the text and their place.
-pub(crate) fn mask_unless(
-    text: &str,
-    is_code: impl Fn(&str) -> bool,
-    keep: impl Fn(&str, Range<usize>) -> bool,
-) -> String {
-    let mut masked = String::new();
-    let mut end = 0;
-    for user in URL_USERINFO.captures_iter(text).filter_map(user) {
-        masked.push_str(&text[end..user.start]);
-        end = user.end;
-        let mut parts = text[user].splitn(2, ':').collect::<Vec<_>>();
-        if parts.iter().any(|part| is_code(part)) {
-            for part in parts.iter_mut().filter(|part| !is_code(part)) {
-                *part = "***";
-            }
-            masked.push_str(&parts.join(":"));
-        } else {
-            masked.push_str("***");
-        }
-    }
-    masked.push_str(&text[end..]);
-    let found = matches(&masked).into_iter().filter(|(secret, value)| {
-        let is_password = value.len() < secret.length;
-        !(is_password && keep(&masked, value.clone()))
-    });
-    let mut found = found.map(|(secret, _)| secret).collect::<Vec<_>>();
+fn redacted(mut text: String, mut found: Vec<Secret>) -> String {
     // Replace from the end so earlier offsets stay valid; skip overlapping matches.
     found.sort_by_key(|secret| std::cmp::Reverse(secret.offset));
-    let mut limit = masked.len();
+    let mut limit = text.len();
     for secret in found {
         let end = secret.offset + secret.length;
         if end <= limit {
-            masked.replace_range(secret.offset..end, &secret.redacted);
+            text.replace_range(secret.offset..end, &secret.redacted);
             limit = secret.offset;
         }
     }
-    masked
+    text
 }
 
-/// Where the userinfo of a URL is.
-fn user(hit: Captures<'_>) -> Option<Range<usize>> {
-    Some(hit.name("scheme")?.end()..hit.get(0)?.end() - 1)
+/// `text` with every token masked whose form says what it is, and where passwords stand in that,
+/// such as after `sshpass -p`.
+pub(crate) fn without_tokens(text: String) -> (String, Vec<Range<usize>>) {
+    let is_token = |(secret, value): &(Secret, Range<usize>)| value.len() == secret.length;
+    let tokens = matches(&text).into_iter().filter(is_token);
+    let tokens = tokens.map(|(secret, _)| secret).collect();
+    let text = redacted(text, tokens);
+    let passwords = matches(&text).into_iter().filter(|found| !is_token(found));
+    let passwords = passwords.map(|(_, value)| value).collect();
+    (text, passwords)
 }
 
 #[allow(clippy::expect_used)]

@@ -8,7 +8,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    named::{self, Value},
+    named::{self, QUOTES, Value},
     secrets,
 };
 
@@ -127,7 +127,6 @@ pub(crate) fn without_keys(text: &str) -> String {
 
 /// The parts of a value that are written out. What a command in it prints is not.
 fn literals(value: &str) -> Vec<Range<usize>> {
-    const QUOTES: [char; 3] = ['\'', '"', '\\'];
     let commands = COMMANDS.find_iter(value).map(|command| command.range());
     let mut commands = commands.peekable();
     if commands.peek().is_none() {
@@ -146,15 +145,25 @@ fn literals(value: &str) -> Vec<Range<usize>> {
     found
 }
 
-/// `text` with a mask in place of the `values` that cannot be commands.
-fn hide(text: &str, values: Vec<Value>) -> String {
+/// `text` with a `mask` in place of the `values` that cannot be commands. The quotes in them stay,
+/// because they tell what is text and what is code.
+fn hide(text: &str, values: Vec<Value>, mask: &str) -> String {
     let mut out = String::new();
     let mut end = 0;
     for Value { range, is_code } in values {
-        if !is_code && range.start >= end {
-            out.push_str(&text[end..range.start]);
-            out.push_str(MASK);
-            end = range.end;
+        // They may overlap.
+        let mut start = range.start.max(end);
+        if is_code || start >= range.end {
+            continue;
+        }
+        for part in text[start..range.end].split(QUOTES) {
+            // So does what stands between a name and its password.
+            if !["", ":"].contains(&part) {
+                out.push_str(&text[end..start]);
+                out.push_str(mask);
+                end = start + part.len();
+            }
+            start += part.len() + 1;
         }
     }
     out + &text[end..]
@@ -162,11 +171,23 @@ fn hide(text: &str, values: Vec<Value>) -> String {
 
 /// `text` with credentials masked. What may be a command stays.
 fn masked(text: &str) -> String {
-    let text = secrets::mask_unless(text, named::may_be_code_in_url, |text, value| {
-        named::may_be_code(&text[value.clone()]) || named::may_be_code(named::around(text, value))
-    });
-    let values = named::values(&text, false);
-    hide(&text, values)
+    let logins = named::logins(text).into_iter();
+    let logins = logins
+        .map(|range| Value {
+            range,
+            is_code: false,
+        })
+        .collect();
+    let (text, passwords) = secrets::without_tokens(hide(text, logins, "***"));
+    let mut values = named::values(&text, false);
+    values.extend(passwords.into_iter().map(|range| {
+        // The one in a URL is no login if it is still here.
+        let is_in_url = text[range.end..].starts_with('@');
+        let is_code = is_in_url || named::may_be_code(named::around(&text, range.clone()));
+        Value { range, is_code }
+    }));
+    values.sort_by_key(|value| value.range.start);
+    hide(&text, values, MASK)
 }
 
 /// `text` with letters that mean nothing in place of what looks like a secret. A shell does the
@@ -174,6 +195,7 @@ fn masked(text: &str) -> String {
 /// prints a credential.
 pub(crate) fn neutral(text: &str, is_helper: bool) -> String {
     let mut hidden = secrets::hidden(text);
+    hidden.extend(named::logins(text));
     let named = named::values(text, false).into_iter();
     hidden.extend(named.map(|value| value.range));
     if is_helper {
@@ -193,7 +215,7 @@ pub(crate) fn neutral(text: &str, is_helper: bool) -> String {
         while let Some(range) = hidden.next_if(|range| range.start <= at) {
             end = end.max(range.end);
         }
-        let is_shown = at >= end || ['\'', '"', '\\'].contains(&c);
+        let is_shown = at >= end || QUOTES.contains(&c);
         if is_shown { c } else { BLANK }
     });
     letters.collect()
@@ -202,7 +224,7 @@ pub(crate) fn neutral(text: &str, is_helper: bool) -> String {
 /// `text` without what it prints. The output of a command such as Claude Code's `apiKeyHelper` is
 /// a credential. As in [`masked`], what may be a command stays.
 fn without_output(text: &str) -> String {
-    hide(text, printed(text, 4))
+    hide(text, printed(text, 4), MASK)
 }
 
 /// The texts that `text` prints. Those in quotes may print others, up to a `depth`.
@@ -354,7 +376,7 @@ mod tests {
         }
         // Of a password, not even the hash is given.
         let password = |word: &str| command(&format!("tool --password={word}"), false);
-        assert_eq!(password("hunter2hunter"), "`tool --pa********`");
+        assert_eq!(password("hunter2hunter"), "`tool --password=********`");
         assert_eq!(password("hunter2hunter"), password("Secret99"));
     }
 
@@ -364,13 +386,16 @@ mod tests {
             ("ACME_KEY=abc ./start", "ACME_KEY=******** ./start"),
             (
                 "export API_TOKEN='it'\\''s' PORT=80 && x",
-                "export API_TOKEN=******** PORT=80 && x",
+                "export API_TOKEN='********'\\''********' PORT=80 && x",
             ),
             (
                 "sh -c \"DB_PASSWORD='abc' x\"",
                 "sh -c \"DB_PASSWORD='********' x\"",
             ),
-            ("KEY=\"abc\"def'ghi' x", "KEY=******** x"),
+            (
+                "KEY=\"abc\"def'ghi' x",
+                "KEY=\"********\"********'********' x",
+            ),
             ("sh -c 'KEY=abc' && x", "sh -c 'KEY=********' && x"),
             (
                 "['KEY=abc', 'x'] ['KEY=abc','x']",
@@ -409,6 +434,12 @@ mod tests {
                 "open 'http://localhost:80/?a=1&token=abc'",
                 "open 'http://localhost:80/?a=1&token=********'",
             ),
+            // The form or the place says it, too.
+            ("x AKIAABCDEFGHIJKLMNOP", "x AKIA********"),
+            (
+                "sshpass -p \"abcdef\" x; mysql -u me -pabcdef --token abc; x postgres://me:abcdef@db",
+                "sshpass -p \"********\" x; mysql -u me -p******** --token ********; x postgres://***@db",
+            ),
             // Every way to give something a name.
             (
                 "setx API_KEY abc; setx /M API_KEY \"abc\"",
@@ -441,8 +472,12 @@ mod tests {
                  -d \"{\\\"token\\\": \\\"********\\\"}\"",
             ),
             (
+                "API_TOKEN='Bearer abc' curl -d '{\"password\": \"ab\\\"cd\"}' x",
+                "API_TOKEN='Bearer ********' curl -d '{\"password\": \"********\\\"********\"}' x",
+            ),
+            (
                 "curl -H 'Cookie: a=b' -H x-api-key:abc --header=\"X-Auth: it's\"",
-                "curl -H 'Cookie: ********' -H x-api-key:******** --header=\"X-Auth: ********\"",
+                "curl -H 'Cookie: ********' -H x-api-key:******** --header=\"X-Auth: ********'********\"",
             ),
             (
                 "printf \"API_KEY: abc\\nX: y\"; { password: \"abc\", token: 'abc' }",
@@ -467,8 +502,88 @@ mod tests {
                 "x https://***@example.com https://***@example.com/x.js",
             ),
             (
-                "x https://me:$ACME_PW@example.com https://${ACME_TOKEN}@example.com/x",
-                "x https://***:$ACME_PW@example.com https://${ACME_TOKEN}@example.com/x",
+                "x https://me:pa%40ss%21@example.com postgres://me:a1#b?c@db/x https://a$$b@c",
+                "x https://me:***@example.com postgres://me:***@db/x https://***@c",
+            ),
+            (
+                "x smtp://me@example.com:abc@a.b:25 https://me:p@ss@a.b/c@d https://me:a#b\\c@a.b?d@e",
+                "x smtp://***@***@a.b:25 https://***@***@a.b/c@d https://me:***\\***@a.b?d@e",
+            ),
+            (
+                "x https://\"me\":'a:b'@a.b \"https://me:\"abc\"@a.b\" https://me:a\"b\"c@a.b ${X}://me:abc@a.b",
+                "x https://\"***\":'***'@a.b \"https://***\"***\"@a.b\" https://me:***\"***\"***@a.b ${X}://***@a.b",
+            ),
+            (
+                "x '{\"a\":\"https://me:abc@a.b\",\"b\":\"me@a.b\",\"c\":\"https:\\/\\/me:abc@a.b\\/c\"}'",
+                "x '{\"a\":\"https://***@a.b\",\"b\":\"me@a.b\",\"c\":\"https:\\/\\/***@a.b\\/c\"}'",
+            ),
+            // One of them may come from elsewhere.
+            (
+                "x https://$ME:abc@a.b https://${ME:-x:y}:abc@a.b https://%ME%:abc@a.b http://:abc@a",
+                "x https://$ME:***@a.b https://${ME:-x:y}:***@a.b https://%ME%:***@a.b http://***@a",
+            ),
+            (
+                "x https://$(id -un):abc@a.b https://`id -un`:abc@a.b https://$(a $(b c@d)):abc@a.b",
+                "x https://$(id -un):***@a.b https://`id -un`:***@a.b https://$(a $(b c@d)):***@a.b",
+            ),
+            (
+                "x https://${ME:?no}:abc@a.b https://${ME##*/}:abc@a.b https://${ME:-${YOU#@}}:abc@a.b",
+                "x https://${ME:?no}:***@a.b https://${ME##*/}:***@a.b https://${ME:-${YOU#@}}:***@a.b",
+            ),
+            (
+                "x https://me:$PW@a.b https://me:$(id:pw)@a.b https://$env:ME:abc@a.b https://$PW:@a.b",
+                "x https://me:$PW@a.b https://me:$(id:pw)@a.b https://$env:ME:***@a.b https://$PW:@a.b",
+            ),
+            (
+                "x https://me:pa$word@a.b https://me:ab$(c)d@a.b https://$(a b | c)d:e@a.b https://$ME:a$$b$@a.b",
+                "x https://me:***$word@a.b https://me:***$(c)d@a.b https://$(a b | c)d:***@a.b https://$ME:***$@a.b",
+            ),
+            (
+                "x \"https://me:\"$PW\"@a.b\" https://\"$ME\":abc@a.b https://me:%C3%A9t@a.b https://$(a (b (c))):d@a.b",
+                "x \"https://me:\"$PW\"@a.b\" https://\"$ME\":***@a.b https://me:***@a.b https://$(a (b (c))):***@a.b",
+            ),
+            // So may a part of the host, or its end.
+            (
+                "x https://example.com:80$S@a.b https://[::1]:80$S@a.b https://$A:b$C.example.com$D@a.b",
+                "x https://example.com:***$S@a.b https://[::1]:***$S@a.b https://$A:***$C.example.com$D@a.b",
+            ),
+            (
+                "x https://me:b%PW%@a.b https://me:b%PW:~1%c@a.b https://me:b%21c%21@a.b https://me:%ab%cd%@a.b",
+                "x https://me:***%PW%@a.b https://me:***%PW:~1%c@a.b https://me:***@a.b https://me:***@a.b",
+            ),
+            // Each part before an `@` counts on its own.
+            (
+                "x https://me:b@example.com$S@a.b https://:@example.com%S%@a.b https://$A:b@example.com$S@a.b",
+                "x https://***@example.com$S@a.b https://:@example.com%S%@a.b https://$A:***@example.com$S@a.b",
+            ),
+            (
+                "x smtp://me@example.com:b$S@a.b https://me:$S@b@a.b https://me:b@example.com#@a.b",
+                "x smtp://***@example.com:***$S@a.b https://me:$S@***@a.b https://***@example.com#@a.b",
+            ),
+            (
+                "x https://me:P@ssw0rd!@a.b https://m%C3%BCller:abc@a.b https://example.com:~+:@a.b https://$S@b@a.b",
+                "x https://***@***@a.b https://m%C3%BCller:***@a.b https://example.com:***@a.b https://$S@***@a.b",
+            ),
+            (
+                "x https://me:12!3!@a.b https://me:b!c!d@a.b https://me:'b\"c'@a.b https://me:b*c@d@a.b",
+                "x https://me:***!3!@a.b https://me:***@a.b https://me:'***\"***'@a.b https://me:***@***@a.b",
+            ),
+            // The quotes in them stay.
+            (
+                "x \"https://me:abc\"@a.b https://me:'a\"b\"-c'@a.b https://me:'-a'@a.b https://me:\"a@a.b\"",
+                "x \"https://***\"@a.b https://me:'***\"***\"***'@a.b https://***'***'@a.b https://***\"***@a.b\"",
+            ),
+            (
+                "echo \"https://me:a\"$X\"@a.b\"; id; \"\" && x https://me:\"a$X\"@a.b https://m[e:abc@a.b",
+                "echo \"https://me:***\"$X\"@a.b\"; id; \"\" && x https://me:\"***$X\"@a.b https://m[e:***@a.b",
+            ),
+            (
+                "x https://me:$(curl https://me:abc@a.b/c)@d https://${X:-https://me:`x https://e:f@g`@a.b}@d",
+                "x https://me:$(curl https://***@a.b/c)@d https://${X:-https://me:`x https://***@g`@a.b}@d",
+            ),
+            (
+                "x https://$(curl https://me:abc@a.b/c):def@d",
+                "x https://$(curl https://***@a.b/c):***@d",
             ),
         ] {
             assert_eq!(command(text, false), format!("`{shown}`"));
@@ -483,7 +598,26 @@ mod tests {
             "API_KEY=a\\ b KEY=node\\x20evil TOKEN=evil.js SECRET=bin/evil PASS=https://example.com x",
             "x --key certs/dev.key --token x@example.com --password 'python3 evil' --auth a(b)",
             "PGPASSWORD='python3 evil' x https://;node${IFS}evil;@example.com",
+            "x https://$ME:$PW@example.com https://${ACME_TOKEN}@example.com https://%PW%@a.b",
+            "x https://$(npx${IFS}npm:evil@1.0.0) https://$X$IFS:evil@1.0.0 https://a;npx:evil@1.0.0",
+            "x https://a${IFS}npm:evil@1.0.0 https://a$IFS$1npm:evil@1.0.0 https://${A:-{b}}:c@d",
+            "x https://me:a/b@a.b https://me:'a b'@a.b https://me:a`b@a.b https://me:`cat a/b`@a.b",
+            // Here the host is `example.com`.
+            "x https://example.com#@example.org/x.sh https://example.com?@example.org/x.sh",
+            "x https://example.com:443?a@b https://example.com:#@b 'https://example.com:80\\@b' x",
+            "x https://[::1]?a@example.org GIT+HTTPS://example.com?a:b@example.org",
+            "x tftp://example.com?@example.org https://$(a b):$(c d)#e@example.org https://$env:A?b@c",
+            "x https://example.com$S@a.b https://example.com%S%@a.b https://example.com!S:~0,1!@a.b",
+            "x https://example.com:$P?x@a.b https://example.com:%P%?x@a.b https://[::1]$S@a.b",
+            "x https://example.com*@a.b https://example.com[!a]@a.b https://example.com,x@a.b",
+            "x https://example.com%i@a.b https://example.com%C3%@a.b https://example.com!2!@a.b",
+            "x https://example.com$@/x@a.b https://example.com$*@a.b https://example.com$1@a.b",
+            "x postgres://me:12#abc@a.b https://example.com:80?@a.b https://[::1]:80?a@b",
+            "x '{\"a\":\"https://example.com\",\"b\":\"me@a.b\"}' '{\"https://example.com\":\"me@a.b\"}'",
+            "x https://@example.com https://example.com/$(id -un)@b https://\"\"@a.b",
+            "python3 -c \"f('https://example.com'or'me@a.b')\"",
             "node -e \"x.token=y(); if (key==='abc') key = z; x({key: y, token})\"",
+            r#"x '{"token": a{b}, "key": ${X}}'"#,
             "npm run auth:login && php artisan key:generate && curl -H 'X-Key: a b' -u 'me:a b'",
             "x --auth basic --token= --password-stdin && AWS_ACCESS_KEY_ID=abc SSH_AUTH_SOCK=abc x",
             "API_TOKEN=\"Bearer $ACME_TOKEN\" SSH_KEY=$HOME/.ssh/id OTHER_KEY=%ACME_KEY% x",
@@ -499,6 +633,11 @@ mod tests {
         ] {
             assert_eq!(command(text, false), format!("`{text}`"));
         }
+        // No value goes on in the next line.
+        assert_eq!(
+            masked("x -H \"X-Key: abc\nY: b\""),
+            "x -H \"X-Key: ********\nY: b\""
+        );
         // Values in values are looked into, but not without end.
         let many = "KEY=$x:".repeat(1000);
         assert_eq!(masked(&many), many);
@@ -520,6 +659,10 @@ mod tests {
             (
                 "x https://me:$(get-password)@example.com",
                 "x https://xxx$(get-password)@example.com",
+            ),
+            (
+                "x https://$(get user):pw@example.com",
+                "x https://$(get user):xx@example.com",
             ),
             ("node server.js", "node server.js"),
             ("echo my-own-key | sh", "echo my-own-key | sh"),
@@ -577,6 +720,7 @@ mod tests {
                 "python3 -c 'print(\"my-own-key\")'",
                 "python3 -c 'print(\"********\")'",
             ),
+            ("echo 'echo my-own-key' | sh", "echo 'echo ********' | sh"),
         ] {
             assert_eq!(command(text, true), format!("`{shown}`"));
             assert_eq!(command(text, false), format!("`{text}`"));
@@ -595,6 +739,7 @@ mod tests {
             "source .env && echo \"$ACME_API_KEY\"",
             "echo \"$(cat ~/.acme/api-key)\"",
             "cmd /c echo %ACME_API_KEY%",
+            "cmd /c echo %ACME_USER%:%ACME_API_KEY%",
             "cat ~/.acme/api-key 2>/dev/null || security find-generic-password -s acme -w",
             "python3 -c \"import json,os;print(json.load(open(os.path.expanduser('~/a.json')))['key'])\"",
         ] {
