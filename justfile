@@ -72,10 +72,13 @@ test: && test-contextforge
     uv run pytest
     pnpm -r run test
 
-# The ContextForge plugin's tests, against the `sanitaire` binary (cpex is stood in unless installed)
-test-contextforge:
+# The date fixes every package uv picks, so the result changes only when this file does.
+# The ContextForge plugin's tests, against the `sanitaire` binary (cpex is stood in unless given a version)
+test-contextforge cpex="":
     cargo build --locked -p sanitaire-cli
-    cd python/contextforge && SANITAIRE_BIN=../../target/debug/sanitaire uv run --no-project --with httpx2 --with cryptography --with pydantic --with pytest pytest -q
+    cd python/contextforge && SANITAIRE_BIN=../../target/debug/sanitaire uv run --no-project \
+        --exclude-newer 2026-12-15T00:00:00Z {{ if cpex == "" { "" } else { "--with cpex==" + cpex } }} \
+        --with httpx2 --with cryptography --with pydantic --with pytest pytest -q -rP
 
 # Run the property tests with a million cases each (slow)
 proptest-deep:
@@ -129,15 +132,19 @@ eval: eval-coding eval-agentdojo eval-mcphunt
 replays:
     python3 eval/incidents/run.py
 
+# --target: cargo-fuzz builds for the target it was itself built for unless told otherwise. The
+# prebuilt one for Linux is a static musl binary, and the address sanitizer cannot link statically.
+# -timeout: an input that takes two minutes is a finding too. By default libFuzzer waits twenty.
 # Fuzz one target with a nightly toolchain, seeded from fuzz/seeds (needs cargo-fuzz)
 fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
-    cd fuzz && cargo +nightly fuzz run {{target}} -O corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}}
+    cd fuzz && cargo +nightly fuzz run {{target}} -O --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}} -timeout=120
 
-# Lint the GitHub Actions workflows
+# Lint the GitHub Actions workflows, and test the rule behind CI's one required status
 lint-actions:
     actionlint
     zizmor --offline .
+    python3 -m unittest discover -s .github/scripts
 
 # Download the pinned TLA+ tools and verify their checksum
 tla-setup:

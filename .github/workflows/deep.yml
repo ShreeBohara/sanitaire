@@ -1,11 +1,17 @@
 # Slow assurance jobs, run weekly and on demand: fuzzing every untrusted-input target, and the
-# kernel's property tests at a million cases each. Same hardening as ci.yml.
+# kernel's property tests at a million cases each. A pull request that changes how we fuzz also
+# fuzzes each target for a minute. Same hardening as ci.yml.
 name: Deep checks
 
 on:
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "justfile"
+      - ".github/workflows/deep.yml"
 
 permissions: {}
 
@@ -19,8 +25,29 @@ env:
   CARGO_FUZZ_VERSION: "0.13.2"
 
 jobs:
+  # Read from the directory, so that a new target cannot be left out. An empty list fails the run.
+  targets:
+    name: List the fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # check out the repository
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List fuzz/fuzz_targets
+        id: list
+        run: |
+          targets="$(cd fuzz/fuzz_targets && printf '%s\n' *.rs | jq -Rnc '[inputs | rtrimstr(".rs")]')"
+          echo "targets=${targets}" | tee -a "${GITHUB_OUTPUT}"
+
   fuzz:
     name: Fuzz ${{ matrix.target }}
+    needs: targets
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -28,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [handle_json, verify_token, verify_delegation, gateway_messages, policies, evidence]
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,13 +67,36 @@ jobs:
         uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: just@${{ env.JUST_VERSION }},cargo-fuzz@${{ env.CARGO_FUZZ_VERSION }}
-      - name: Fuzz for ten minutes
+      # This log is public, and libFuzzer prints any input that breaks a target. So it shows the
+      # build if that fails, the fuzzer's progress, and for a broken target only its name.
+      # Its limit is shorter than the job's: a job that runs over counts as cancelled, not failed.
+      - name: Fuzz
+        timeout-minutes: 25
         env:
           TARGET: ${{ matrix.target }}
-        run: just fuzz "${TARGET}" 600
+          FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || '600' }}
+        run: |
+          log="${RUNNER_TEMP}/fuzz.log"
+          status=0
+          just fuzz "${TARGET}" "${FUZZ_SECONDS}" > "${log}" 2>&1 || status=$?
+          if ! grep -q '^INFO: Seed: ' "${log}"; then
+            cat "${log}"
+            echo "::error::${TARGET} never started fuzzing"
+            exit 1
+          fi
+          grep -E '^(#[0-9]+[[:space:]]+(INITED|pulse|DONE)|Done [0-9]+ runs)' "${log}" || true
+          if [ "${status}" -ne 0 ]; then
+            echo "::error::${TARGET} broke on an input, which is left out of this public log. To find it, run: just fuzz ${TARGET} ${FUZZ_SECONDS}"
+            exit 1
+          fi
+          if ! grep -qE '^Done [1-9][0-9]* runs' "${log}"; then
+            echo "::error::${TARGET} ran no inputs"
+            exit 1
+          fi
 
   properties:
     name: Property tests (1M cases)
+    if: github.event_name != 'pull_request' # they take an hour
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
