@@ -30,7 +30,7 @@ In the repository's **Settings** on GitHub:
    let the README send people to [Install](install.md) instead of building from source.
 2. **Open a pull request.** Besides CI it runs **Release**, which builds the files and tries them on
    every system, but signs nothing. Merge it when both pass.
-3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run only the Rust
+3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run at most the Rust
    tests on a Mac. The Python and TypeScript tests run on one only here. Allow an hour or more, and
    merge nothing else until the tag is pushed: a newer push to `main` ends this run. GitHub often
    has no Mac free. From 19 to 22 December 2026 it gave up on 61 of 129 Mac jobs, after 15 to 67

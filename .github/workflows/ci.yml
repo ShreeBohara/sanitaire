@@ -1,11 +1,17 @@
 # Continuous integration for the Sanitaire monorepo.
 #
 # What runs where: Rust, Python and TypeScript are tested on Linux, macOS and Windows, everything
-# else on Linux. GitHub is short of the newer Macs: a job can wait an hour for one, or never get it.
-# So for a pull request this asks for none of them. It tests Rust on an Intel Mac, which comes much
-# faster, and leaves out Python and TypeScript on a Mac, because only the Rust code differs by
-# system. On `main` and in runs started by hand, all three run on a newer Mac, as most people have.
-# `CI OK` fails if one of these jobs is missing.
+# else on Linux. GitHub is short of Macs with Apple silicon: a job can wait an hour for one, or
+# never get it.
+#
+# - `main` tests all three on Apple silicon, because that is what we ship. So does a run started by
+#   hand.
+# - A pull request tests Rust on an Intel Mac, which usually comes within minutes. It leaves out
+#   Python and TypeScript on a Mac, because only the Rust code differs by system.
+# - Dependabot's pull requests use no Mac, because several come at once. `main` tests them after the
+#   merge. If somebody else pushes to one, it is tested like any other.
+#
+# `CI OK` knows these rules, and fails if a Mac is missing.
 #
 # GitHub will end this Intel Mac on 29 November 2027:
 # https://github.com/actions/runner-images/issues/15456. Its successor is `macos-26-intel`.
@@ -50,6 +56,10 @@ jobs:
           - ubuntu-latest
           - windows-latest
           - ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
+        exclude: # no Mac for Dependabot, as explained at the top
+          - os: >-
+              ${{ github.event.pull_request.user.login == 'dependabot[bot]'
+              && github.actor == 'dependabot[bot]' && 'macos-15-intel' || 'none' }}
     defaults:
       run:
         shell: bash
