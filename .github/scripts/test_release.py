@@ -266,6 +266,7 @@ class Files(unittest.TestCase):
                 package(self.dist, self.version, wrong)
         package(self.dist, self.version, built)
 
+    @unittest.skipUnless(shutil.which("sha256sum"), "older Macs have no sha256sum")
     def test_later_jobs_refuse_other_files(self) -> None:
         """Runs the step of release.yml that comes before trying, signing and drafting."""
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
@@ -290,7 +291,7 @@ class Files(unittest.TestCase):
 
         package(self.dist, self.version)
         names = sorted(file.name for file in self.dist.iterdir())
-        packaged = "\n".join(f"{sha256(self.dist / name)}  {name}" for name in names)
+        packaged = "\n".join(f"{sha256(self.dist / name)} *{name}" for name in names)
         self.assertFalse(refuses(packaged))
         self.assertTrue(refuses(""))
         good = self.folder / "good"
