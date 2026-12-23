@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use crate::suppress::{self, Suppression};
+
 /// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,7 +69,7 @@ pub const RULES: &[Rule] = &[
         name: "agent-on-untrusted-trigger",
         severity: Severity::Medium,
         summary: "An AI agent runs on an event any GitHub user can cause, so everything it reads from the event is attacker-controlled.",
-        help: "Run agents on untrusted events only with read-only tokens, no secrets beyond the model key, and no shell. Or require a maintainer to start the agent (label, `workflow_dispatch`, or an author-association check on a human comment).",
+        help: "Run agents on untrusted events only with read-only tokens, no secrets beyond the model key, and no shell. Or let only a maintainer start it: `workflow_dispatch`; `types: [labeled]` with `if: github.event.label.name == 'run-agent'` (a label no issue template applies); or an `if:` that requires the comment's `author_association` to be OWNER, MEMBER or COLLABORATOR.",
         references: &[
             "https://adnanthekhan.com/posts/clinejection/",
             "https://securitylab.github.com/resources/github-actions-preventing-pwn-requests/",
@@ -100,7 +102,7 @@ pub const RULES: &[Rule] = &[
         name: "exposed-agent-with-shell",
         severity: Severity::High,
         summary: "An agent exposed to untrusted input may run shell commands, so an injection becomes code execution on the runner.",
-        help: "Do not grant `Bash` (or a bypass such as `--dangerously-skip-permissions` or `--yolo`) to agents on untrusted events. If a command is needed, allow that exact command and run it in a job with no secrets.",
+        help: "Do not grant `Bash` (or a bypass such as `--dangerously-skip-permissions` or `--yolo`) to agents on untrusted events. If the agent needs GitHub, allow exact commands that cannot run other code, such as `Bash(gh issue view:*)`. If it needs any other command, run it in a job with no secrets, and accept this finding with a reason.",
         references: &["https://adnanthekhan.com/posts/clinejection/"],
     },
     Rule {
@@ -170,7 +172,18 @@ pub const RULES: &[Rule] = &[
         help: "Pin the exact version (`pkg@1.2.3`, `pkg==1.2.3`, an image digest), and update deliberately.",
         references: &["https://www.wiz.io/blog/trivy-compromised-teampcp-supply-chain-attack"],
     },
+    Rule {
+        id: UNREAD,
+        name: "file-not-analyzed",
+        severity: Severity::High,
+        summary: "A workflow, agent configuration or suppression file could not be read or parsed, so whatever is in it is missing from this report.",
+        help: "Fix the file so that it parses, or leave it out on purpose with `--exclude`.",
+        references: &[],
+    },
 ];
+
+/// The rule for files that could not be analyzed.
+pub const UNREAD: &str = "SAN301";
 
 /// The catalog entry for a rule identifier.
 ///
@@ -336,6 +349,41 @@ pub struct FileError {
     pub message: String,
 }
 
+/// Something the reader should know that is not a finding: a script that was not followed, or a
+/// suppression that matches nothing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Note {
+    /// Where.
+    pub location: Location,
+    /// What.
+    pub message: String,
+}
+
+/// A finding someone accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Suppressed {
+    /// The written reason.
+    pub reason: String,
+    /// The finding.
+    #[serde(flatten)]
+    pub finding: Finding,
+}
+
+/// What a scan collected, before it is sorted and counted.
+#[derive(Debug, Clone, Default)]
+pub struct Collected {
+    /// Every finding.
+    pub findings: Vec<Finding>,
+    /// Number of files analyzed.
+    pub files_scanned: usize,
+    /// Files that could not be analyzed.
+    pub errors: Vec<FileError>,
+    /// Everything else worth saying.
+    pub notes: Vec<Note>,
+    /// Which findings are accepted.
+    pub suppressions: Vec<Suppression>,
+}
+
 /// The result of a scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
@@ -345,22 +393,68 @@ pub struct Report {
     pub version: &'static str,
     /// Number of files analyzed.
     pub files_scanned: usize,
-    /// Number of findings per severity.
+    /// Number of findings per severity, without the suppressed ones.
     pub summary: BTreeMap<&'static str, usize>,
+    /// Number of suppressed findings per severity.
+    pub suppressed_summary: BTreeMap<&'static str, usize>,
     /// Findings, most severe first.
     pub findings: Vec<Finding>,
+    /// Findings accepted in `.sanitaire-scan.yml`, with the reasons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<Suppressed>,
     /// Every attack path merged into one graph.
     pub graph: Graph,
-    /// Files that could not be analyzed.
+    /// Files that could not be analyzed. Each is a `SAN301` finding too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<FileError>,
+    /// What was not followed, and suppressions that match nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+}
+
+fn count<'f>(findings: impl Iterator<Item = &'f Finding>) -> BTreeMap<&'static str, usize> {
+    let mut counts = [
+        Severity::Low,
+        Severity::Medium,
+        Severity::High,
+        Severity::Critical,
+    ]
+    .map(|severity| (severity.name(), 0))
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    for finding in findings {
+        *counts.entry(finding.severity.name()).or_default() += 1;
+    }
+    counts
 }
 
 impl Report {
-    /// Assembles a report: sorts findings (most severe first, then by location), counts them and
-    /// builds the attack graph.
+    /// Assembles a report: turns unread files into findings, sorts findings (most severe first,
+    /// then by location), sets the suppressed ones apart, counts both, and builds the attack graph.
     #[must_use]
-    pub fn new(mut findings: Vec<Finding>, files_scanned: usize, errors: Vec<FileError>) -> Self {
+    pub fn new(collected: Collected) -> Self {
+        let Collected {
+            mut findings,
+            files_scanned,
+            errors,
+            mut notes,
+            suppressions,
+        } = collected;
+        findings.extend(errors.iter().map(|error| {
+            Finding::new(
+                UNREAD,
+                format!(
+                    "This file could not be analyzed ({}). Whatever is in it is missing from this report.",
+                    error.message
+                ),
+                Location {
+                    file: error.file.clone(),
+                    line: 1,
+                    column: 1,
+                },
+                Vec::new(),
+            )
+        }));
         findings.sort_by(|a, b| {
             b.severity
                 .cmp(&a.severity)
@@ -369,35 +463,80 @@ impl Report {
                 .then_with(|| a.message.cmp(&b.message))
         });
         findings.dedup();
-        let mut summary = BTreeMap::new();
-        for severity in [
-            Severity::Low,
-            Severity::Medium,
-            Severity::High,
-            Severity::Critical,
-        ] {
-            summary.insert(
-                severity.name(),
-                findings
-                    .iter()
-                    .filter(|finding| finding.severity == severity)
-                    .count(),
-            );
+
+        let mut used = vec![false; suppressions.len()];
+        let mut open = Vec::new();
+        let mut suppressed = Vec::new();
+        for finding in findings {
+            // The suppression file cannot excuse its own mistakes.
+            let accepted = suppressions.iter().position(|suppression| {
+                finding.location.file != suppress::FILE && suppression.covers(&finding)
+            });
+            match accepted {
+                Some(index) => {
+                    used[index] = true;
+                    suppressed.push(Suppressed {
+                        reason: suppressions[index].reason.clone(),
+                        finding,
+                    });
+                }
+                None => open.push(finding),
+            }
         }
+        for (suppression, _) in suppressions.iter().zip(&used).filter(|(_, used)| !**used) {
+            notes.push(Note {
+                location: Location {
+                    file: suppress::FILE.to_owned(),
+                    line: suppression.line,
+                    column: 1,
+                },
+                message: format!(
+                    "this suppression of {} in {} matches no finding",
+                    suppression.rule, suppression.file
+                ),
+            });
+        }
+        notes.sort();
+        notes.dedup();
         Self {
             tool: "sanitaire",
             version: env!("CARGO_PKG_VERSION"),
             files_scanned,
-            summary,
-            graph: Graph::from_findings(&findings),
-            findings,
+            summary: count(open.iter()),
+            suppressed_summary: count(suppressed.iter().map(|accepted| &accepted.finding)),
+            graph: Graph::from_findings(&open),
+            findings: open,
+            suppressed,
             errors,
+            notes,
         }
     }
 
-    /// The most severe finding's severity, if there are findings.
+    /// Number of files that could not be analyzed. Accepting one does not make it analyzed, so
+    /// those count too.
+    #[must_use]
+    pub fn unread(&self) -> usize {
+        let accepted = self.suppressed.iter().map(|accepted| &accepted.finding);
+        self.findings
+            .iter()
+            .chain(accepted)
+            .filter(|finding| finding.rule == UNREAD)
+            .count()
+    }
+
+    /// The severity to judge the scan by: that of the most severe finding, without suppressed
+    /// ones. A file that could not be analyzed could hold anything, so it counts as critical.
     #[must_use]
     pub fn worst(&self) -> Option<Severity> {
-        self.findings.iter().map(|finding| finding.severity).max()
+        self.findings
+            .iter()
+            .map(|finding| {
+                if finding.rule == UNREAD {
+                    Severity::Critical
+                } else {
+                    finding.severity
+                }
+            })
+            .max()
     }
 }

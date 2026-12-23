@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::{
-    agents,
+    agents, follow,
     report::{Finding, Location, Severity},
     secrets,
 };
@@ -66,17 +66,75 @@ fn locate_needle(path: &str, text: &str, needle: &str) -> Location {
     locate(path, text, text.find(needle).unwrap_or(0))
 }
 
-/// Applies the configuration rules to one file. `tracked` says whether the file is under version
-/// control.
+/// Parses JSON as the tools that own these files do: with a byte order mark, comments and trailing
+/// commas allowed. Positions in the text stay the same, also in error messages.
 ///
 /// # Errors
-/// Returns a message if a JSON file does not parse.
+/// Returns the parser's message if the text is not JSON even so.
+pub fn parse_json(text: &str) -> Result<Value, String> {
+    let strict = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(strict)
+        .or_else(|_| serde_json::from_slice(&without_comments(strict)))
+        .map_err(|error| error.to_string())
+}
+
+/// `text` with comments and trailing commas replaced by spaces.
+fn without_comments(text: &str) -> Vec<u8> {
+    let mut out = text.as_bytes().to_vec();
+    // The last comma outside a string with only blanks and comments after it so far.
+    let mut comma = None;
+    let mut at = 0;
+    while at < out.len() {
+        match out[at] {
+            b'"' => {
+                comma = None;
+                at += 1;
+                while at < out.len() && out[at] != b'"' {
+                    at += if out[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if out.get(at + 1) == Some(&b'/') => {
+                while at < out.len() && out[at] != b'\n' {
+                    out[at] = b' ';
+                    at += 1;
+                }
+            }
+            b'/' if out.get(at + 1) == Some(&b'*') => {
+                let end = text.as_bytes()[at + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(out.len(), |length| at + 2 + length + 2);
+                for byte in &mut out[at..end] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                at = end;
+                continue;
+            }
+            b',' => comma = Some(at),
+            b'}' | b']' => {
+                if let Some(comma) = comma.take() {
+                    out[comma] = b' ';
+                }
+            }
+            byte if byte.is_ascii_whitespace() => {}
+            _ => comma = None,
+        }
+        at += 1;
+    }
+    out
+}
+
+/// Applies the configuration rules to one file. `tracked` says whether the file is under version
+/// control. Also returns the parser's message if the file is not JSON; what the text alone shows
+/// (credentials, a committed personal file) is found all the same.
 pub fn analyze(
     path: &str,
     text: &str,
     kind: ConfigKind,
     tracked: impl FnOnce() -> bool,
-) -> Result<Vec<Finding>, String> {
+) -> (Vec<Finding>, Option<String>) {
     let mut findings = Vec::new();
     if kind != ConfigKind::PackageJson {
         for secret in secrets::find(text) {
@@ -97,25 +155,28 @@ pub fn analyze(
             ));
         }
     }
-    let document: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if kind == (ConfigKind::ClaudeSettings { local: true }) && tracked() {
+        findings.push(Finding::new(
+            "SAN201",
+            "Claude Code's personal settings file is under version control; every command \
+             approved with \"don't ask again\" lands in it verbatim."
+                .to_owned(),
+            locate(path, text, 0),
+            Vec::new(),
+        ));
+    }
+    let document = match parse_json(text) {
+        Ok(document) => document,
+        Err(message) => return (findings, Some(message)),
+    };
     match kind {
-        ConfigKind::ClaudeSettings { local } => {
-            if local && tracked() {
-                findings.push(Finding::new(
-                    "SAN201",
-                    "Claude Code's personal settings file is under version control; every command \
-                     approved with \"don't ask again\" lands in it verbatim."
-                        .to_owned(),
-                    locate(path, text, 0),
-                    Vec::new(),
-                ));
-            }
+        ConfigKind::ClaudeSettings { .. } => {
             claude_permissions(path, text, &document, &mut findings);
         }
         ConfigKind::Mcp => mcp_servers(path, text, &document, &mut findings),
         ConfigKind::PackageJson => package_scripts(path, text, &document, &mut findings),
     }
-    Ok(findings)
+    (findings, None)
 }
 
 fn claude_permissions(path: &str, text: &str, document: &Value, findings: &mut Vec<Finding>) {
@@ -273,7 +334,7 @@ fn package_scripts(path: &str, text: &str, document: &Value, findings: &mut Vec<
         let Some(bypass) = agents::bypass_in(script) else {
             continue;
         };
-        if agents::cli_agent(script).is_none() && !bypass.starts_with("--dangerously") {
+        if follow::agent_in(script).is_none() && !bypass.starts_with("--dangerously") {
             continue;
         }
         findings.push(
@@ -356,16 +417,28 @@ mod tests {
     }
 
     #[test]
+    fn reads_json_with_comments_and_trailing_commas() {
+        let text = "\u{feff}{ // one\n  \"a\": \"x // y, /* z */\", /* two\n */\n  \"b\": [1, 2, /* , */ ],\n}\n";
+        assert_eq!(
+            parse_json(text).unwrap(),
+            serde_json::json!({"a": "x // y, /* z */", "b": [1, 2]})
+        );
+        for broken in ["{\"a\": 1", "{\"a\": \"", "/*", "/", "{,}x", "\"\\"] {
+            assert!(parse_json(broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
     fn locates_findings_by_line_and_column() {
         let text =
             "{\n  \"a\": 1,\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\"}\n}\n";
-        let findings = analyze(
+        let (findings, error) = analyze(
             ".claude/settings.json",
             text,
             ConfigKind::ClaudeSettings { local: false },
             || true,
-        )
-        .unwrap();
+        );
+        assert_eq!(error, None);
         assert_eq!(findings[0].rule, "SAN203");
         assert_eq!(
             (findings[0].location.line, findings[0].location.column),

@@ -6,8 +6,14 @@
 //!   prompts, secrets and write tokens in their reach, shell access, cache poisoning toward
 //!   privileged workflows (the Clinejection chain), comment-triggered agent escalation (the Google
 //!   ADK chain), and long-lived publishing tokens.
+//!   Steps are followed into the repository's own scripts, `package.json` scripts, Makefiles,
+//!   justfiles, local actions and reusable workflows.
 //! - **Workspace** (agent settings and MCP configurations): committed Claude Code personal settings,
 //!   plaintext credentials, permission bypasses, and unpinned MCP servers.
+//!
+//! A clean result has to be earned: a file that cannot be analyzed is a finding, what is not
+//! followed is a note, and a finding a person accepted stays in the counts with its reason
+//! (ADR-0023).
 //!
 //! Results come as text, as JSON with a merged attack graph, or as SARIF 2.1.0 for GitHub code
 //! scanning. Rules are listed in [`RULES`].
@@ -15,24 +21,36 @@
 pub mod agents;
 pub mod ci;
 pub mod config;
+pub mod follow;
+pub mod gate;
+pub mod reach;
 pub mod report;
 pub mod sarif;
 pub mod secrets;
+pub mod shell;
+pub mod suppress;
 pub mod text;
 pub mod workflow;
 pub mod yaml;
 
 use std::{
     cell::OnceCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
 };
 
 pub use report::{Finding, RULES, Report, Severity};
 
-use crate::{report::FileError, workflow::Workflow};
+use crate::{
+    config::ConfigKind,
+    follow::Repo,
+    gate::TemplateLabels,
+    report::{Collected, FileError, Location, Note},
+    workflow::Workflow,
+};
 
 /// Directories never descended into.
 const SKIPPED_DIRS: &[&str] = &[
@@ -49,8 +67,11 @@ const SKIPPED_DIRS: &[&str] = &[
     ".tox",
 ];
 
-/// How deep the workspace walk goes.
-const MAX_DEPTH: usize = 8;
+/// How deep the workspace walk goes. Whatever is deeper is reported as not analyzed.
+const MAX_DEPTH: usize = 40;
+
+/// Directories that hold agent configuration, which are searched also through a symbolic link.
+const CONFIG_DIRS: &[&str] = &[".claude", ".cursor", ".vscode", ".roo", ".gemini"];
 
 /// Scan options.
 #[derive(Debug, Clone, Default)]
@@ -138,96 +159,297 @@ fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// Every regular file below `dir`, without following symbolic links (so the walk cannot leave
-/// the repository), skipping dependency and build directories.
-fn walk(root: &Path, dir: &Path, depth: usize, options: &Options, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if options.excluded(&relative(root, &path)) {
-            continue;
-        }
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            if depth < MAX_DEPTH && !SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
-                walk(root, &path, depth + 1, options, out);
+/// The files below a repository's root, and the places that could not be searched.
+#[derive(Default)]
+struct Walk {
+    files: Vec<PathBuf>,
+    errors: Vec<FileError>,
+}
+
+impl Walk {
+    fn fail(&mut self, file: String, message: impl Into<String>) {
+        self.errors.push(FileError {
+            file,
+            message: message.into(),
+        });
+    }
+
+    /// Collects every file below `dir`, skipping dependency and build directories. It descends
+    /// into no symbolic link, so it cannot leave the repository or loop, but it lists linked files
+    /// and the agent configuration in linked directories; [`read`] checks where they lead.
+    fn search(&mut self, root: &Path, dir: &Path, depth: usize, options: &Options) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.fail(relative(root, dir), error.to_string());
+                return;
             }
-        } else if file_type.is_file() {
-            out.push(path);
+        };
+        let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if options.excluded(&relative(root, &path)) {
+                continue;
+            }
+            let name = entry.file_name();
+            if file_type.is_dir() {
+                if SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
+                    continue;
+                }
+                if depth < MAX_DEPTH {
+                    self.search(root, &path, depth + 1, options);
+                } else {
+                    self.fail(relative(root, &path), "nested too deeply to search");
+                }
+            } else if file_type.is_symlink() && path.is_dir() {
+                if CONFIG_DIRS.iter().any(|known| name == *known) {
+                    self.files.extend(
+                        ["settings.json", "settings.local.json", "mcp.json"]
+                            .iter()
+                            .map(|file| path.join(file))
+                            .filter(|file| {
+                                file.exists() && !options.excluded(&relative(root, file))
+                            }),
+                    );
+                }
+            } else {
+                self.files.push(path);
+            }
         }
     }
+}
+
+/// Reads a file as text. Also says what is wrong with it, if part of it could not be read as
+/// text; the rest is still worth searching for credentials.
+fn read(root: &Path, path: &Path) -> (String, Option<String>) {
+    let bytes = path.canonicalize().and_then(|file| {
+        if file.starts_with(root.canonicalize()?) {
+            // Opening a named pipe waits for whoever writes to it.
+            if !file.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            fs::read(file)
+        } else {
+            Err(std::io::Error::other(
+                "a symbolic link that leaves the repository",
+            ))
+        }
+    });
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(error) => return (String::new(), Some(error.to_string())),
+    };
+    // Windows tools write UTF-16 with a byte order mark.
+    let wide = |decode: fn([u8; 2]) -> u16| {
+        let units = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| decode(*pair))
+            .collect::<Vec<_>>();
+        (String::from_utf16_lossy(&units), None)
+    };
+    match bytes.as_slice() {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => match String::from_utf8(bytes) {
+            Ok(text) => (text, None),
+            Err(error) => (
+                String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                Some("not valid UTF-8".to_owned()),
+            ),
+        },
+    }
+}
+
+/// The labels that issue and discussion templates apply. A template that cannot be read may apply
+/// any label, so it is noted and no label counts as a gate.
+fn template_labels(root: &Path, files: &[PathBuf], notes: &mut Vec<Note>) -> TemplateLabels {
+    let mut labels = Vec::new();
+    for path in files {
+        let name = relative(root, path).to_ascii_lowercase();
+        if !(name.contains("issue_template") || name.contains("discussion_template")) {
+            continue;
+        }
+        let (text, problem) = read(root, path);
+        let text = text.trim_start_matches('\u{feff}');
+        // A Markdown template keeps its settings between two `---` lines.
+        let settings = if name.ends_with(".md") {
+            text.trim_start()
+                .strip_prefix("---")
+                .and_then(|rest| rest.split("\n---").next())
+                .unwrap_or_default()
+        } else {
+            text
+        };
+        let settings = match problem.map_or_else(|| yaml::parse(settings), Err) {
+            Ok(settings) => settings,
+            Err(message) => {
+                labels.push(TemplateLabels::UNKNOWN.to_owned());
+                notes.push(Note {
+                    location: Location {
+                        file: relative(root, path),
+                        line: 1,
+                        column: 1,
+                    },
+                    message: format!(
+                        "this template could not be read ({message}), so it may apply any label \
+                         and no label counts as a gate on issues and discussions"
+                    ),
+                });
+                continue;
+            }
+        };
+        if let Some(node) = settings.get("labels") {
+            let listed = node.items().iter().filter_map(yaml::Node::text);
+            labels.extend(
+                node.text()
+                    .into_iter()
+                    .chain(listed)
+                    .flat_map(|text| {
+                        text.split(',')
+                            .map(|label| label.trim().to_owned())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|label| !label.is_empty()),
+            );
+        }
+    }
+    TemplateLabels(labels)
+}
+
+/// The workflow files of the repository. GitHub reads only this one directory.
+fn workflow_files(root: &Path, options: &Options, walk: &mut Walk) -> Vec<PathBuf> {
+    let dir = root.join(".github").join("workflows");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != ErrorKind::NotFound
+                && !walk
+                    .errors
+                    .iter()
+                    .any(|known| known.file == relative(root, &dir))
+            {
+                walk.fail(relative(root, &dir), error.to_string());
+            }
+            return Vec::new();
+        }
+    };
+    let mut paths = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "yml" || extension == "yaml")
+                && !path.is_dir()
+                && !options.excluded(&relative(root, path))
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
 }
 
 /// Scans the repository at `root`.
 ///
 /// # Errors
-/// Fails only if `root` cannot be read. Files that cannot be parsed are reported in
-/// [`Report::errors`].
+/// Fails only if `root` cannot be read. Files that cannot be analyzed are reported in
+/// [`Report::errors`] and as `SAN301` findings.
 pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
     fs::read_dir(root)?;
-    let mut findings = Vec::new();
-    let mut errors = Vec::new();
-    let mut scanned = 0;
+    let mut collected = Collected::default();
+    let mut walk = Walk::default();
+    walk.search(root, root, 0, options);
 
     let mut workflows = Vec::new();
-    let workflow_dir = root.join(".github").join("workflows");
-    if let Ok(entries) = fs::read_dir(&workflow_dir) {
-        let mut paths = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "yml" || extension == "yaml")
-            })
-            .collect::<Vec<_>>();
-        paths.sort();
-        for path in paths {
-            let name = relative(root, &path);
-            if options.excluded(&name) {
-                continue;
-            }
-            scanned += 1;
-            match fs::read_to_string(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|text| Workflow::parse(&name, &text))
-            {
-                Ok(workflow) => workflows.push(workflow),
-                Err(message) => errors.push(FileError {
-                    file: name,
-                    message,
-                }),
-            }
+    for path in workflow_files(root, options, &mut walk) {
+        let name = relative(root, &path);
+        collected.files_scanned += 1;
+        let (text, problem) = read(root, &path);
+        let parsed = match problem {
+            Some(message) => Err(message),
+            None => Workflow::read(&name, text.trim_start_matches('\u{feff}')),
+        };
+        match parsed {
+            Ok(workflow) => workflows.push(workflow),
+            Err(message) => walk.fail(name, message),
         }
     }
-    findings.extend(ci::analyze(&workflows));
+    let packages = walk
+        .files
+        .iter()
+        .map(|path| relative(root, path))
+        .filter(|name| config::kind_of(name) == Some(ConfigKind::PackageJson))
+        .collect();
+    let repo = Repo::new(root, packages);
+    let by_path = workflows
+        .iter()
+        .map(|workflow| (workflow.path.clone(), workflow.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for workflow in &mut workflows {
+        workflow.follow(&repo, &by_path);
+        for (at, what) in &workflow.not_followed {
+            collected.notes.push(Note {
+                location: Location {
+                    file: workflow.path.clone(),
+                    line: at.line,
+                    column: at.column,
+                },
+                message: format!("not followed: {what}"),
+            });
+        }
+    }
+    // Several workflows may run the same script.
+    let mut unread: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (file, why) in workflows.iter().flat_map(|workflow| &workflow.unread) {
+        unread.entry(file).or_default().insert(why);
+    }
+    for (file, why) in unread {
+        let why = why.into_iter().collect::<Vec<_>>().join("; ");
+        walk.fail(file.to_owned(), why);
+    }
+    let labels = template_labels(root, &walk.files, &mut collected.notes);
+    let (found, notes) = ci::analyze(&workflows, &labels, &repo);
+    collected.findings.extend(found);
+    collected.notes.extend(notes);
+    if repo.is_spent() {
+        walk.fail(
+            ".github/workflows".to_owned(),
+            "following everything that the workflows run takes more work than one scan does, so \
+             part of it was left out",
+        );
+    }
 
     let tracked = Tracked::new(root);
-    let mut files = Vec::new();
-    walk(root, root, 0, options, &mut files);
-    for path in files {
+    for path in std::mem::take(&mut walk.files) {
         let name = relative(root, &path);
         let Some(kind) = config::kind_of(&name) else {
             continue;
         };
-        scanned += 1;
-        match fs::read_to_string(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|text| config::analyze(&name, &text, kind, || tracked.contains(&name)))
-        {
-            Ok(found) => findings.extend(found),
-            Err(message) => errors.push(FileError {
-                file: name,
-                message,
-            }),
+        collected.files_scanned += 1;
+        let (text, problem) = read(root, &path);
+        let (found, error) = config::analyze(&name, &text, kind, || tracked.contains(&name));
+        collected.findings.extend(found);
+        if let Some(message) = problem.or(error) {
+            walk.fail(name, message);
         }
     }
-    Ok(Report::new(findings, scanned, errors))
+
+    let suppressions = root.join(suppress::FILE);
+    if suppressions.symlink_metadata().is_ok() {
+        let (text, problem) = read(root, &suppressions);
+        let (found, problems) = match problem {
+            Some(problem) => (Vec::new(), vec![problem]),
+            None => suppress::parse(&text),
+        };
+        collected.suppressions = found;
+        if !problems.is_empty() {
+            walk.fail(suppress::FILE.to_owned(), problems.join("; "));
+        }
+    }
+    collected.errors = walk.errors;
+    Ok(Report::new(collected))
 }

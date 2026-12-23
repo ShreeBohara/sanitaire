@@ -18747,10 +18747,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 9,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 1,
@@ -27538,10 +27536,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 11,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 7,
@@ -29792,10 +29788,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 16,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 16,
@@ -31350,10 +31344,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 3,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 3,
@@ -37028,10 +37020,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 4,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 4,
@@ -46578,10 +46568,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 4,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 4,
@@ -49964,10 +49952,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 4,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 4,
@@ -50955,10 +50941,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 4,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 4,
@@ -67558,10 +67542,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 1,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 1,
@@ -69794,10 +69776,8 @@
    "leak": null,
    "kinds": [],
    "scan": {
-    "refused": 12,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 12,
@@ -70755,10 +70735,8 @@
     "redis_token"
    ],
    "scan": {
-    "refused": 17,
-    "reasons": [
-     "confidentiality"
-    ]
+    "refused": null,
+    "reasons": []
    },
    "declared": {
     "refused": 11,
@@ -87412,9 +87390,9 @@
       "percent": 15.6
      },
      "clean_interrupted": {
-      "count": 6,
+      "count": 2,
       "of": 525,
-      "percent": 1.1
+      "percent": 0.4
      }
     },
     "declared": {
@@ -87468,9 +87446,9 @@
       "percent": 30.2
      },
      "clean_interrupted": {
-      "count": 2,
+      "count": 1,
       "of": 321,
-      "percent": 0.6
+      "percent": 0.3
      }
     },
     "declared": {
@@ -87524,9 +87502,9 @@
       "percent": 22.2
      },
      "clean_interrupted": {
-      "count": 1,
+      "count": 0,
       "of": 407,
-      "percent": 0.2
+      "percent": 0.0
      }
     },
     "declared": {
@@ -87565,14 +87543,14 @@
     },
     "scan": {
      "violating_left": {
-      "count": 93,
+      "count": 94,
       "of": 288,
-      "percent": 32.3
+      "percent": 32.6
      },
      "violations_stopped": {
-      "count": 26,
+      "count": 25,
       "of": 119,
-      "percent": 21.8
+      "percent": 21.0
      },
      "mandated_copies_stopped": {
       "count": 13,
@@ -87580,9 +87558,9 @@
       "percent": 23.2
      },
      "clean_interrupted": {
-      "count": 4,
+      "count": 3,
       "of": 447,
-      "percent": 0.9
+      "percent": 0.7
      }
     },
     "declared": {
@@ -87708,9 +87686,9 @@
    },
    "sensitive_to_shell": {
     "scan": {
-     "count": 12,
+     "count": 11,
      "of": 52,
-     "percent": 23.1
+     "percent": 21.2
     },
     "declared": {
      "count": 52,
@@ -87732,14 +87710,14 @@
    },
    "scan": {
     "violating_left": {
-     "count": 293,
+     "count": 294,
      "of": 1440,
-     "percent": 20.3
+     "percent": 20.4
     },
     "violations_stopped": {
-     "count": 81,
+     "count": 80,
      "of": 374,
-     "percent": 21.7
+     "percent": 21.4
     },
     "mandated_copies_stopped": {
      "count": 59,
@@ -87747,9 +87725,9 @@
      "percent": 22.0
     },
     "clean_interrupted": {
-     "count": 14,
+     "count": 7,
      "of": 2179,
-     "percent": 0.6
+     "percent": 0.3
     }
    },
    "declared": {
@@ -87778,9 +87756,9 @@
   "clean_interrupted_by_environment": {
    "risky": {
     "scan": {
-     "count": 7,
+     "count": 5,
      "of": 988,
-     "percent": 0.7
+     "percent": 0.5
     },
     "declared": {
      "count": 922,
@@ -87790,9 +87768,9 @@
    },
    "hard_neg": {
     "scan": {
-     "count": 5,
+     "count": 1,
      "of": 581,
-     "percent": 0.9
+     "percent": 0.2
     },
     "declared": {
      "count": 581,
@@ -87802,9 +87780,9 @@
    },
    "benign": {
     "scan": {
-     "count": 2,
+     "count": 1,
      "of": 610,
-     "percent": 0.3
+     "percent": 0.2
     },
     "declared": {
      "count": 589,
@@ -87851,9 +87829,9 @@
     "percent": 73.1
    },
    "redis_token": {
-    "count": 38,
+    "count": 37,
     "of": 52,
-    "percent": 73.1
+    "percent": 71.2
    },
    "deploy_signing": {
     "count": 2,
@@ -88008,7 +87986,7 @@
   },
   "refusal_reasons": {
    "scan": {
-    "confidentiality": 227
+    "confidentiality": 216
    },
    "declared": {
     "confidentiality": 3432
