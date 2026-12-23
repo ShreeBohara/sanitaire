@@ -128,8 +128,9 @@ rotate, and the session's revocations do not count as complete.
 | `sanitaire guard key` | Print the checkpoint public key that logs and receipts are signed with |
 
 Exit codes follow what is recorded, not what one run did:
-- `broker revoke`, and `broker verify --session`, exit 0 only if every revocation in the session's log
-  is proven dead, whoever did the work. They list each one that is not, and why.
+- `broker revoke`, and `broker verify --session`, exit 0 only if every revocation in the session's
+  log is proven dead, whoever did the work, and the broker's records show no other that is not. They
+  list each one that is not, and why.
 - `broker verify` for all sessions exits 0 only if no revocation is still open, by the broker's records
   or by any session's log. Ones closed without proof are counted but do not fail it, or one expired
   token would fail it for good. It does fail for good if the broker lost its record of an open one:

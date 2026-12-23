@@ -461,3 +461,19 @@ fn verify_exits_1_every_time_while_a_log_shows_a_revocation_without_a_record() {
         }
     }
 }
+
+/// Closed without proof, it is not pending any more, and a deleted log says nothing of it.
+#[test]
+fn verify_exits_1_for_a_revocation_closed_without_proof_that_the_log_does_not_show() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "manifest");
+    fixture.read_web(SESSION);
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success && output.contains("1 credential(s)"), "{output}");
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    std::fs::remove_file(log).unwrap();
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success, "{output}");
+    assert!(output.contains("rotate it: cannot be revoked"), "{output}");
+}

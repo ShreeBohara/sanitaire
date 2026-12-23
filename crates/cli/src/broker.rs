@@ -6,7 +6,7 @@ use std::{borrow::Cow, fmt::Write as _, path::PathBuf, time::Duration};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use sanitaire_broker::{Broker, CONFIG_FILE, IssueRequest, receipt};
-use sanitaire_guard::Env;
+use sanitaire_guard::{Env, engine::now_ms};
 use sanitaire_scan::text::escape;
 
 use crate::guard::ago;
@@ -369,19 +369,37 @@ fn describe(revoked: &receipt::Revoked) -> String {
     format!("{}{derived}: {how}{seen_live}", revoked.credential)
 }
 
-/// Prints what a session's log says is not proven, and returns how many revocations that is.
+/// Prints what is not proven by a session's log, or by the broker's records of what the log does not
+/// show, and returns how many revocations that is. Those still open are the run's to report.
 fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
-    let unproven: Vec<_> = broker
-        .standing(session)
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
+    let logged = broker.standing(session).map_err(anyhow::Error::msg)?;
+    let mut unproven: Vec<String> = logged
+        .iter()
         .filter(|revoked| revoked.outcome != receipt::Outcome::ProvenDead)
+        .map(describe)
         .collect();
+    let now = now_ms();
+    for grant in broker.store().session_grants(session) {
+        if grant
+            .revocation
+            .as_ref()
+            .is_some_and(|revocation| revocation.closed() && revocation.verified_ms.is_none())
+            && !logged
+                .iter()
+                .any(|revoked| revoked.credential == grant.node)
+        {
+            unproven.push(format!(
+                "{}: {}, says the broker's record. The log no longer shows it",
+                grant.node,
+                grant.status(now)
+            ));
+        }
+    }
     if !unproven.is_empty() {
         say!("not proven dead in session {session}:");
     }
-    for revoked in &unproven {
-        say!("  {}", describe(revoked));
+    for line in &unproven {
+        say!("  {line}");
     }
     Ok(unproven.len())
 }
@@ -399,7 +417,8 @@ fn revoke(env: &Env, grants: &[String]) -> Result<()> {
 
 /// Fails unless the logs of the reported sessions show every revocation in them proven dead,
 /// whoever did the work, nothing is left to do, and nothing went wrong. A log that was deleted or
-/// cut back no longer shows what is still pending.
+/// cut back no longer shows what is still pending or was closed without proof, so the broker's
+/// records count too.
 fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Result<()> {
     let mut unproven = 0;
     for report in reports {
