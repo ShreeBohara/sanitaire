@@ -292,6 +292,12 @@ impl Credentials {
         // Until a run has read the log, look even if nothing is queued: the log may hold requests
         // that the gateway stopped before queueing.
         let mut log_read = false;
+        for file in broker.store().read_grants().1 {
+            eprintln!(
+                "sanitaire gateway: cannot read {file}. {}.",
+                sanitaire_broker::UNREADABLE_HELP
+            );
+        }
         // The first run erases what is old by then.
         let mut looked = Instant::now();
         let mut look = false;

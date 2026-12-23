@@ -69,7 +69,11 @@ const LEAST_TIME: Duration = Duration::from_millis(50);
 /// housekeeping, not an incident.
 const REPLACED: &str = "sanitaire-broker (replaced)";
 
-/// The file in a session's directory saying that its hooks looked for requests other sessions lost.
+/// What a user can do about a grant's file that cannot be read.
+pub const UNREADABLE_HELP: &str = "Such a file may belong to any session, and its credential may still work. Restore the file if you can. If not, revoke its credential at the issuer, or wait until it has expired, and then delete the file";
+
+/// The file in a session's directory saying that its hooks looked for requests other sessions lost,
+/// and which unreadable files they have named.
 const LOOKED: &str = "broker-looked";
 
 /// How much later than its parent a derived credential may expire: clock skew and rounding.
@@ -149,6 +153,11 @@ pub struct CascadeReport {
     pub rotate: Vec<String>,
     /// Whether the ledger's log could be read, so that nothing it requests was overlooked.
     pub log_read: bool,
+    /// Files of grants that could not be read. They are among the errors too.
+    pub unreadable: Vec<String>,
+    /// The broker's own notes about the session that could not be read, and were written again. They
+    /// are among the errors too.
+    pub damaged: Vec<String>,
     /// What went wrong along the way.
     pub errors: Vec<String>,
     /// The receipts written, one for each incident with nothing left open.
@@ -353,10 +362,8 @@ impl Broker {
             .map(|(session, _)| session)
             .collect();
         sessions.extend(
-            guard
-                .sessions()
+            session_dirs(&guard)
                 .into_iter()
-                .map(|(session, _)| session)
                 .filter(|session| guard.has_queued_revocations(session)),
         );
         sessions.extend(
@@ -364,6 +371,13 @@ impl Broker {
                 .holding()
                 .into_iter()
                 .filter(|session| self.store.log_asks(&guard, session)),
+        );
+        // Its run writes them again, and names them.
+        sessions.extend(
+            self.store
+                .holding()
+                .into_iter()
+                .filter(|session| !self.store.damaged(session).is_empty()),
         );
         // Found again even if the broker looked at the log before and has lost its record since.
         let (open, _) = self.open_in_logs(&self.store.grants());
@@ -662,7 +676,7 @@ impl Broker {
         let guard = self.env.store();
         let mut open = Vec::new();
         let mut errors = Vec::new();
-        for (session, _) in guard.sessions() {
+        for session in session_dirs(&guard) {
             let requested = match self.store.log_requests(&guard, &session) {
                 Ok(false) => continue,
                 Ok(true) => GuardSession::new(&self.env, &session).entries(),
@@ -702,7 +716,7 @@ impl Broker {
             })
             .map(|grant| (grant.session.clone(), grant.node.clone()))
             .collect();
-        for (session, _) in self.env.store().sessions() {
+        for session in session_dirs(&self.env.store()) {
             match GuardSession::new(&self.env, &session).queued_revocations() {
                 Ok(queued) => {
                     for node in queued {
@@ -846,9 +860,11 @@ impl Broker {
 
     /// Works on the revocations other sessions left open, for at most [`OTHERS_BUDGET`] in all.
     /// One whose lock is taken is at work itself: it is left for a later call.
-    fn finish_others(&self, lock: &Lock, sessions: &[String]) -> Option<String> {
+    /// Also returns what it could not read.
+    fn finish_others(&self, lock: &Lock, sessions: &[String]) -> (Option<String>, Unreadable) {
         let deadline = Instant::now() + OTHERS_BUDGET;
         let mut notices = Vec::new();
+        let mut unreadable = Unreadable::default();
         for session in sessions {
             let left = deadline.saturating_duration_since(Instant::now());
             if left < LEAST_TIME {
@@ -860,6 +876,8 @@ impl Broker {
             }
             let report = self.cascade_locked(lock, &ledger, left, false);
             notices.extend(report.notice_elsewhere());
+            unreadable.grants.extend(report.unreadable);
+            unreadable.notes.extend(report.damaged);
         }
         // However many sessions wait on a backend that does not answer, they cost one wait.
         let tries = if out_of_time(deadline) {
@@ -870,7 +888,7 @@ impl Broker {
         let _ = self
             .store
             .set_others_wait(tries, now_ms() + backoff_ms(tries, false));
-        (!notices.is_empty()).then(|| notices.join(" "))
+        ((!notices.is_empty()).then(|| notices.join(" ")), unreadable)
     }
 
     /// Runs what is due, or everything still open if `now`.
@@ -885,6 +903,7 @@ impl Broker {
         let deadline = Instant::now() + budget;
         let mut report = CascadeReport {
             session: session.to_owned(),
+            damaged: self.store.damaged(session),
             ..CascadeReport::default()
         };
         let (queued, queue_read) = match ledger.queued_revocations() {
@@ -946,6 +965,7 @@ impl Broker {
                             node.to_owned(),
                             format!("its record cannot be read: {error}"),
                         ));
+                        report.unreadable.push(error.clone());
                         report.errors.push(error);
                         unreadable.push(node.to_owned());
                     }
@@ -984,6 +1004,12 @@ impl Broker {
                     .is_some_and(|revocation| !settled(revocation))
             })
             .collect();
+        report.errors.extend(
+            report
+                .damaged
+                .iter()
+                .map(|note| format!("{note}: taken as work to do, and written again")),
+        );
         // What still works goes before what has expired; then parents before what derives from them.
         let started = now_ms();
         work.sort_by_key(|&index| {
@@ -1698,23 +1724,94 @@ fn has_work(store: &Store, ledger: &dyn Ledger) -> bool {
 
 /// Once per session, looks for requests other sessions lost, and marks them pending for hooks to
 /// work on. It reads what the logs of sessions still holding a credential gained since they were
-/// last checked.
-fn look_for_lost(env: &Env, store: &Store, session: &str) {
+/// last checked. Returns what it could not read.
+fn look_for_lost(env: &Env, store: &Store, session: &str) -> Unreadable {
     let guard = env.store();
     let dir = guard.session_dir(session);
     let looked = dir.join(LOOKED);
     if looked.exists() || !dir.exists() {
-        return;
+        return Unreadable::default();
     }
+    let mut unreadable = Unreadable {
+        grants: store.read_grants().1,
+        notes: Vec::new(),
+    };
     for other in store.holding() {
+        let damaged = store.damaged(&other);
         if other != session
             && !store.has_pending(&other)
-            && (guard.has_queued_revocations(&other) || store.log_asks(&guard, &other))
+            && (!damaged.is_empty()
+                || guard.has_queued_revocations(&other)
+                || store.log_asks(&guard, &other))
         {
             let _ = store.set_pending(&other, Some(0));
         }
+        unreadable.notes.extend(damaged);
     }
     let _ = std::fs::write(looked, "");
+    unreadable
+}
+
+/// Files of the broker that a hook could not read.
+#[derive(Debug, Default)]
+struct Unreadable {
+    /// Grants'.
+    grants: Vec<String>,
+    /// The broker's own notes, which a run writes again.
+    notes: Vec<String>,
+}
+
+impl Unreadable {
+    /// Names those that neither `said` nor an earlier call of the session did: whichever session
+    /// they belong to, its user may never see a call of its own again.
+    fn notice(mut self, env: &Env, session: &str, said: Option<&str>) -> Option<String> {
+        if self.grants.is_empty() && self.notes.is_empty() {
+            return None;
+        }
+        let path = env.store().session_dir(session).join(LOOKED);
+        let mut named = std::fs::read_to_string(&path).unwrap_or_default();
+        for files in [&mut self.grants, &mut self.notes] {
+            files.sort();
+            files.dedup();
+            files.retain(|file| {
+                !named.lines().any(|line| line == file)
+                    && said.is_none_or(|said| !said.contains(file))
+            });
+            for file in files {
+                named.push_str(file);
+                named.push('\n');
+            }
+        }
+        let _ = std::fs::write(path, named);
+        let mut parts = Vec::new();
+        if !self.grants.is_empty() {
+            parts.push(format!(
+                "sanitaire broker cannot read {}. {UNREADABLE_HELP}.",
+                self.grants.join("; ")
+            ));
+        }
+        if !self.notes.is_empty() {
+            parts.push(format!(
+                "sanitaire broker could not read {}, took it as work to do, and writes it again.",
+                self.notes.join("; ")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// Every session the guard has a directory for, also one whose `session.json` is gone: its log may
+/// still ask for a revocation.
+fn session_dirs(guard: &sanitaire_guard::store::Store) -> Vec<String> {
+    let any = guard.session_dir("any");
+    any.parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The revoker the hook uses. It runs the revocations this session owes within the configured
@@ -1726,47 +1823,60 @@ pub struct BrokerRevoker;
 impl Revoker for BrokerRevoker {
     fn revoke(&self, env: &Env, session: &str) -> Option<String> {
         let store = Store::new(&env.state);
-        look_for_lost(env, &store, session);
-        let own = has_work(&store, &GuardSession::new(env, session))
-            || store.log_asks(&env.store(), session);
-        let now = now_ms();
-        let others: Vec<String> = if own || store.others_wait().is_some_and(|(_, next)| next > now)
-        {
-            Vec::new()
-        } else {
-            store
-                .pending()
-                .into_iter()
-                .filter(|(other, due)| {
-                    other != session && *due <= now && !ledger::is_gateway(other)
-                })
-                .map(|(other, _)| other)
-                .collect()
-        };
-        if !own && others.is_empty() {
-            return None;
+        let mut unreadable = look_for_lost(env, &store, session);
+        let (said, more) = work(env, &store, session);
+        unreadable.grants.extend(more.grants);
+        unreadable.notes.extend(more.notes);
+        let unreadable = unreadable.notice(env, session, said.as_deref());
+        match (said, unreadable) {
+            (Some(said), Some(unreadable)) => Some(format!("{said} {unreadable}")),
+            (said, unreadable) => said.or(unreadable),
         }
-        let problem = |problem: String| own.then_some(problem);
-        match Broker::open(env) {
-            Ok(Some(broker)) => {
-                // Another broker process is already at work; what is owed keeps until a later call.
-                match broker.store.try_lock() {
-                    Ok(Some(lock)) if own => {
-                        let budget = Duration::from_millis(broker.config.budget_ms());
+    }
+}
+
+/// What a hook call does: the session's own work, or else what others left open. Returns what to say
+/// about it, and what others' files it could not read.
+fn work(env: &Env, store: &Store, session: &str) -> (Option<String>, Unreadable) {
+    let own =
+        has_work(store, &GuardSession::new(env, session)) || store.log_asks(&env.store(), session);
+    let now = now_ms();
+    let others: Vec<String> = if own || store.others_wait().is_some_and(|(_, next)| next > now) {
+        Vec::new()
+    } else {
+        store
+            .pending()
+            .into_iter()
+            .filter(|(other, due)| other != session && *due <= now && !ledger::is_gateway(other))
+            .map(|(other, _)| other)
+            .collect()
+    };
+    if !own && others.is_empty() {
+        return (None, Unreadable::default());
+    }
+    let own_only = |said: Option<String>| (said, Unreadable::default());
+    let problem = |problem: String| own_only(own.then_some(problem));
+    match Broker::open(env) {
+        Ok(Some(broker)) => {
+            // Another broker process is already at work; what is owed keeps until a later call.
+            match broker.store.try_lock() {
+                Ok(Some(lock)) if own => {
+                    let budget = Duration::from_millis(broker.config.budget_ms());
+                    own_only(
                         broker
                             .cascade_locked(&lock, &GuardSession::new(env, session), budget, false)
-                            .notice()
-                    }
-                    Ok(Some(lock)) => broker.finish_others(&lock, &others),
-                    Ok(None) => None,
-                    Err(error) => problem(format!("sanitaire broker cannot revoke: {error}")),
+                            .notice(),
+                    )
                 }
+                Ok(Some(lock)) => broker.finish_others(&lock, &others),
+                Ok(None) => own_only(None),
+                Err(error) => problem(format!("sanitaire broker cannot revoke: {error}")),
             }
-            Ok(None) => problem(format!(
-                "sanitaire broker: credentials are queued for revocation but {CONFIG_FILE} is missing, so nothing can revoke them. Restore it and run `sanitaire broker verify`."
-            )),
-            Err(error) => problem(format!("sanitaire broker cannot revoke: {error}")),
         }
+        Ok(None) => problem(format!(
+            "sanitaire broker: credentials are queued for revocation but {CONFIG_FILE} is missing, so nothing can revoke them. Restore it and run `sanitaire broker verify`."
+        )),
+        Err(error) => problem(format!("sanitaire broker cannot revoke: {error}")),
     }
 }
 

@@ -477,3 +477,23 @@ fn verify_exits_1_for_a_revocation_closed_without_proof_that_the_log_does_not_sh
     assert!(!success, "{output}");
     assert!(output.contains("rotate it: cannot be revoked"), "{output}");
 }
+
+/// Neither the log nor the broker's records say then what became of it. Nor does the damaged file say
+/// whose it is, so it fails the command for any session.
+#[test]
+fn verify_exits_1_and_names_a_grant_that_cannot_be_read() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let grant = issue(&fixture, "manifest");
+    fixture.read_web(SESSION);
+    std::fs::write(&grant, "{").unwrap();
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    std::fs::remove_file(log).unwrap();
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        let name = grant.file_name().unwrap().to_string_lossy();
+        assert!(output.contains(&*name), "{output}");
+        assert!(output.contains("may belong to any session"), "{output}");
+    }
+}

@@ -132,9 +132,11 @@ fn require_person(action: &str) -> Result<()> {
 
 fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
     let broker = open(env)?;
-    let grants: Vec<_> = broker
-        .store()
-        .grants()
+    let (grants, unreadable) = broker.store().read_grants();
+    for file in &unreadable {
+        eprintln!("cannot be read: {}", escape(file));
+    }
+    let grants: Vec<_> = grants
         .into_iter()
         .filter(|grant| session.is_none_or(|session| grant.session == session))
         .collect();
@@ -408,22 +410,38 @@ fn revoke(env: &Env, grants: &[String]) -> Result<()> {
     require_person("revoking a credential")?;
     let broker = open(env)?;
     let budget = Duration::from_millis(broker.config().budget_ms().max(10_000));
-    let reports = broker.revoke(grants, budget).map_err(anyhow::Error::msg)?;
+    let reports = broker.revoke(grants, budget).map_err(anyhow::Error::msg);
+    if reports.is_err() {
+        print_unreadable(&broker.store().read_grants().1);
+    }
+    let reports = reports?;
     for report in &reports {
         print_report(report);
     }
     finish(&broker, &reports)
 }
 
+/// Prints which grants' files cannot be read, and what to do about it.
+fn print_unreadable(files: &[String]) {
+    for file in files {
+        say!("cannot be read: {file}");
+    }
+    if !files.is_empty() {
+        say!("{}.", sanitaire_broker::UNREADABLE_HELP);
+    }
+}
+
 /// Fails unless the logs of the reported sessions show every revocation in them proven dead,
 /// whoever did the work, nothing is left to do, and nothing went wrong. A log that was deleted or
 /// cut back no longer shows what is still pending or was closed without proof, so the broker's
-/// records count too.
+/// records count too, and one that cannot be read may be of any session.
 fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Result<()> {
     let mut unproven = 0;
     for report in reports {
         unproven += print_unproven(broker, &report.session)?;
     }
+    let unreadable = broker.store().read_grants().1;
+    print_unreadable(&unreadable);
     if unproven > 0 {
         bail!("{unproven} credential(s) not proven dead");
     }
@@ -431,7 +449,7 @@ fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Resul
     if pending > 0 {
         bail!("{pending} revocation(s) still open, though the log does not show it");
     }
-    if reports.iter().any(|report| !report.errors.is_empty()) {
+    if !unreadable.is_empty() || reports.iter().any(|report| !report.errors.is_empty()) {
         bail!("something went wrong; see the errors above");
     }
     Ok(())
@@ -460,7 +478,9 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     for (session, credential) in &open {
         say!("still open: {credential} (session {session})");
     }
-    for error in &unreadable {
+    let grants = broker.store().read_grants().1;
+    print_unreadable(&grants);
+    for error in unreadable.iter().filter(|error| !grants.contains(error)) {
         say!("cannot be read: {error}");
     }
     let unproven = broker

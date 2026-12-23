@@ -489,17 +489,46 @@ impl Store {
         write_atomic(path, &text)
     }
 
-    /// Every marker of `kind`, by file name.
-    fn markers<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Vec<T> {
+    /// Every marker of `kind` with its file's name, or only the name if it cannot be read.
+    fn markers<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Vec<(String, Option<T>)> {
         fs::read_dir(self.root.join(kind))
             .map(|entries| {
                 entries
                     .filter_map(Result::ok)
-                    .filter_map(|entry| fs::read(entry.path()).ok())
-                    .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+                    .map(|entry| entry.path())
+                    .filter_map(|path| {
+                        let name = path.file_name()?.to_str()?;
+                        // Anything else is a write that was cut short before its rename.
+                        (name == file_name(name)).then(|| {
+                            // Only the running gateway can work on its own, whatever its name.
+                            let session = name
+                                .strip_prefix("gateway_")
+                                .map_or_else(|| name.to_owned(), crate::ledger::gateway_id);
+                            (session, read_marker(&path).ok().flatten())
+                        })
+                    })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Which of the broker's notes about a session cannot be read, and why. They are taken to say
+    /// that there is work to do, and a run writes them again.
+    #[must_use]
+    pub fn damaged(&self, session: &str) -> Vec<String> {
+        let why = |path: &Path, read: Result<(), String>| {
+            read.err()
+                .map(|error| format!("{}: {error}", path.display()))
+        };
+        let pending = self.marker("pending", session);
+        let held = self.marker("held", session);
+        [
+            why(&pending, read_marker::<Pending>(&pending).map(drop)),
+            why(&held, read_marker::<Holding>(&held).map(drop)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Whether a session has revocations still to be done or verified. One `stat`.
@@ -511,9 +540,9 @@ impl Store {
     /// When the next try at a session's pending revocations is due, if it has any.
     #[must_use]
     pub fn pending_due(&self, session: &str) -> Option<u64> {
-        let bytes = fs::read(self.marker("pending", session)).ok()?;
         // One that cannot be read is due now.
-        Some(serde_json::from_slice::<Pending>(&bytes).map_or(0, |pending| pending.next_ms))
+        read_marker::<Pending>(&self.marker("pending", session))
+            .map_or(Some(0), |pending| pending.map(|pending| pending.next_ms))
     }
 
     /// Records when the next try at a session's pending revocations is due, or that it has none.
@@ -534,13 +563,16 @@ impl Store {
         }
     }
 
-    /// Sessions with pending revocations, and when the next try at each is due, soonest first.
+    /// Sessions with pending revocations, and when the next try at each is due, soonest first. One
+    /// whose marker cannot be read is due now.
     #[must_use]
     pub fn pending(&self) -> Vec<(String, u64)> {
         let mut pending: Vec<(String, u64)> = self
             .markers::<Pending>("pending")
             .into_iter()
-            .map(|pending| (pending.session, pending.next_ms))
+            .map(|(name, pending)| {
+                pending.map_or((name, 0), |pending| (pending.session, pending.next_ms))
+            })
             .collect();
         pending.sort_by_key(|(_, next_ms)| *next_ms);
         pending
@@ -604,7 +636,7 @@ impl Store {
     pub fn holding(&self) -> Vec<String> {
         self.markers::<Holding>("held")
             .into_iter()
-            .map(|holding| holding.session)
+            .map(|(name, holding)| holding.map_or(name, |holding| holding.session))
             .collect()
     }
 
@@ -614,11 +646,11 @@ impl Store {
     /// but one missing file for a session that holds no credential.
     #[must_use]
     pub fn log_asks(&self, guard: &GuardStore, session: &str) -> bool {
-        let Ok(bytes) = fs::read(self.marker("held", session)) else {
-            return false;
+        let checked = match read_marker::<Holding>(&self.marker("held", session)) {
+            Ok(None) => return false,
+            Ok(Some(holding)) => holding.checked,
+            Err(_) => 0,
         };
-        let checked =
-            serde_json::from_slice::<Holding>(&bytes).map_or(0, |holding| holding.checked);
         let gained = fs::File::open(log_path(guard, session)).and_then(|mut log| {
             let length = log.metadata()?.len();
             // Shorter than before: something is wrong with it, so read all of it.
@@ -683,6 +715,17 @@ fn file_name(session: &str) -> String {
         })
         .take(128)
         .collect()
+}
+
+/// A marker, or `None` if there is none.
+fn read_marker<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn remove(path: &Path) -> Result<(), String> {

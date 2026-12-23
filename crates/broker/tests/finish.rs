@@ -342,6 +342,74 @@ fn a_later_session_finishes_what_an_ended_one_left_open() {
     assert!(!broker(&fixture).store().has_pending(SESSION), "{notice}");
 }
 
+/// Its name says whose it is, so the work it stood for is done, and it is written again.
+#[test]
+fn a_damaged_note_of_pending_work_is_named_and_the_work_done() {
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web(SESSION);
+    github_forgets(&fixture);
+    change(&fixture, &id, |grant| {
+        grant["revocation"]["next_ms"] = json!(0);
+    });
+    fixture.start(LATER);
+    let note = fixture.env.state.join("broker/pending").join(SESSION);
+    std::fs::write(&note, "{").unwrap();
+    let said = call(&fixture, LATER);
+    assert!(said.contains(note.to_str().unwrap()), "{said}");
+    assert!(verified(&fixture, &id), "{}", grant(&fixture, &id));
+    assert!(!note.exists());
+    let said = call(&fixture, LATER);
+    assert!(!said.contains(note.to_str().unwrap()), "{said}");
+}
+
+#[test]
+fn another_sessions_unreadable_grant_is_named_once() {
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web(SESSION);
+    let broker = broker(&fixture);
+    // One session that finds the file damaged when it starts, and one that already ran by then.
+    let earlier = "c2a90e5d-3b71-4f68-9e04-5d6c7b8a9f10";
+    fixture.start(earlier);
+    call(&fixture, earlier);
+    std::fs::write(grant_path(&fixture, &id), "{").unwrap();
+    for session in [earlier, LATER] {
+        let first = if session == LATER {
+            // Even if nothing says that there is work to do.
+            broker.store().set_pending(SESSION, None).unwrap();
+            let start = json!({ "source": "startup" });
+            fixture.hook(session, "SessionStart", &start).stdout
+        } else {
+            broker.store().set_pending(SESSION, Some(0)).unwrap();
+            call(&fixture, session)
+        };
+        assert!(first.contains(&id), "{first}");
+        assert!(first.contains("may belong to any session"), "{first}");
+        broker.store().set_pending(SESSION, Some(0)).unwrap();
+        let second = call(&fixture, session);
+        assert!(!second.contains(&id), "{second}");
+    }
+}
+
+/// What the guard keeps about the session is gone, its log is not.
+#[test]
+fn a_log_that_asks_for_a_revocation_counts_without_the_session_beside_it() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    let (open, errors) = broker(&fixture).still_open();
+    assert_eq!((open.len(), errors.len()), (1, 0), "{open:?} {errors:?}");
+}
+
 /// That session is at work itself, and a clean one must not pay for it.
 #[test]
 fn a_session_whose_lock_is_taken_is_left_for_a_later_call() {

@@ -129,8 +129,8 @@ rotate, and the session's revocations do not count as complete.
 
 Exit codes follow what is recorded, not what one run did:
 - `broker revoke`, and `broker verify --session`, exit 0 only if every revocation in the session's
-  log is proven dead, whoever did the work, and the broker's records show no other that is not. They
-  list each one that is not, and why.
+  log is proven dead, whoever did the work, and the broker's records can all be read and show no
+  other that is not. They list each one that is not, and why.
 - `broker verify` for all sessions exits 0 only if no revocation is still open, by the broker's records
   or by any session's log. Ones closed without proof are counted but do not fail it, or one expired
   token would fail it for good. It does fail for good if the broker lost its record of an open one:
@@ -237,8 +237,16 @@ Nothing runs in the background. What a call could not finish within its budget i
 If neither runs, nobody retries, and the credential works until it expires.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
-has expired. The waits are on disk, so sessions share them. Credentials that are still valid go before
-expired ones. A grant record that cannot be read is reported, and stays open until it can.
+has expired. The waits are on disk, so sessions share them. Credentials that are still valid go
+before expired ones.
+
+A file of the broker that cannot be read is named, never passed over in silence. A hook call names
+it once per session, whichever session it belongs to. If it is a grant's record, the revocation
+stays open until the file can be read again, and `broker revoke` and `broker verify` exit 1 for
+every session, because nothing says whose it is. Restore the file. If you cannot, revoke the
+credential at its issuer, or wait until it has expired, and delete the file. If it is one of the
+broker's notes of what is left to do, that session's work is gone through again and the note
+rewritten.
 
 A call with nothing to do pays for a few file checks. Once per session, a call also looks through the
 logs of other sessions that still hold credentials, for requests that a killed hook never queued. A
