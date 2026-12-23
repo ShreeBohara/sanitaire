@@ -165,7 +165,10 @@ Never committed; ask the owner before any new download or paid API call.
   - The log decides which revocations are owed. Later hook calls of any session finish what a killed
     hook or an ended session left. Nothing runs in the background.
   - The launcher renews credentials before they expire, revokes the ones it replaces, and revokes on
-    `SIGHUP`, `SIGINT` and `SIGTERM`. Renewal has not been tried in a real Claude Code session.
+    `SIGHUP`, `SIGINT` and `SIGTERM`. Renewal was tried in Claude Code 2.1.355, with a stand-in for the
+    model and a fake OpenBao, not with a real issuer.
+  - Left as it is: stopped during a renewal at a slow server, the launcher leaves the credential being
+    issued. It works until it expires, and nothing says so.
   - Not fixed: a credential rotated by hand and read again after a release raises no second alarm. The
     guard should give it a new id after each release.
   - Not fixed: the gateway does not revoke a credential it replaces when it renews.
