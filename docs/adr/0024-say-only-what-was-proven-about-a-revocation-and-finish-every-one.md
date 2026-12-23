@@ -104,7 +104,9 @@ against that rule, we found places where it does not hold:
 - **No request is left without an answer.** If the server dies or does not start again, each call in
   flight is told that it may have completed, and each one held back that no server saw it. One that
   was held back and then passed on to a server that had just died is told that it may have completed,
-  though no server saw it: the launcher cannot tell, and this is the careful answer.
+  though no server saw it: the launcher cannot tell, and this is the careful answer. A server's own
+  question that the launcher cannot read whole, such as one with half an emoji, is answered with an
+  error, as the client's answer could not be led back to it.
 - **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
   server's name, version and capabilities with the first handshake, and says so on standard error,
   which Claude Code keeps in the server's log, if they differ.

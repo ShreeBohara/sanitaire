@@ -186,13 +186,28 @@ struct Relay<'a> {
     restarted: Option<Option<String>>,
 }
 
-/// What of an `initialize` result a client goes by for as long as it is connected.
-fn description(result: &Value) -> Value {
-    json!({
-        "name": result["serverInfo"]["name"],
-        "version": result["serverInfo"]["version"],
-        "capabilities": result["capabilities"],
-    })
+/// What of an answer to `initialize` a client goes by for as long as it is connected. The rest of the
+/// answer, such as the server's instructions, may be what [`Value`] does not take.
+fn description(answer: &str) -> Option<Value> {
+    let Handshake { result } = serde_json::from_str(answer).ok()?;
+    Some(json!({
+        "name": result.server["name"],
+        "version": result.server["version"],
+        "capabilities": result.capabilities,
+    }))
+}
+
+#[derive(Deserialize)]
+struct Handshake {
+    result: Described,
+}
+
+#[derive(Deserialize)]
+struct Described {
+    #[serde(default, rename = "serverInfo")]
+    server: Value,
+    #[serde(default)]
+    capabilities: Value,
 }
 
 /// How `new` differs from `old`, both from [`description`].
@@ -662,10 +677,24 @@ impl Relay<'_> {
         let Ok(mut message) = serde_json::from_str::<Value>(line) else {
             if let Ok(Envelope {
                 id: Some(id),
-                method: None,
+                method,
             }) = serde_json::from_str(line)
             {
-                self.in_flight.remove(&key(&id));
+                if method.is_some() {
+                    // A question. It cannot be given an id of the relay's own, so the client's
+                    // answer would not find its way back.
+                    let error = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32700,
+                            "message": "sanitaire: a request that cannot be read",
+                        },
+                    });
+                    self.write_server(&error.to_string());
+                    return Ok(());
+                }
+                self.answered(&id, line);
             }
             return self.write_client(line);
         };
@@ -700,14 +729,19 @@ impl Relay<'_> {
         if is_response(&message)
             && let Some(id) = message.get("id")
         {
-            let id = key(id);
-            if self.describing.as_ref() == Some(&id) {
-                self.describing = None;
-                self.described = message.get("result").map(description);
-            }
-            self.in_flight.remove(&id);
+            self.answered(id, line);
         }
         self.write_client(line)
+    }
+
+    /// Notes that the server answered the client's request `id` with `line`.
+    fn answered(&mut self, id: &Value, line: &str) {
+        let id = key(id);
+        if self.describing.as_ref() == Some(&id) {
+            self.describing = None;
+            self.described = description(line);
+        }
+        self.in_flight.remove(&id);
     }
 
     /// Replaces the server with one started with `env`, replaying the client's handshake.
@@ -866,12 +900,11 @@ impl Relay<'_> {
                 let left = deadline.saturating_duration_since(Instant::now());
                 match self.events.recv_timeout(self.until_tick(left)) {
                     Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
-                        let answer = serde_json::from_str::<Value>(&line)
-                            .ok()
-                            .filter(|message| is_response(message) && message["id"] == replay);
-                        if let Some(answer) = answer {
-                            let new = answer.get("result").map(description);
-                            if let (Some(old), Some(new)) = (&self.described, &new) {
+                        let answers = serde_json::from_str(&line).is_ok_and(|message: Envelope| {
+                            message.method.is_none() && message.id.as_ref() == Some(&replay)
+                        });
+                        if answers {
+                            if let (Some(old), Some(new)) = (&self.described, &description(&line)) {
                                 self.restarted = Some(difference(old, new));
                             }
                             break;
