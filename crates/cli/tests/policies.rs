@@ -23,6 +23,23 @@ fn nested(levels: usize) -> String {
     )
 }
 
+/// A policy with `levels` tests for a type and a group, each to the left of the next.
+fn tests_in_each_other(levels: usize) -> String {
+    let test = |left: &str| format!("{left} is Sanitaire::Tool in Sanitaire::Tool::\"x\"");
+    let condition = (1..levels).fold(test("resource"), |inner, _| {
+        test(&format!("(if {inner} then resource else resource)"))
+    });
+    format!("forbid (principal, action, resource) when {{ {condition} }};")
+}
+
+/// A policy that compares with a string of `length` bytes.
+fn long_string(length: usize) -> String {
+    format!(
+        "forbid (principal, action, resource) when {{ context.compartment == \"{}\" }};",
+        "x".repeat(length)
+    )
+}
+
 fn sanitaire(home: &Path, args: &[&str], stdin: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sanitaire"))
         .args(args)
@@ -63,12 +80,26 @@ fn hook(file: &str, policy: &str) -> Output {
 #[test]
 fn the_guard_blocks_what_it_must_check_while_a_policy_exceeds_a_limit() {
     for file in [".sanitaire/guard.toml", "app/.sanitaire/guard.toml"] {
-        let accepted = hook(file, &nested(32));
-        assert_eq!(accepted.status.code(), Some(0), "{file}: {accepted:?}");
-        let refused = hook(file, &nested(33));
-        assert_eq!(refused.status.code(), Some(2), "{file}: {refused:?}");
-        let why = String::from_utf8_lossy(&refused.stderr);
-        assert!(why.contains("a policy nests too deeply"), "{file}: {why}");
+        for (within, beyond, limit) in [
+            (nested(32), nested(33), "a policy nests too deeply"),
+            (
+                tests_in_each_other(6),
+                tests_in_each_other(7),
+                "a policy grows too large",
+            ),
+            (
+                long_string(1024),
+                long_string(1025),
+                "a name or string is 1025 bytes long",
+            ),
+        ] {
+            let accepted = hook(file, &within);
+            assert_eq!(accepted.status.code(), Some(0), "{file}: {accepted:?}");
+            let refused = hook(file, &beyond);
+            assert_eq!(refused.status.code(), Some(2), "{file}: {refused:?}");
+            let why = String::from_utf8_lossy(&refused.stderr);
+            assert!(why.contains(limit), "{file}: {why}");
+        }
     }
 }
 

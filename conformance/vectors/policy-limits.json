@@ -342,7 +342,7 @@
     {
       "expect": {
         "code": "policy",
-        "message": "policy error: at line 3 of the added policies, a policy grows too large: at most 200 operators, brackets and `if`s may be in one; split it, or use a set instead of a long chain",
+        "message": "policy error: at line 3 of the added policies, a policy grows too large: at most 200 operators, brackets and `if`s may be in one, and those to the left of an `is` count twice; split it, or use a set instead of a long chain",
         "result": "error"
       },
       "request": {

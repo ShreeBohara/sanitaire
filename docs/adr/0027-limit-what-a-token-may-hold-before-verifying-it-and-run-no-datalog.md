@@ -10,8 +10,9 @@ A Biscuit carries the key that signs its next block. So whoever holds a token ca
 and the longer token still verifies. Signatures say who wrote a block. They do not say how much there
 is to read.
 
-Until now the semantics named one limit, 64 blocks. The kernel had two more: 900 facts in a block, and
-250 ms for the Datalog queries that read a provenance token. We want three things from its limits:
+Until now the semantics named one limit, 64 blocks. The kernel had more: 900 facts in a block, 250 ms for
+the Datalog queries that read a provenance token, and for a delegation the number of its hops, grants and
+bound values. We want three things from its limits:
 - **They hold whoever wrote the token,** so they come before its signatures.
 - **They are counts, not time.** Whether a token is read must not depend on how busy the machine is.
 - **Every kernel has the same ones,** so none issues a token that another refuses.

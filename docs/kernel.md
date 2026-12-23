@@ -112,12 +112,17 @@ reads it:
 | Limit | Value |
 |---|---|
 | Length of all added policies together | 32,768 bytes |
+| Length of a name or a string | 1,024 bytes |
+| Length of an entity's id, as in `Sanitaire::Agent::"…"` | 2,048 bytes |
 | Brackets open at once: `(`, `[` and `{` | 32 |
 | Operators, opening brackets and `if`s in one policy | 200 |
 
-The operators are `&&`, `||`, `!`, `+`, `-`, `*` and `.`. Strings and comments do not count. If anything
-exceeds a limit, the kernel accepts none of the added policies, and the error names the limit and the line.
-A long condition can be made shorter:
+The operators are `&&`, `||`, `!`, `+`, `-`, `*`, `.` and `is`. What stands to the left of an `is` counts
+twice, because Cedar reads `a is T in E` as `a is T && a in E`. What strings and comments hold does not
+count as brackets or operators.
+
+If anything exceeds a limit, the kernel accepts none of the added policies. The error names the limit, and
+the line unless the whole text is too long. A long condition can be made shorter:
 - Split it at `||`: two `forbid` policies mean the same as one.
 - Use a set: `resource in [Sanitaire::Tool::"tool://a", Sanitaire::Tool::"tool://b"]`.
 

@@ -3,14 +3,22 @@
 //! Operators add policies to the baseline, and a repository can too, in `.sanitaire/guard.toml`.
 //! Cedar works through a policy recursively, so how much of it Cedar can check depends on the stack
 //! of the thread it runs on. [`read`] makes the outcome depend on the text alone: it holds the text
-//! to fixed limits, and lets Cedar work on a stack that fits any policy within them.
+//! to fixed limits, and lets Cedar work on a stack that fits any policy within them. The limits also
+//! bound the work: what Cedar reads twice counts twice.
 
 use std::{panic, thread};
 
-use crate::KernelError;
+use crate::{KernelError, spiffe};
 
 /// Longest text of all added policies together, in bytes.
 const MAX_LENGTH: usize = 32 * 1024;
+
+/// Longest name or string, in bytes. Matching two of them can take time in the product of their
+/// lengths.
+const MAX_NAME: usize = 1024;
+
+/// Longest id of an entity, in bytes: a policy can name every agent that a kernel accepts.
+const MAX_ID: usize = spiffe::MAX_ID_BYTES;
 
 /// Most brackets that may be open at once.
 const MAX_NESTING: usize = 32;
@@ -47,6 +55,15 @@ pub(crate) fn read<T: Send>(
     })
 }
 
+/// How much has been read up to a place in the text.
+#[derive(Clone, Copy, Default)]
+struct Count {
+    /// The bytes of all policies.
+    length: usize,
+    /// The operators, opening brackets and `if`s of the current policy.
+    operators: usize,
+}
+
 /// Checks the limits in one pass over the tokens of `text`, which need not be valid Cedar.
 fn check(text: &str) -> Result<(), KernelError> {
     if text.len() > MAX_LENGTH {
@@ -56,48 +73,95 @@ fn check(text: &str) -> Result<(), KernelError> {
         )));
     }
     let mut rest = text.as_bytes();
+    let mut previous: &[u8] = b"";
     let mut line = 1;
-    // The closing brackets that the policy still owes.
-    let mut open = Vec::new();
-    let mut operators = 0;
+    let mut count = Count::default();
+    // The brackets that are open: what closes each, and the count where the operand began that is
+    // being read in it.
+    let mut open: Vec<(u8, Count)> = Vec::new();
     while !rest.is_empty() {
         let (token, after) = rest.split_at(token_length(rest));
         rest = after;
+        let is_id = previous == b"::" && token[0] == b'"';
+        let longest = if is_id { MAX_ID } else { MAX_NAME };
+        let length = name_length(token);
+        if length > longest {
+            return Err(refused(format!(
+                "at line {line} of the added policies, a name or string is {length} bytes long; at \
+                 most {longest} are read; check that its quotes close"
+            )));
+        }
+        let mut operand_follows = false;
         match token {
             b"(" | b"[" | b"{" => {
-                open.push(match token {
+                let closing = match token {
                     b"(" => b')',
                     b"[" => b']',
                     _ => b'}',
-                });
-                operators += 1;
+                };
+                open.push((closing, count));
+                count.operators += 1;
+                operand_follows = true;
             }
             b")" | b"]" | b"}" => {
                 // Cedar skips a closing bracket of the wrong kind and stays inside the open one.
-                open.pop_if(|closing| *closing == token[0]);
+                open.pop_if(|(closing, _)| *closing == token[0]);
             }
-            b"if" | b"&&" | b"||" | b"!" | b"." | b"+" | b"-" | b"*" => operators += 1,
+            b"is" => {
+                // To Cedar, `a is T in E` is `a is T && a in E`: it works through `a` twice.
+                if let Some((_, operand)) = open.last() {
+                    count.length += count.length - operand.length;
+                    count.operators += count.operators - operand.operators;
+                }
+                count.operators += 1;
+            }
+            b"if" | b"&&" | b"||" => {
+                count.operators += 1;
+                operand_follows = true;
+            }
+            b"then" | b"else" | b"," | b":" => operand_follows = true,
+            b"!" | b"." | b"+" | b"-" | b"*" => count.operators += 1,
             b";" => {
                 open.clear();
-                operators = 0;
+                count.operators = 0;
             }
             _ => line += token.iter().filter(|byte| **byte == b'\n').count(),
         }
+        count.length += token.len();
+        if operand_follows && let Some((_, operand)) = open.last_mut() {
+            *operand = count;
+        }
+        previous = token;
         if open.len() > MAX_NESTING {
             return Err(refused(format!(
                 "at line {line} of the added policies, a policy nests too deeply: at most \
                  {MAX_NESTING} brackets may be open at once"
             )));
         }
-        if operators > MAX_OPERATORS {
+        if count.operators > MAX_OPERATORS {
             return Err(refused(format!(
                 "at line {line} of the added policies, a policy grows too large: at most \
-                 {MAX_OPERATORS} operators, brackets and `if`s may be in one; split it, or use a set \
-                 instead of a long chain"
+                 {MAX_OPERATORS} operators, brackets and `if`s may be in one, and those to the left \
+                 of an `is` count twice; split it, or use a set instead of a long chain"
+            )));
+        }
+        if count.length > MAX_LENGTH {
+            return Err(refused(format!(
+                "at line {line} of the added policies, they grow too long: at most {MAX_LENGTH} \
+                 bytes are read, and those to the left of an `is` count twice"
             )));
         }
     }
     Ok(())
+}
+
+/// How long a name is, or a string between its quotes. Comments may have any length.
+fn name_length(token: &[u8]) -> usize {
+    match token {
+        [b'/', b'/', ..] => 0,
+        [b'"', text @ .., b'"'] => text.len(),
+        _ => token.len(),
+    }
 }
 
 /// How long the token at the start of `rest` is, split as Cedar splits it wherever that matters
@@ -124,7 +188,7 @@ fn token_length(rest: &[u8]) -> usize {
             .iter()
             .take_while(|byte| **byte == b'_' || byte.is_ascii_alphanumeric())
             .count(),
-        [b'&', b'&', ..] | [b'|', b'|', ..] | [b'!', b'=', ..] => 2,
+        [b'&', b'&', ..] | [b'|', b'|', ..] | [b'!', b'=', ..] | [b':', b':', ..] => 2,
         _ => 1,
     }
 }
@@ -137,8 +201,10 @@ fn refused(message: String) -> KernelError {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use sanitaire_schema::{GateAction, NodeId, Verdict};
+
     use super::*;
-    use crate::gate::{BASELINE_POLICIES, PolicyEngine};
+    use crate::gate::{BASELINE_POLICIES, Facts, PolicyEngine};
 
     /// Counts for two brackets, the ones open at the condition for one.
     fn policy(condition: &str) -> String {
@@ -155,6 +221,27 @@ mod tests {
     fn chained(operators: usize) -> String {
         policy(&format!("true{}", " && true".repeat(operators - 2)))
     }
+
+    /// Tests `left` for a type and for what it belongs to.
+    fn is_in(left: &str) -> String {
+        format!("{left} is Sanitaire::Tool in Sanitaire::Tool::\"x\"")
+    }
+
+    /// As long as [`is_in`] is to Cedar, and with as many operators, but without an `is`. The space
+    /// that stands before `left` belongs to it.
+    fn written_out(left: &str) -> String {
+        format!("{left} == Sanitaire::T &&  {left} in Sanitaire::Tool::\"x\"")
+    }
+
+    /// Has a `test` to the left of a `test`, `levels` in all. `into` makes an operand of ` TEST`.
+    fn in_each_other(levels: usize, into: &str, test: fn(&str) -> String) -> String {
+        (1..levels).fold(test("resource"), |inner, _| {
+            test(&into.replace("TEST", &inner))
+        })
+    }
+
+    /// Makes an entity of a test, so that the next one can take it.
+    const IF: &str = "(if TEST then resource else resource)";
 
     fn refusal(text: &str) -> String {
         PolicyEngine::new(text).unwrap_err().to_string()
@@ -184,26 +271,36 @@ mod tests {
         assert_eq!(
             refusal(&chained(201)),
             "policy error: at line 1 of the added policies, a policy grows too large: at most 200 \
-             operators, brackets and `if`s may be in one; split it, or use a set instead of a long \
-             chain"
+             operators, brackets and `if`s may be in one, and those to the left of an `is` count \
+             twice; split it, or use a set instead of a long chain"
         );
         PolicyEngine::new(&format!("{:32768}", policy("true"))).unwrap();
         assert_eq!(
             refusal(&format!("{:32769}", policy("true"))),
             "policy error: the added policies are 32769 bytes long; at most 32768 are read"
         );
+        let string = |length| policy(&format!("context.compartment == \"{:length$}\"", ""));
+        PolicyEngine::new(&string(1024)).unwrap();
+        assert_eq!(
+            refusal(&string(1025)),
+            "policy error: at line 1 of the added policies, a name or string is 1025 bytes long; at \
+             most 1024 are read; check that its quotes close"
+        );
     }
 
     #[test]
     fn every_operator_every_bracket_and_every_if_counts() {
-        for operator in ["&&", "||", "!", "+", "-", "*", ".", "(", "[", "{", " if "] {
+        for operator in [
+            "&&", "||", "!", "+", "-", "*", ".", " is ", "(", "[", "{", " if ",
+        ] {
             check(&operator.repeat(32)).unwrap();
             let text = [operator, ")", "]", "}"].concat().repeat(201);
             let error = check(&text).unwrap_err().to_string();
             assert!(error.contains("grows too large"), "{operator}: {error}");
         }
         for other in [
-            "!=", "==", "<=", ">=", "<", ">", "::", ",", " in ", " iffy ", " gif ",
+            "!=", "==", "<=", ">=", "<", ">", "::", ":", ",", " in ", " has ", " like ", " then ",
+            " else ", " iffy ", " gif ", " isle ", " this ",
         ] {
             check(&other.repeat(201)).unwrap();
         }
@@ -223,6 +320,168 @@ mod tests {
         assert!(refusal(&format!("{text}\n{}", nested(33))).contains("nests too deeply"));
         assert!(check(&format!(r#""\\"{}"#, "(".repeat(33))).is_err());
         assert!(check(&format!("//\r{}", "(".repeat(33))).is_err());
+    }
+
+    #[test]
+    fn an_is_counts_as_much_as_what_cedar_makes_of_it() {
+        // How many more operators and bytes fit into a policy.
+        let room = |condition: &str| {
+            let most = |limit: usize, filler: fn(usize) -> String| {
+                (0..=limit).collect::<Vec<_>>().partition_point(|n| {
+                    check(&policy(&format!("{condition} {}", filler(*n)))).is_ok()
+                })
+            };
+            let operators = most(MAX_OPERATORS, |n| "&& true ".repeat(n));
+            (operators, most(MAX_LENGTH, |n| format!("//{:n$}\n", "")))
+        };
+        for into in [
+            IF,
+            "(if true then TEST else resource)",
+            "(if true then resource else TEST)",
+            "( TEST)",
+            "(true && TEST)",
+            "(false || TEST)",
+            "[true, TEST]",
+            "{\"is\": true, a: TEST}.a",
+            "resource[ TEST].a.contains(true)",
+        ] {
+            for levels in 1..=6 {
+                assert_eq!(
+                    room(&in_each_other(levels, into, is_in)),
+                    room(&in_each_other(levels, into, written_out)),
+                    "{levels} levels of {into}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn six_levels_of_is_load_and_so_does_a_long_row() {
+        // Cedar works through the innermost one 64 times.
+        PolicyEngine::new(&policy(&in_each_other(6, IF, is_in))).unwrap();
+        assert!(refusal(&policy(&in_each_other(7, IF, is_in))).contains("grows too large"));
+        let row = |tests| policy(&vec![is_in("resource"); tests].join(" || "));
+        PolicyEngine::new(&row(99)).unwrap();
+        assert!(refusal(&row(100)).contains("grows too large"));
+    }
+
+    #[test]
+    fn only_what_stands_to_the_left_of_an_is_counts_twice() {
+        // Counts for 101, too much to count twice.
+        let long = format!("[true{}]", " && true".repeat(100));
+        for apart in [
+            "LONG == [true] && resource is Sanitaire::Tool",
+            "LONG == [true] || resource is Sanitaire::Tool",
+            "resource is Sanitaire::Tool && LONG == [true]",
+            "[LONG == [true], resource is Sanitaire::Tool] == [true]",
+            "{a: LONG == [true], b: resource is Sanitaire::Tool}.b",
+            "if LONG == [true] then resource is Sanitaire::Tool else false",
+            "if context.refined then LONG == [true] else resource is Sanitaire::Tool",
+            "context.refined == (resource is Sanitaire::Tool) || LONG == [true]",
+            "context.compartment == \" is \" || LONG == [true] // is",
+        ] {
+            PolicyEngine::new(&policy(
+                &apart.replace("LONG", &long).replace("// is", "// is\n"),
+            ))
+            .unwrap();
+        }
+        for left in [
+            "LONG",
+            "(LONG)",
+            "[LONG]",
+            "{a: LONG}",
+            "LONG.a",
+            "LONG.contains(resource)",
+            "[resource].contains(LONG)",
+            "resource[LONG]",
+            "1 + LONG",
+            "LONG + 1",
+            "!LONG",
+            "(LONG && true)",
+            "(if LONG then resource else resource)",
+            "LONG // &&\n",
+        ] {
+            let left = left.replace("LONG", &long);
+            check(&policy(&format!("{left} == Sanitaire::Tool::\"x\""))).unwrap();
+            let error = check(&policy(&format!("{left} is Sanitaire::Tool"))).unwrap_err();
+            assert!(error.to_string().contains("grows too large"), "{left}");
+        }
+    }
+
+    #[test]
+    fn what_counts_twice_does_so_in_the_length_of_all_policies() {
+        let left = format!("(if true then resource else resource{:16000})", "");
+        let text = policy(&is_in(&left));
+        // With the spaces around it.
+        let twice = left.len() + 2;
+        let rest = MAX_LENGTH - text.len() - twice;
+        PolicyEngine::new(&format!("{text}{:rest$}", "")).unwrap();
+        assert_eq!(
+            refusal(&format!("{text}{:rest$} ", "")),
+            "policy error: at line 2 of the added policies, they grow too long: at most 32768 bytes \
+             are read, and those to the left of an `is` count twice"
+        );
+        // None of these is too large, but all of them are too long.
+        let deep = policy(&in_each_other(6, IF, is_in));
+        check(&deep).unwrap();
+        assert!(deep.len() * 40 < MAX_LENGTH);
+        assert!(refusal(&deep.repeat(40)).contains("they grow too long"));
+    }
+
+    #[test]
+    fn a_name_or_string_is_limited_wherever_it_stands() {
+        for place in [
+            "@id(\"NAME\") forbid (principal, action, resource);",
+            "@NAME forbid (principal, action, resource);",
+            "forbid (principal, action, resource is NAME);",
+            "forbid (principal, action, resource is NAME::Tool);",
+            "forbid (principal, action, resource is Sanitaire::NAME);",
+            "forbid (principal, action, resource) when { context.NAME };",
+            "forbid (principal, action, resource) when { context[\"NAME\"] };",
+            "forbid (principal, action, resource) when { context has NAME };",
+            "forbid (principal, action, resource) when { {NAME: 1} == {\"NAME\": 1} };",
+            "forbid (principal, action, resource) when { context.compartment like \"NAME\" };",
+            "forbid (principal, action, resource == Sanitaire::Tool:: \"NAME\");",
+        ] {
+            let with = |length| check(&place.replace("NAME", &"n".repeat(length)));
+            with(1024).unwrap();
+            let error = with(1025).unwrap_err().to_string();
+            assert!(
+                error.contains("is 1025 bytes long; at most 1024"),
+                "{place}"
+            );
+        }
+        // Somebody forgot a quote, and the string swallows the policies behind it.
+        let text = format!(
+            "forbid (principal, action,\n resource == Sanitaire::Tool::\"x);\n{}",
+            policy("true").repeat(60)
+        );
+        let error = refusal(&text);
+        assert!(
+            error.contains("at line 2 of the added policies, a name or string is"),
+            "{error}"
+        );
+        assert!(error.contains("check that its quotes close"), "{error}");
+    }
+
+    #[test]
+    fn a_policy_can_name_every_agent_that_a_kernel_accepts() {
+        let id = |length: usize| format!("{:a<length$}", "spiffe://example.org/");
+        let forbids = |id: &str| {
+            format!("forbid (principal == Sanitaire::Agent::\"{id}\", action, resource);")
+        };
+        assert!(spiffe::parse(&id(2048)).is_ok() && spiffe::parse(&id(2049)).is_err());
+        assert!(refusal(&forbids(&id(2049))).contains("is 2049 bytes long; at most 2048 are read"));
+        let engine = PolicyEngine::new(&forbids(&id(2048))).unwrap();
+        let verdict = |id: String, facts: &Facts| {
+            let (agent, tool) = (NodeId(id), NodeId("tool://t".to_owned()));
+            let ruling = engine.evaluate(&agent, GateAction::CallTool, &tool, facts);
+            ruling.unwrap().verdict
+        };
+        let facts = Facts::all()
+            .find(|facts| verdict(id(2047), facts) == Verdict::Allow)
+            .unwrap();
+        assert_eq!(verdict(id(2048), &facts), Verdict::Deny);
     }
 
     #[test]
@@ -268,6 +527,7 @@ mod tests {
                 "{}{{a: context.nope}} == {{a: true}}",
                 "if context.refined then true else ".repeat(97)
             ),
+            in_each_other(5, IF, is_in).replacen("resource", "context.nope", 1),
         ] {
             let text = policy(&condition);
             let error = on_a_small_stack(|| refusal(&text));

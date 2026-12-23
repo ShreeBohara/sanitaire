@@ -414,21 +414,31 @@ Sink rules are Cedar policies, evaluated with labels and graph facts passed as c
 A policy update MUST be checked to *narrow* what is permitted; an update that widens it requires
 principal approval.
 
-Added policies are limited, so that every kernel accepts the same ones, whatever stack it runs on. A
-kernel MUST refuse them, before it parses them, if they exceed a limit:
+Added policies are limited, so that every kernel accepts the same ones, whatever stack it runs on, and
+reads them quickly. A kernel MUST refuse them, before it parses them, if they exceed a limit:
 
 | Limit | Value |
 |---|---|
 | Length of all added policies together | 32,768 bytes |
+| Length of a name or a string | 1,024 bytes |
+| Length of an entity's id | 2,048 bytes |
 | Brackets open at once: `(`, `[` and `{` | 32 |
 | Operators, opening brackets and `if`s in one policy | 200 |
 
-- The operators are `&&`, `||`, `!`, `+`, `-`, `*` and `.`. In a row, they nest as brackets do.
-- Strings and comments do not count. A `;` ends a policy and closes every bracket.
-- A closing bracket that does not match the innermost open one closes nothing.
+- The operators are `&&`, `||`, `!`, `+`, `-`, `*`, `.` and `is`. In a row, they nest as brackets do.
+- What stands to the left of an `is` counts twice, in the operators and in the length of all policies:
+  Cedar reads `a is T in E` as `a is T && a in E`. Nested ones double again. The left side begins behind
+  the innermost open bracket, or behind the last `&&`, `||`, `,`, `:`, `if`, `then` or `else` that stands
+  directly in it. Outside of all brackets, an `is` has no left side.
+- An entity's id is a string directly behind `::`. The length of a string is that of the text between its
+  quotes, as written.
+- The text is split as Cedar splits it: a `!=` holds no `!`, a `::` no `:`, and neither a string nor a
+  comment holds brackets or operators.
+- A `;` ends a policy and closes every bracket. A closing bracket that does not match the innermost open
+  one closes nothing.
 
 The refusal names the limit. A kernel MUST NOT leave out a policy and apply the rest. Within the limits,
-it MUST validate every policy in full.
+it MUST validate every policy in full, unless the same build has already validated the same text.
 
 ## 7. Containment
 
