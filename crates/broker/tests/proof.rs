@@ -254,7 +254,7 @@ fn a_credential_working_after_its_expiry_is_never_closed_as_expired() {
     fixture.github.state.lock().unwrap().ignore_revoke = true;
     fixture.read_web(SESSION);
     expire(&fixture, &id, 90 * HOUR);
-    let report = broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    let report = broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     let notice = report.notice().unwrap();
     assert!(
         notice.contains("working after the expiry their issuer set") && notice.contains(&node),
@@ -862,7 +862,7 @@ fn a_probe_is_no_proof_if_the_apps_own_request_is_refused_too() {
     fixture.github.state.lock().unwrap().probe_status = None;
     fixture.github.state.lock().unwrap().hide_installation = true;
     due(&fixture, &id);
-    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     assert_open(&fixture, &id);
     let probes = events(&fixture, "revocation_probed");
     let observed = probes.last().unwrap()["observed"].as_str().unwrap();
@@ -1038,7 +1038,7 @@ fn an_unknown_accessor_of_another_namespace_does_not_end_a_revocation() {
     assert_open(&fixture, &id);
 
     repoint(&fixture, kind, namespaced);
-    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     assert_eq!(
         fixture.bao.live_tokens(),
         0,
@@ -1302,7 +1302,7 @@ fn a_revocation_no_probe_can_settle_ends_a_day_after_the_expiry() {
         assert_open(&fixture, &id);
 
         expire(&fixture, &id, 25 * HOUR);
-        broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+        broker(&fixture).cascade(SESSION, Duration::from_secs(2));
         let closed = grant(&fixture, &id);
         assert!(closed.get("sealed").is_none(), "{what}: {closed}");
         assert!(

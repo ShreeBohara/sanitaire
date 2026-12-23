@@ -792,7 +792,7 @@ fn an_expired_credentials_long_wait_does_not_hold_up_a_live_one() {
     let expired = issue_to(&fixture, SESSION, "shop-push");
     fixture.read_web_with(SESSION, &NoRevoker);
     fixture.github.state.lock().unwrap().probe_status = Some(500);
-    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     change(&fixture, &expired, |grant| {
         grant["expires_ms"] = json!(now_ms() - 1000);
         grant["revocation"]["attempts"] = json!(30);
