@@ -26,8 +26,9 @@ just ci      # lint, tests in three languages, codegen drift check, TLA+ model c
   Every new event variant needs a fixture; the tests enforce this.
 - **Semantics before code.** Behavior changes to labels, the gate, containment or revocation start as
   a change to the semantics, the TLA+ model (with a witness for any new invariant), or an ADR.
-- **Commits** follow [Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`,
-  `docs:`…). Release notes are generated from them.
+- **Commits and pull request titles** follow
+  [Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`, `docs:`…). Release
+  notes list the pull requests by title.
 - **Security issues** go through private reporting. See [SECURITY.md](SECURITY.md).
 
 By contributing, you agree that your contributions are licensed under the Apache-2.0 license.

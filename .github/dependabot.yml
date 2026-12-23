@@ -2,8 +2,7 @@
 #
 # SHA-pinned actions stay pinned: Dependabot replaces the commit SHA and the trailing
 # `# vX.Y.Z` comment together. The cooldown waits a week after a release before proposing it
-# (security updates are not delayed). Commit prefixes follow Conventional Commits so that
-# release-please leaves dependency bumps out of the changelog.
+# (security updates are not delayed). Commit prefixes follow Conventional Commits.
 version: 2
 updates:
   - package-ecosystem: github-actions
