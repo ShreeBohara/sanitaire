@@ -45,8 +45,8 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 
 ## Phase 3 progress
 
-- [x] `sanitaire scan` for CI attack paths (SAN101–SAN107) and agent configurations
-  (SAN201–SAN204), with text, JSON and SARIF output ([guide](/docs/scan))
+- [x] `sanitaire scan` for CI attack paths (SAN101–SAN108) and agent configurations
+  (SAN201–SAN205), with text, JSON and SARIF output ([guide](/docs/scan))
 - [x] Fixtures reproducing the Clinejection, Google ADK and Apiiro patterns; SARIF validated against
   the 2.1.0 schema
 - [x] The repository scans itself in CI and uploads the results to code scanning

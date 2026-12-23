@@ -138,6 +138,18 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "SAN108",
+        name: "vulnerable-agent-action",
+        severity: Severity::High,
+        summary: "`anthropics/claude-code-action` runs in a version from before 1.0.298, or in one that cannot be told. Before 1.0.298, someone without write access to the repository may be able to run commands in the job or reach its credentials.",
+        help: "Use `v1`, or pin the commit of 1.0.298 or later with its version in a comment. If the old version is in `actions.lock`, run `gh actions-lock --relock`. If an old version ran on text from outsiders, replace the secrets that its workflow uses.",
+        references: &[
+            "https://github.com/anthropics/claude-code-action/security/advisories/GHSA-3p87-cmgv-85j2",
+            "https://github.com/anthropics/claude-code-action/blob/main/docs/migration-guide.md",
+            "https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles",
+        ],
+    },
+    Rule {
         id: "SAN201",
         name: "claude-local-settings-committed",
         severity: Severity::Medium,
@@ -173,6 +185,18 @@ pub const RULES: &[Rule] = &[
         references: &["https://www.wiz.io/blog/trivy-compromised-teampcp-supply-chain-attack"],
     },
     Rule {
+        id: COMMAND,
+        name: "startup-command",
+        severity: Severity::Medium,
+        summary: "Settings in the repository run a command on the computer of whoever opens it, without a question or after a general one about trust in the folder.",
+        help: "Read the command, and the script it runs, before you trust the folder. If nobody in the project knows it, do not open the repository, and find out who added it. If it belongs there, accept this finding with a reason and with its whole `message`. Then it comes back when the command changes.",
+        references: &[
+            "https://www.air.security/blog-posts/ai-hulud",
+            "https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder",
+            "https://code.visualstudio.com/docs/editing/workspaces/workspace-trust",
+        ],
+    },
+    Rule {
         id: UNREAD,
         name: "file-not-analyzed",
         severity: Severity::High,
@@ -184,6 +208,9 @@ pub const RULES: &[Rule] = &[
 
 /// The rule for files that could not be analyzed.
 pub const UNREAD: &str = "SAN301";
+
+/// The rule for commands that settings run by themselves.
+pub const COMMAND: &str = "SAN205";
 
 /// The catalog entry for a rule identifier.
 ///

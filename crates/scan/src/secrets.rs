@@ -4,7 +4,7 @@
 //! that coding agents read, and that infostealers now harvest. They are deliberately narrow; a
 //! general secret scanner such as gitleaks belongs in pre-commit and CI as well.
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 use regex::{Captures, Regex};
 
@@ -18,6 +18,7 @@ struct Detector {
 type Accept = fn(&str, &Captures<'_>) -> bool;
 
 const PASSWORD: &str = "password in a command";
+const DATABASE: &str = "database URL with a password";
 
 #[allow(clippy::expect_used)]
 static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
@@ -45,14 +46,14 @@ static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
     .into_iter()
     .chain([
         (
-            "database URL with a password",
+            DATABASE,
             // The user may be empty: `redis://:password@host` is Redis's usual form.
             r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:/\s@]*:(?P<value>[^@\s]{3,})@",
             literal as Accept,
         ),
         (
             PASSWORD,
-            r#"(?i)(?P<flag>\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ]|\B-password[= ])\\?['"]?(?P<value>[^\s'"$]{6,})"#,
+            r#"(?i)(?P<flag>\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ]|\B-password[= ])\\?['"]?(?P<value>[^\s'"$`]{6,})"#,
             named,
         ),
         // A short option is a password only after a program that reads it so: `-parallel`,
@@ -320,6 +321,12 @@ const PASSWORD_PROGRAMS: &[&str] = &[
 /// literals (`${VAR}`, `$VAR`, `${{ secrets.X }}`, `env:` lookups) never match.
 #[must_use]
 pub fn find(text: &str) -> Vec<Secret> {
+    let found = matches(text).into_iter();
+    found.map(|(secret, _)| secret).collect()
+}
+
+/// The same, with the place of each: without the name of the option before a password.
+fn matches(text: &str) -> Vec<(Secret, Range<usize>)> {
     if !may_hold_secret(text) {
         return Vec::new();
     }
@@ -334,40 +341,67 @@ pub fn find(text: &str) -> Vec<Secret> {
                     let all = hit.get(0)?;
                     let start = hit.name("flag").map_or(all.start(), |flag| flag.start());
                     // Never show any of a password, only what stands before it.
-                    let shown = hit.name("value").map_or(all.end(), |value| value.start());
-                    Some(Secret {
+                    let value = hit.name("value");
+                    let shown = value.map_or(all.end(), |value| value.start());
+                    let secret = Secret {
                         kind: detector.kind,
                         redacted: redact(
                             text[start..shown].trim_end_matches(['"', '\'', '\\', ' ']),
                         ),
                         offset: start,
                         length: all.end() - start,
-                    })
+                    };
+                    Some((secret, value.unwrap_or(all).range()))
                 })
         })
         .collect::<Vec<_>>();
-    found.sort_by_key(|secret| secret.offset);
-    found.dedup_by_key(|secret| secret.offset);
+    found.sort_by_key(|(secret, _)| secret.offset);
+    found.dedup_by_key(|(secret, _)| secret.offset);
     found
+}
+
+/// Where tokens and passwords are in the command `text`. A password ends where a shell ends the
+/// command. In quotes it does not, but one that holds such a sign is shown anyway. What to mask in a
+/// URL, also in that of a database, is up to [`crate::named::logins`].
+pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
+    let found = matches(text).into_iter();
+    let found = found.filter(|(secret, _)| secret.kind != DATABASE);
+    let found = found.map(|(_, value)| {
+        let end = text[value.clone()].find([';', '|', '&', '<', '>', '(', ')']);
+        value.start..end.map_or(value.end, |end| value.start + end)
+    });
+    found.collect()
 }
 
 /// `text` with credentials masked, safe to print: the userinfo of any URL (`scheme://user:pass@`)
 /// and anything a detector matches.
 #[must_use]
 pub fn mask(text: &str) -> String {
-    let mut masked = URL_USERINFO.replace_all(text, "${scheme}***@").into_owned();
-    let mut found = find(&masked);
+    let masked = URL_USERINFO.replace_all(text, "${scheme}***@").into_owned();
+    let found = find(&masked);
+    redacted(masked, found)
+}
+
+fn redacted(mut text: String, mut found: Vec<Secret>) -> String {
     // Replace from the end so earlier offsets stay valid; skip overlapping matches.
     found.sort_by_key(|secret| std::cmp::Reverse(secret.offset));
-    let mut limit = masked.len();
+    let mut limit = text.len();
     for secret in found {
         let end = secret.offset + secret.length;
         if end <= limit {
-            masked.replace_range(secret.offset..end, &secret.redacted);
+            text.replace_range(secret.offset..end, &secret.redacted);
             limit = secret.offset;
         }
     }
-    masked
+    text
+}
+
+/// `text` with every token masked whose form says what it is.
+pub(crate) fn without_tokens(text: String) -> String {
+    let tokens = matches(&text).into_iter();
+    let tokens = tokens.filter(|(secret, value)| value.len() == secret.length);
+    let tokens = tokens.map(|(secret, _)| secret).collect();
+    redacted(text, tokens)
 }
 
 #[allow(clippy::expect_used)]

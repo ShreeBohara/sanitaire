@@ -105,6 +105,16 @@
     "edges": [],
     "nodes": []
   },
+  "notes": [
+    {
+      "location": {
+        "column": 17,
+        "file": ".mcp.json",
+        "line": 2
+      },
+      "message": "Some agents start the 3 MCP servers in this file without asking about each. Their commands were only searched for signs of an attack"
+    }
+  ],
   "summary": {
     "critical": 3,
     "high": 0,

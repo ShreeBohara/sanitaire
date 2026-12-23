@@ -122,8 +122,8 @@ pub fn render(report: &Report) -> String {
     if report.files_scanned == 0 {
         let _ = writeln!(
             out,
-            "Nothing to analyze: no workflows, agent settings or MCP configurations here. Is this \
-             the root of a repository?"
+            "Nothing to analyze: no workflows here, and no settings that this scan reads. Is this the \
+             root of a repository?"
         );
     }
     out

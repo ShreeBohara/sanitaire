@@ -241,15 +241,17 @@ impl Step {
             (value.contains('/') && value.contains('@') && !value.contains(char::is_whitespace))
                 .then(|| agents::action_agent(value))?
         })?;
-        let inputs = self
-            .with
-            .iter()
-            .find(|pair| pair.key.eq_ignore_ascii_case("with"))
-            .and_then(|pair| yaml::parse(&pair.value).ok())
-            .map(|node| pairs(Some(&node)))
-            .unwrap_or_default();
-        let inputs = inputs.into_iter().map(|pair| (pair.key, pair.value));
+        let inputs = self.wrapped_inputs().and_then(Result::ok);
+        let inputs = pairs(inputs.as_ref()).into_iter();
+        let inputs = inputs.map(|pair| (pair.key, pair.value));
         Some((name.to_owned(), inputs.collect()))
+    }
+
+    /// The inputs of the action that another action runs, or why they cannot be read.
+    fn wrapped_inputs(&self) -> Option<Result<Node, String>> {
+        let mut with = self.with.iter();
+        let inputs = with.find(|pair| pair.key.eq_ignore_ascii_case("with"))?;
+        Some(yaml::parse(&inputs.value))
     }
 
     /// Whether the step may leave the secrets it gets on the runner. Of an action that is not known
@@ -973,8 +975,8 @@ fn include_step(
     }
     let action = match source.as_deref().map(yaml::parse) {
         Some(Ok(action)) => action,
-        Some(Err(_)) => {
-            skip("its action.yml is not valid YAML");
+        Some(Err(why)) => {
+            skip(&format!("its action.yml could not be read ({why})"));
             out.push(step);
             return;
         }
@@ -1089,17 +1091,16 @@ impl Workflow {
     /// # Errors
     /// Returns a message if the file is not valid YAML or not a workflow.
     pub fn parse(path: &str, source: &str) -> Result<Self, String> {
-        let mut workflow = Self::read(path, source)?;
+        let mut workflow = Self::read(path, &yaml::parse(source)?, source.len())?;
         workflow.follow_steps(&Repo::default());
         Ok(workflow)
     }
 
-    /// Parses a workflow file. [`Workflow::follow`] works out what it starts.
+    /// Reads a workflow file of `size` bytes. [`Workflow::follow`] works out what it starts.
     ///
     /// # Errors
-    /// Returns a message if the file is not valid YAML or not a workflow.
-    pub fn read(path: &str, source: &str) -> Result<Self, String> {
-        let root = yaml::parse(source)?;
+    /// Returns a message if the file is not a workflow.
+    pub fn read(path: &str, root: &Node, size: usize) -> Result<Self, String> {
         let on = root
             .entries()
             .iter()
@@ -1168,7 +1169,7 @@ impl Workflow {
             .unwrap_or_default();
         Ok(Self {
             path: path.to_owned(),
-            name: text(&root, "name"),
+            name: text(root, "name"),
             triggers,
             permissions: Permissions::parse(root.get("permissions")),
             env: pairs(root.get("env")),
@@ -1178,9 +1179,9 @@ impl Workflow {
                     .get("workflow_call")
                     .and_then(|call| call.get("inputs")),
             ),
-            directory: run_default(&root, "working-directory"),
-            shell: run_default(&root, "shell"),
-            size: source.len(),
+            directory: run_default(root, "working-directory"),
+            shell: run_default(root, "shell"),
+            size,
             not_followed: Vec::new(),
             unread: BTreeSet::new(),
         })
@@ -1401,6 +1402,13 @@ impl Workflow {
                 }
                 for problem in &step.runs.not_followed {
                     self.not_followed.push((step.at, problem.clone()));
+                }
+                let inputs = step.wrapped_agent().and(step.wrapped_inputs());
+                if let Some(Err(why)) = inputs {
+                    let place = format!("{} › {}, line {}", job.id, step.label(), step.at.line);
+                    let problem =
+                        format!("the agent's inputs in {place}, could not be read: {why}");
+                    self.unread.insert((self.path.clone(), problem));
                 }
             }
             job.start_written(repo);

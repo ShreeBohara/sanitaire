@@ -21,6 +21,7 @@ use crate::{
     reach::{self, Fate},
     secrets,
     shell::{self, Command, Dialect, Vars},
+    tracked::Tracked,
 };
 
 /// How many files deep a step is followed.
@@ -51,6 +52,8 @@ pub struct Repo {
     work: Cell<usize>,
     /// Every `package.json`, by path, for commands that run a script in several packages.
     packages: Vec<String>,
+    /// Which files are under version control.
+    tracked: Tracked,
 }
 
 /// Why a file was not read.
@@ -63,7 +66,7 @@ pub enum Unread {
 }
 
 /// `path` relative to `dir`, without `.` and `..`. `None` if it leaves the repository.
-fn join(dir: &str, path: &str) -> Option<String> {
+pub(crate) fn join(dir: &str, path: &str) -> Option<String> {
     let path = path.replace('\\', "/");
     if path.starts_with('/') || path.starts_with('~') || path.contains(['$', '\0', ':']) {
         return None;
@@ -124,18 +127,46 @@ impl Repo {
         text
     }
 
+    /// The path of every file that was read.
+    #[must_use]
+    pub fn files_read(&self) -> Vec<String> {
+        let texts = self.texts.borrow();
+        let read = texts.iter().filter(|(_, text)| text.is_ok());
+        read.map(|(path, _)| path.clone()).collect()
+    }
+
+    /// Where a file of the repository really is, and its size.
+    fn locate(&self, path: &str) -> Option<(PathBuf, u64)> {
+        let root = self.root.as_ref()?.canonicalize().ok()?;
+        let file = root.join(path).canonicalize().ok()?;
+        let metadata = fs::metadata(&file).ok()?;
+        (file.starts_with(&root) && metadata.is_file()).then_some((file, metadata.len()))
+    }
+
+    /// The size in bytes of a file in the repository. Asking the system takes longer than reading.
+    #[must_use]
+    pub fn size(&self, path: &str) -> Option<u64> {
+        self.spend(32 * LOOKUP);
+        self.locate(path).map(|(_, size)| size)
+    }
+
+    /// Whether a file is under version control. A link says nothing about the file it leads to.
+    #[must_use]
+    pub fn is_tracked(&self, path: &str) -> bool {
+        let root = self.root.as_ref().and_then(|root| root.canonicalize().ok());
+        let Some(root) = root else {
+            return true;
+        };
+        let file = self.locate(path).map(|(file, _)| file);
+        let file = file.as_ref().and_then(|file| file.strip_prefix(&root).ok());
+        let file = file.map(|file| file.to_string_lossy().replace('\\', "/"));
+        self.tracked
+            .contains(&root, file.as_deref().unwrap_or(path))
+    }
+
     fn load(&self, path: &str) -> Result<String, Unread> {
-        let root = self.root.as_ref().ok_or(Unread::Missing)?;
-        let root = root.canonicalize().map_err(|_| Unread::Missing)?;
-        let file = root
-            .join(path)
-            .canonicalize()
-            .map_err(|_| Unread::Missing)?;
-        let metadata = fs::metadata(&file).map_err(|_| Unread::Missing)?;
-        if !file.starts_with(&root) || !metadata.is_file() {
-            return Err(Unread::Missing);
-        }
-        if metadata.len() > MAX_BYTES {
+        let (file, size) = self.locate(path).ok_or(Unread::Missing)?;
+        if size > MAX_BYTES {
             return Err(Unread::NotText);
         }
         let bytes = fs::read(&file).map_err(|_| Unread::NotText)?;
@@ -557,7 +588,8 @@ const TASK_RUNNERS: &[&str] = &[
     "run-parts",
 ];
 
-const SHELLS: &[&str] = &[
+/// Programs that run a shell script.
+pub(crate) const SHELLS: &[&str] = &[
     "bash",
     "sh",
     "zsh",
@@ -569,7 +601,8 @@ const SHELLS: &[&str] = &[
     "powershell",
 ];
 
-const INTERPRETERS: &[&str] = &[
+/// Programs that run a script in another language, besides every version of Python.
+pub(crate) const INTERPRETERS: &[&str] = &[
     "node", "nodejs", "deno", "tsx", "ts-node", "ruby", "perl", "php", "python", "pypy", "pypy3",
     "zx", "jiti",
 ];
@@ -682,7 +715,7 @@ fn after_flags<'w>(words: &'w [String], value_flags: &[&str]) -> &'w [String] {
 }
 
 /// The command that a wrapper such as `timeout 600 …` or `npx …` runs, if `words` is one.
-fn unwrap(words: &[String]) -> Option<Vec<String>> {
+pub(crate) fn unwrap(words: &[String]) -> Option<Vec<String>> {
     // PowerShell: `$out = claude -p x`.
     if words.len() > 2 && words[0].starts_with('$') && words[1] == "=" {
         return Some(words[2..].to_vec());
@@ -938,7 +971,8 @@ impl<'a> Tracer<'a> {
                 break;
             }
             if secrets {
-                flows = self.secret_flows(command, &holders, flows);
+                let source = command.source.map(|index| &script.commands[index]);
+                flows = self.secret_flows(command, source, &holders, flows);
             }
             self.command(command, &context);
         }
@@ -946,9 +980,15 @@ impl<'a> Tracer<'a> {
     }
 
     /// Notes whether a command may leave a secret in a file. Returns whether it prints one, which
-    /// the next command of its pipe reads; `flows` says so of the command before it. `holders` are
-    /// the variables with a secret.
-    fn secret_flows(&mut self, command: &Command, holders: &BTreeSet<&str>, flows: bool) -> bool {
+    /// the next command of its pipe reads; `flows` says so of the command before it, and `source` is
+    /// the one whose output it reads. `holders` are the variables with a secret.
+    fn secret_flows(
+        &mut self,
+        command: &Command,
+        source: Option<&Command>,
+        holders: &BTreeSet<&str>,
+        flows: bool,
+    ) -> bool {
         let size = command.words.iter().chain(&command.stdin);
         self.repo
             .spend(4 * size.map(|text| text.len() + 16).sum::<usize>());
@@ -992,8 +1032,17 @@ impl<'a> Tracer<'a> {
             Fate::Printed
         } else {
             let holds = |word: &String| split || has_secret(word);
-            let stdin = command.stdin.as_ref();
-            reach::fate(program, args, stdin, &command.outputs, piped, holds)
+            // `printf … | curl -K -`: the options may stand there.
+            let said = source.filter(|_| program == "curl").and_then(reach::said);
+            let stdin = command.stdin.as_ref().or(said.as_ref());
+            let mut args = args.to_vec();
+            let xargs = |word: &String| agents::program_name(word) == "xargs";
+            if program == "curl" && command.words.iter().any(xargs) {
+                // It takes arguments from there.
+                let more = stdin.iter().flat_map(|text| text.split_whitespace());
+                args.extend(more.map(ToOwned::to_owned));
+            }
+            reach::fate(program, &args, stdin, &command.outputs, piped, holds)
         };
         self.out.keeps |= fate == Fate::Kept;
         fate != Fate::Sent

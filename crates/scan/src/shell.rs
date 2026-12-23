@@ -41,6 +41,8 @@ pub struct Command {
     pub words: Vec<String>,
     /// Whether its standard input is another command's output.
     pub piped: bool,
+    /// Which command of the script that is, unless it is a group of them.
+    pub source: Option<usize>,
     /// Text given to its standard input by a here-document or here-string.
     pub stdin: Option<String>,
     /// The file its standard input is read from (`< file`).
@@ -93,6 +95,26 @@ fn charge(used: &mut usize, size: impl FnOnce() -> usize, limit: usize) -> bool 
 /// About how much memory the values take. Each also costs a word.
 fn weight(items: &[String]) -> usize {
     items.iter().map(|item| item.len() + 32).sum()
+}
+
+/// The words of an unquoted value. `${{ … }}`, which GitHub fills in, stays in one piece.
+fn split_at_blanks(value: &str) -> Vec<String> {
+    let closed = value.rfind("}}").unwrap_or(0);
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut at = 0;
+    while let Some(c) = value[at..].chars().next() {
+        if c.is_whitespace() {
+            words.extend(start.take().map(|start: usize| value[start..at].to_owned()));
+        } else {
+            start.get_or_insert(at);
+        }
+        let expression = at < closed && value[at..].starts_with("${{");
+        let end = expression.then(|| value[at..].find("}}")).flatten();
+        at += end.map_or(c.len_utf8(), |end| end + 2);
+    }
+    words.extend(start.map(|start| value[start..].to_owned()));
+    words
 }
 
 /// The language a script is written in.
@@ -264,6 +286,9 @@ enum Redirect {
 const KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "do", "while", "until", "!", "{",
 ];
+
+/// Commands that only assign variables.
+const DECLARATIONS: &[&str] = &["export", "declare", "local", "readonly", "typeset"];
 
 struct Reader<'a> {
     chars: Vec<char>,
@@ -759,13 +784,27 @@ impl<'a> Reader<'a> {
         None
     }
 
+    /// Whether a value stays in one piece here, even without quotes: in `NAME=$VALUE` before a
+    /// command or after `export`, and after `<<<`.
+    fn stays_whole(&self) -> bool {
+        let words = &self.command.words;
+        self.redirect == Redirect::HereString
+            || self.word.as_deref().and_then(assignment).is_some()
+                && words.len() < 64
+                && words.iter().map(String::as_str).all(|word| {
+                    KEYWORDS.contains(&word)
+                        || DECLARATIONS.contains(&word)
+                        || assignment(word).is_some()
+                })
+    }
+
     fn insert_items(&mut self, items: &[String], quoted: bool) {
-        // An unquoted scalar is split at blanks. An array's items are words of their own.
+        // An unquoted scalar is split at blanks. An array's items are words of their own. Where the
+        // shell keeps a scalar whole, only one with an expression has to stay so, as it may be a
+        // secret; in others, commands are found more easily when they are split.
+        let whole = |value: &str| value.contains("${{") && self.stays_whole();
         let pieces = match items {
-            [value] if !quoted && !value.contains("${{") => value
-                .split_whitespace()
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>(),
+            [value] if !quoted && !whole(value) => split_at_blanks(value),
             _ => items.to_vec(),
         };
         for (index, piece) in pieces.iter().enumerate() {
@@ -1034,6 +1073,10 @@ impl<'a> Reader<'a> {
             self.out.open = self.out.open.or(inside.open);
             let last = inside.commands.pop();
             // Substitutions inside the array are commands; its own items come last.
+            let before = self.out.commands.len();
+            for command in &mut inside.commands {
+                command.source = command.source.map(|index| index + before);
+            }
             self.out.commands.extend(inside.commands);
             items = last.map(|command| command.words).unwrap_or_default();
         }
@@ -1100,6 +1143,10 @@ impl<'a> Reader<'a> {
         let command = std::mem::take(&mut self.command);
         // A line break or `(` right after a pipe does not end it.
         self.command.piped = pipes || (command.words.is_empty() && command.piped);
+        // A pipe right after `)` takes the output of all commands in there.
+        self.command.source = command
+            .source
+            .filter(|_| command.words.is_empty() && !pipes);
         if command.words.is_empty()
             && command.stdin.is_none()
             && command.stdin_file.is_none()
@@ -1118,12 +1165,9 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         let words = &command.words[keywords..];
-        let declares = words.first().is_some_and(|word| {
-            matches!(
-                word.as_str(),
-                "export" | "declare" | "local" | "readonly" | "typeset"
-            )
-        });
+        let declares = words
+            .first()
+            .is_some_and(|word| DECLARATIONS.contains(&word.as_str()));
         let leading = words
             .iter()
             .skip(usize::from(declares))
@@ -1160,6 +1204,9 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+        }
+        if pipes {
+            self.command.source = Some(self.out.commands.len());
         }
         self.out.commands.push(command);
     }
@@ -1314,6 +1361,73 @@ mod tests {
                 "claude", "-p", "--yolo", "--model", "a b", "-v", "$PROMPT", "-p", "--yolo", "y"
             ]
         );
+    }
+
+    #[test]
+    fn splits_unquoted_values_around_github_expressions() {
+        let flags = "-T - x:${{ inputs.a || 'b c' }}/y  file:///tmp/a ${{ open";
+        let mut vars = Vars::from([("FLAGS".to_owned(), vec![flags.to_owned()])]);
+        let script = read("curl $FLAGS \"$FLAGS\"", &mut vars);
+        assert_eq!(
+            script.commands[0].words,
+            [
+                "curl",
+                "-T",
+                "-",
+                "x:${{ inputs.a || 'b c' }}/y",
+                "file:///tmp/a",
+                "${{",
+                "open",
+                flags
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_is_not_split_where_the_shell_keeps_it_whole() {
+        let value = "Bearer ${{ secrets.A }} b";
+        for (script, wanted) in [
+            (
+                "X=$V cmd $X",
+                vec![format!("X={value}"), "cmd".to_owned(), "$X".to_owned()],
+            ),
+            (
+                "export A=b X=$V",
+                vec!["export".to_owned(), "A=b".to_owned(), format!("X={value}")],
+            ),
+            (
+                "cmd X=$V",
+                ["cmd", "X=Bearer", "${{ secrets.A }}", "b"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+        ] {
+            let mut vars = Vars::from([("V".to_owned(), vec![value.to_owned()])]);
+            assert_eq!(
+                read(script, &mut vars).commands[0].words,
+                wanted,
+                "{script}"
+            );
+        }
+        let mut vars = Vars::from([("V".to_owned(), vec![value.to_owned()])]);
+        let script = read("cmd <<< $V", &mut vars);
+        assert_eq!(script.commands[0].stdin.as_deref(), Some(value));
+    }
+
+    #[test]
+    fn a_pipe_knows_the_command_it_reads() {
+        let sources = |script: &str| {
+            let script = read(script, &mut Vars::new());
+            let last = script.commands.last().unwrap().clone();
+            last.source
+                .map(|index| script.commands[index].words[0].clone())
+        };
+        assert_eq!(sources("x; a |\n  b \"$(c | d)\"").as_deref(), Some("a"));
+        assert_eq!(sources("a | (b)").as_deref(), Some("a"));
+        assert_eq!(sources("(a; b) | c"), None);
+        assert_eq!(sources("{ a; b; } | c").as_deref(), Some("}"));
+        assert_eq!(sources("a; b"), None);
+        assert_eq!(sources("x; A=(1 $(a | b))").as_deref(), Some("a"));
     }
 
     #[test]

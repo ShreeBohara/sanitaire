@@ -3,7 +3,22 @@
 //! Parsing uses `saphyr`, a YAML 1.2 parser, so GitHub's `on:` key stays the string `on` rather
 //! than turning into the boolean YAML 1.1 would make it.
 
+use std::collections::HashMap;
+
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+use saphyr_parser::{Event, Parser, Tag};
+
+/// How deep lists and mappings may nest. The library calls itself once for each level. GitHub takes
+/// no more than 50 levels in a workflow and 100 in an action:
+/// <https://github.com/actions/runner/blob/main/src/Sdk/WorkflowParser/ParseOptions.cs>.
+const MAX_DEPTH: usize = 256;
+
+/// The most memory that copies of values may take, in bytes. The library makes one for each anchor and
+/// one for each alias, so anchors in each other's values multiply what is in them.
+const MAX_COPIES: usize = 64 << 20;
+
+/// About the memory that a value takes besides its text.
+const VALUE: usize = 128;
 
 /// A YAML node and where it starts (1-based line and column).
 #[derive(Debug, Clone, PartialEq)]
@@ -104,11 +119,71 @@ impl Node {
     }
 }
 
+/// The length of a tag. The library writes it out at every value, also what `%TAG` says once.
+fn length(tag: Option<&Tag>) -> usize {
+    tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len())
+}
+
+/// Checks that `text` stays within the limits, without building its values. An alias counts as what
+/// it stands for.
+fn check(text: &str) -> Result<(), String> {
+    // The library reads the characters one by one as well.
+    let mut parser = Parser::new_from_iter(text.chars());
+    // Of each open list or mapping: its anchor, how deep the values in it go, and their size.
+    let mut open = Vec::new();
+    // Of each anchor: how deep its value goes, and its size.
+    let mut anchors = HashMap::new();
+    let mut copies = 0_usize;
+    // The library says what is wrong with a text that breaks off.
+    while let Some(Ok((event, _))) = parser.next_event() {
+        let (anchor, depth, size) = match event {
+            Event::SequenceStart(anchor, tag) | Event::MappingStart(anchor, tag) => {
+                let tag = length(tag.as_deref());
+                copies = copies.saturating_add(tag);
+                open.push((anchor, 0, VALUE + tag));
+                (0, 0, 0)
+            }
+            Event::SequenceEnd | Event::MappingEnd => match open.pop() {
+                Some((anchor, depth, size)) => (anchor, depth + 1, size),
+                None => break,
+            },
+            Event::Scalar(text, _, anchor, tag) => {
+                let tag = length(tag.as_deref());
+                copies = copies.saturating_add(tag);
+                (anchor, 0, VALUE + text.len() + tag)
+            }
+            Event::Alias(anchor) => {
+                let (depth, size) = anchors.get(&anchor).copied().unwrap_or_default();
+                copies = copies.saturating_add(size);
+                (0, depth, size)
+            }
+            _ => continue,
+        };
+        if open.len() + depth > MAX_DEPTH {
+            return Err("nested too deeply to read".to_owned());
+        }
+        // Zero stands for no anchor.
+        if anchor > 0 {
+            anchors.insert(anchor, (depth, size));
+            copies = copies.saturating_add(size);
+        }
+        if copies > MAX_COPIES {
+            return Err("its anchors or tags copy too much to read".to_owned());
+        }
+        if let Some((_, deepest, total)) = open.last_mut() {
+            *deepest = depth.max(*deepest);
+            *total = size.saturating_add(*total);
+        }
+    }
+    Ok(())
+}
+
 /// Parses the first document of `text`.
 ///
 /// # Errors
-/// Returns the parser's message if the YAML is malformed.
+/// Returns the parser's message if the YAML is malformed, or says which limit it goes over.
 pub fn parse(text: &str) -> Result<Node, String> {
+    check(text)?;
     let documents = MarkedYaml::load_from_str(text).map_err(|error| error.to_string())?;
     Ok(documents.first().map_or(
         Node {

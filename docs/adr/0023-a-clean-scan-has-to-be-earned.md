@@ -49,6 +49,14 @@ description: The scanner reads commands as a shell does and follows them into th
   counted in units, not in time, so that the same repository gives the same report everywhere.
 - **Reading files is a power too.** Secrets that earlier steps leave on the runner count for an agent
   that can send something out. Which actions leave one is assumed, not known.
+- **A start-up command is shown, and medium.** Settings that run a program when somebody opens the
+  repository are how AI Hulud spread. Thousands of honest projects have them too, so failing on each
+  would get the check turned off. Only a sign of an attack makes one high. Signs can be avoided, so
+  the finding stays without them and shows the command. Accepting one takes its whole message, because
+  whoever writes the command writes most of it.
+- **Old versions are told from a built-in list.** The scanner does not go online. It holds the commits
+  of `anthropics/claude-code-action` up to the first release with the fix. If it cannot tell the
+  version, it says so.
 - **An agent's story matches what it can do.** Only an agent that can run any command is told as
   critical cache poisoning. One limited to some commands is high, and one that can only read or label
   is treated as having no shell.
@@ -59,6 +67,8 @@ description: The scanner reads commands as a shell does and follows them into th
 ## Consequences
 - Repositories that passed may now fail. That is the point.
 - The tables of agents, wrappers and read-only commands need upkeep. A missing entry is a missed
-  agent, so `docs/scan.md` says that a clean result is not proof.
+  agent, so `docs/scan.md` says that a clean result is not proof. The same goes for the settings that
+  can start a program. The list of releases needs an update with each new advisory, not with each
+  release.
 - A password after an unknown program's `-p` is no longer found. gitleaks covers more there.
 - Whoever can edit the suppression file can silence the scanner, as with any file in the repository.

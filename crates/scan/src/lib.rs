@@ -8,8 +8,9 @@
 //!   ADK chain), and long-lived publishing tokens.
 //!   Steps are followed into the repository's own scripts, `package.json` scripts, Makefiles,
 //!   justfiles, local actions and reusable workflows.
-//! - **Workspace** (agent settings and MCP configurations): committed Claude Code personal settings,
-//!   plaintext credentials, permission bypasses, and unpinned MCP servers.
+//! - **Workspace** (settings of agents, MCP servers, editors and dev containers): committed Claude
+//!   Code personal settings, plaintext credentials, permission bypasses, unpinned MCP servers, and
+//!   commands that run by themselves when somebody opens the repository.
 //!
 //! A clean result has to be earned: a file that cannot be analyzed is a finding, what is not
 //! followed is a note, and a finding a person accepted stays in the counts with its reason
@@ -23,23 +24,31 @@ pub mod ci;
 pub mod config;
 pub mod follow;
 pub mod gate;
+pub mod json;
+mod launch;
+mod named;
 pub mod reach;
 pub mod report;
 pub mod sarif;
 pub mod secrets;
 pub mod shell;
+mod shown;
+pub mod signs;
+pub mod startup;
 pub mod suppress;
+mod tasks;
 pub mod text;
+mod tracked;
+mod variables;
+pub mod versions;
 pub mod workflow;
 pub mod yaml;
 
 use std::{
-    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub use report::{Finding, RULES, Report, Severity};
@@ -49,6 +58,8 @@ use crate::{
     follow::Repo,
     gate::TemplateLabels,
     report::{Collected, FileError, Location, Note},
+    startup::Startup,
+    versions::Versions,
     workflow::Workflow,
 };
 
@@ -67,11 +78,15 @@ const SKIPPED_DIRS: &[&str] = &[
     ".tox",
 ];
 
+/// The files that make a directory an action.
+const ACTION_FILES: [&str; 2] = ["action.yml", "action.yaml"];
+
 /// How deep the workspace walk goes. Whatever is deeper is reported as not analyzed.
 const MAX_DEPTH: usize = 40;
 
-/// Directories that hold agent configuration, which are searched also through a symbolic link.
-const CONFIG_DIRS: &[&str] = &[".claude", ".cursor", ".vscode", ".roo", ".gemini"];
+/// How many entries of linked directories are looked at. Links can lead to the same large
+/// directory many times.
+const MAX_LINKED: usize = 100_000;
 
 /// Scan options.
 #[derive(Debug, Clone, Default)]
@@ -89,69 +104,6 @@ impl Options {
     }
 }
 
-/// Which files are under version control. Without a `.git` directory at the root (as in a CI
-/// checkout, which contains only committed files) every file counts as tracked.
-///
-/// The answer comes from `git ls-files`, which reads the scanned repository's own `.git/config`.
-/// A hostile repository can configure commands there (`core.fsmonitor`, for one), so git runs
-/// only when a rule actually needs the answer, with the repository's command settings overridden
-/// and the system and global configuration ignored.
-struct Tracked {
-    root: PathBuf,
-    listed: OnceCell<Option<BTreeSet<String>>>,
-}
-
-impl Tracked {
-    fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_owned(),
-            listed: OnceCell::new(),
-        }
-    }
-
-    fn contains(&self, path: &str) -> bool {
-        self.listed
-            .get_or_init(|| list_tracked(&self.root))
-            .as_ref()
-            .is_none_or(|tracked| tracked.contains(path))
-    }
-}
-
-fn list_tracked(root: &Path) -> Option<BTreeSet<String>> {
-    if !root.join(".git").exists() {
-        return None;
-    }
-    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let output = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null_device)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "core.hooksPath=/nonexistent-sanitaire-hooks",
-        ])
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z", "--"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-    )
-}
-
 fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -164,6 +116,8 @@ fn relative(root: &Path, path: &Path) -> String {
 struct Walk {
     files: Vec<PathBuf>,
     errors: Vec<FileError>,
+    /// How many entries of linked directories were looked at.
+    linked: usize,
 }
 
 impl Walk {
@@ -176,7 +130,7 @@ impl Walk {
 
     /// Collects every file below `dir`, skipping dependency and build directories. It descends
     /// into no symbolic link, so it cannot leave the repository or loop, but it lists linked files
-    /// and the agent configuration in linked directories; [`read`] checks where they lead.
+    /// and the settings in linked directories; [`read`] checks where they lead.
     fn search(&mut self, root: &Path, dir: &Path, depth: usize, options: &Options) {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -198,6 +152,11 @@ impl Walk {
             let name = entry.file_name();
             if file_type.is_dir() {
                 if SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
+                    // An action may have such a name too, as in `.github/actions/build`.
+                    let actions = ACTION_FILES.map(|name| path.join(name)).into_iter();
+                    let actions = actions.filter(|path| path.is_file());
+                    self.files
+                        .extend(actions.filter(|path| !options.excluded(&relative(root, path))));
                     continue;
                 }
                 if depth < MAX_DEPTH {
@@ -206,20 +165,57 @@ impl Walk {
                     self.fail(relative(root, &path), "nested too deeply to search");
                 }
             } else if file_type.is_symlink() && path.is_dir() {
-                if CONFIG_DIRS.iter().any(|known| name == *known) {
-                    self.files.extend(
-                        ["settings.json", "settings.local.json", "mcp.json"]
-                            .iter()
-                            .map(|file| path.join(file))
-                            .filter(|file| {
-                                file.exists() && !options.excluded(&relative(root, file))
-                            }),
-                    );
+                if config::may_hold_settings(&relative(root, &path)) {
+                    self.search_linked(root, &path, &mut Vec::new(), options);
                 }
             } else {
                 self.files.push(path);
             }
         }
+    }
+
+    /// Collects the settings in a linked directory. `above` are the directories on the way to it,
+    /// which it may lead back to.
+    fn search_linked(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        above: &mut Vec<PathBuf>,
+        options: &Options,
+    ) {
+        let entries = dir
+            .canonicalize()
+            .and_then(|target| Ok((fs::read_dir(dir)?, target)));
+        let entries = match entries {
+            Ok((_, target)) if above.contains(&target) => return,
+            Ok((entries, target)) => {
+                above.push(target);
+                entries
+            }
+            Err(error) => {
+                self.fail(relative(root, dir), error.to_string());
+                return;
+            }
+        };
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            self.linked += 1;
+            if self.linked > MAX_LINKED {
+                self.fail(relative(root, dir), "too many files in linked directories");
+                break;
+            }
+            let name = relative(root, &path);
+            if options.excluded(&name) {
+                continue;
+            }
+            if path.is_dir() {
+                if config::may_hold_settings(&name) {
+                    self.search_linked(root, &path, above, options);
+                }
+            } else if config::is_settings(&name) {
+                self.files.push(path);
+            }
+        }
+        above.pop();
     }
 }
 
@@ -364,15 +360,26 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
     let mut walk = Walk::default();
     walk.search(root, root, 0, options);
 
+    let mut versions = Versions::default();
+    let lock = root.join(versions::LOCK);
+    if lock.symlink_metadata().is_ok() && !options.excluded(versions::LOCK) {
+        let (text, problem) = read(root, &lock);
+        let text = text.trim_start_matches('\u{feff}');
+        if let Err(message) = problem.map_or_else(|| versions.lock(text), Err) {
+            walk.fail(versions::LOCK.to_owned(), message);
+        }
+    }
     let mut workflows = Vec::new();
     for path in workflow_files(root, options, &mut walk) {
         let name = relative(root, &path);
         collected.files_scanned += 1;
         let (text, problem) = read(root, &path);
-        let parsed = match problem {
-            Some(message) => Err(message),
-            None => Workflow::read(&name, text.trim_start_matches('\u{feff}')),
-        };
+        let text = text.trim_start_matches('\u{feff}');
+        let tree = problem.map_or_else(|| yaml::parse(text), Err);
+        let parsed = tree.and_then(|tree| {
+            versions.analyze(&name, text, &tree);
+            Workflow::read(&name, &tree, text.len())
+        });
         match parsed {
             Ok(workflow) => workflows.push(workflow),
             Err(message) => walk.fail(name, message),
@@ -402,6 +409,30 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
             });
         }
     }
+    // Other repositories may use an action that no workflow here does, and a workflow one that is in a
+    // directory of dependencies.
+    let found = walk.files.iter().map(|path| relative(root, path));
+    let used = repo.files_read().into_iter();
+    let used = used.filter_map(|path| follow::join("", &path));
+    let actions = found.chain(used.filter(|path| !options.excluded(path)));
+    let actions = actions.filter(|name| {
+        let file = name.rsplit('/').next().unwrap_or_default();
+        ACTION_FILES.contains(&file) && !versions::is_workflow(name)
+    });
+    for name in actions.collect::<BTreeSet<_>>() {
+        let (text, problem) = read(root, &root.join(&name));
+        if !versions::mentions(&text) && (problem.is_none() || !text.is_empty()) {
+            continue;
+        }
+        collected.files_scanned += 1;
+        let text = text.trim_start_matches('\u{feff}');
+        match problem.map_or_else(|| yaml::parse(text), Err) {
+            Ok(tree) => versions.analyze(&name, text, &tree),
+            Err(message) => walk.fail(name, message),
+        }
+    }
+    collected.findings.extend(versions.findings);
+    collected.notes.extend(versions.notes);
     // Several workflows may run the same script.
     let mut unread: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (file, why) in workflows.iter().flat_map(|workflow| &workflow.unread) {
@@ -423,20 +454,50 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
         );
     }
 
-    let tracked = Tracked::new(root);
-    for path in std::mem::take(&mut walk.files) {
-        let name = relative(root, &path);
-        let Some(kind) = config::kind_of(&name) else {
-            continue;
-        };
-        collected.files_scanned += 1;
+    let names = walk.files.iter().map(|path| relative(root, path));
+    collected.notes.extend(config::unread(names));
+    let mut settings = walk
+        .files
+        .iter()
+        .filter_map(|path| {
+            let name = relative(root, path);
+            config::kind_of(&name).map(|kind| (path.clone(), name, kind))
+        })
+        .collect::<Vec<_>>();
+    // Claude Code's settings say which servers of an `.mcp.json` start without a question, and an
+    // editor's settings belong to the `tasks.json` beside them.
+    settings.sort_by_cached_key(|(_, name, kind)| match kind {
+        ConfigKind::ClaudeSettings { .. } => (0, String::new(), 0),
+        ConfigKind::Editor => (1, config::project(name), 0),
+        ConfigKind::Tasks => (1, config::project(name), 1),
+        _ => (2, String::new(), 0),
+    });
+    // With a limit of its own: workflows cannot use up the work that is left for settings.
+    let repo = Repo::new(root, Vec::new());
+    let editors = settings.iter().filter_map(|(_, name, kind)| {
+        let is_editor = *kind == config::ConfigKind::Editor;
+        is_editor.then(|| name.clone())
+    });
+    let mut startup = Startup::new(&repo, editors.collect::<Vec<_>>());
+    for (path, name, kind) in settings {
         let (text, problem) = read(root, &path);
-        let (found, error) = config::analyze(&name, &text, kind, || tracked.contains(&name));
+        if problem.is_none() && !config::matters(kind, &text) {
+            continue;
+        }
+        collected.files_scanned += 1;
+        let is_tracked = || repo.is_tracked(&name);
+        let (found, error) = config::analyze(&name, &text, kind, is_tracked);
         collected.findings.extend(found);
-        if let Some(message) = problem.or(error) {
+        let unread = startup.analyze(&name, &text, kind, is_tracked);
+        if let Some(message) = problem.or(error).or(unread) {
             walk.fail(name, message);
         }
     }
+    for (name, message) in startup.finish() {
+        walk.fail(name, message);
+    }
+    collected.findings.extend(startup.findings);
+    collected.notes.extend(startup.notes);
 
     let suppressions = root.join(suppress::FILE);
     if suppressions.symlink_metadata().is_ok() {

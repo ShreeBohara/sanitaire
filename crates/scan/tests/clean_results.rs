@@ -376,6 +376,144 @@ fn a_file_that_cannot_be_read_is_never_a_pass() {
     }
 }
 
+/// The files that a report says it could not read.
+fn unread(report: &Report) -> Vec<&str> {
+    let findings = report.findings.iter();
+    findings
+        .filter(|finding| finding.rule == "SAN301")
+        .map(|finding| finding.location.file.as_str())
+        .collect()
+}
+
+#[test]
+fn a_file_that_nests_too_deeply_is_not_a_pass() {
+    type Shape = fn(usize) -> String;
+    let agent = issue_workflow(&format!("claude -p {PROMPT}"));
+    let shapes: [(&str, Shape); 6] = [
+        ("lists", |levels| format!("\n  {}x", "- ".repeat(levels))),
+        ("keys", |levels| format!("\n  {}x", "? ".repeat(levels))),
+        ("lines", |levels| {
+            let line = |level| format!("\n{}a:", " ".repeat(level));
+            (1..=levels).map(line).collect()
+        }),
+        ("brackets", |levels| {
+            format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+        }),
+        ("mixed", |levels| {
+            let brackets = "[".repeat(100) + &"]".repeat(100);
+            format!("\n  {}{brackets}", "- ".repeat(levels - 100))
+        }),
+        // The text goes half as deep as what it stands for.
+        ("alias", |levels| {
+            let brackets = "[".repeat(100) + &"]".repeat(100);
+            let (open, close) = ("[".repeat(levels - 101), "]".repeat(levels - 101));
+            format!("\n  - &a {brackets}\n  - {open}*a {close}")
+        }),
+    ];
+    for (name, shape) in shapes {
+        // The workflow itself is the first level.
+        for (levels, is_read) in [(255, true), (256, false), (2_000, false)] {
+            let deep = format!("{agent}x: {}\n", shape(levels));
+            let report = repository(
+                &format!("deep-{name}-{levels}"),
+                &[
+                    (".github/workflows/agent.yml", agent.as_str()),
+                    (".github/workflows/deep.yml", deep.as_str()),
+                ],
+            );
+            let expected: &[&str] = if is_read {
+                &[]
+            } else {
+                &[".github/workflows/deep.yml"]
+            };
+            assert_eq!(unread(&report), expected, "{name}, {levels}");
+            // The other workflow is checked in any case.
+            let found = rules(&report);
+            let agents = found.iter().filter(|rule| **rule == "SAN101").count();
+            assert_eq!(agents, 1 + usize::from(is_read), "{name}, {levels}");
+        }
+    }
+}
+
+#[test]
+fn deep_nesting_is_said_in_every_file_that_is_yaml() {
+    let deep = format!("x: \n  {}x\n", "- ".repeat(300));
+    let agent = "anthropics/claude-code-action@v1";
+    let steps = format!("runs:\n  using: composite\n  steps:\n    - uses: {agent}\n{deep}");
+    let local = issue_steps(&["uses: ./.github/actions/triage"]);
+    let given = format!("action: {agent}\nwith: |\n  x: {}x", "[".repeat(300));
+    let wrapped = issue_action("acme/retry@v3", &given);
+    let lock = format!("# {agent}\n{deep}");
+    for (name, files, unread_file, note) in [
+        (
+            "action",
+            vec![
+                (".github/workflows/a.yml", local.as_str()),
+                (".github/actions/triage/action.yml", steps.as_str()),
+            ],
+            Some(".github/actions/triage/action.yml"),
+            Some("its action.yml could not be read (nested too deeply to read)"),
+        ),
+        (
+            "wrapped",
+            vec![(".github/workflows/a.yml", wrapped.as_str())],
+            Some(".github/workflows/a.yml"),
+            Some("the agent's inputs in triage › acme/retry@v3, line 9, could not be read: "),
+        ),
+        (
+            "lock",
+            vec![(".github/workflows/actions.lock", lock.as_str())],
+            Some(".github/workflows/actions.lock"),
+            None,
+        ),
+        (
+            "accepted",
+            vec![(".sanitaire-scan.yml", deep.as_str())],
+            Some(".sanitaire-scan.yml"),
+            None,
+        ),
+    ] {
+        let report = repository(&format!("deep-{name}"), &files);
+        assert_eq!(unread(&report), Vec::from_iter(unread_file), "{name}");
+        let printed = text::render(&report);
+        assert!(printed.contains(note.unwrap_or_default()), "{printed}");
+    }
+}
+
+#[test]
+fn a_file_that_copies_too_much_is_not_a_pass() {
+    // Every anchor keeps a copy of all that is in it.
+    let anchors = (0..200).map(|at| format!("&a{at} [")).collect::<String>();
+    let nested = format!("{anchors}{}{}", "x, ".repeat(3_000), "]".repeat(200));
+    let aliases = |count: usize| {
+        let long = "x".repeat(100_000);
+        format!("\n  - &a {long}\n{}", "  - *a\n".repeat(count))
+    };
+    // The parser writes out the prefix of a tag at every value.
+    let prefix = format!("%TAG !e! tag:{}\n---\n", "x".repeat(100_000));
+    let tags =
+        |value: &str, count: usize| format!("\n{}", format!("  - !e!a {value}\n").repeat(count));
+    let tag_and_aliases =
+        |value: &str| format!("\n  - &a !e!a {value}\n{}", "  - *a\n".repeat(700));
+    for (name, head, text, is_read) in [
+        ("nested", "", nested, false),
+        ("aliases", "", aliases(700), false),
+        ("aliases-few", "", aliases(50), true),
+        ("tags", &prefix, tags("b", 700), false),
+        ("tags-list", &prefix, tags("[]", 700), false),
+        ("tags-map", &prefix, tags("{}", 700), false),
+        ("tags-few", &prefix, tags("b", 50), true),
+        ("tags-alias", &prefix, tag_and_aliases("b"), false),
+        ("tags-list-alias", &prefix, tag_and_aliases("[]"), false),
+    ] {
+        let workflow = format!("{head}{}x: {text}\n", issue_workflow("true"));
+        let report = with_workflow(&format!("copies-{name}"), &workflow);
+        assert_eq!(unread(&report).is_empty(), is_read, "{name}");
+        let is_said = text::render(&report).contains("its anchors or tags copy too much to read");
+        assert_eq!(is_said, !is_read, "{name}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_out_of_the_repository_is_not_read_and_not_a_pass() {
@@ -584,6 +722,8 @@ fn a_label_that_an_issue_template_applies_is_no_gate() {
     let workflow = "on:\n  issues: { types: [labeled] }\npermissions: {}\njobs:\n  agent:\n    \
                     if: github.event.label.name == 'bug'\n    runs-on: ubuntu-latest\n    steps:\n      \
                     - run: claude -p x --dangerously-skip-permissions\n";
+    let deep = format!("body: \n  {}x\n", "- ".repeat(300));
+    let front = format!("---\n{deep}---\nHi\n");
     for (index, (path, template)) in [
         (
             ".github/ISSUE_TEMPLATE/bug.yml",
@@ -599,6 +739,8 @@ fn a_label_that_an_issue_template_applies_is_no_gate() {
         ),
         // One that cannot be read may apply any label.
         (".github/ISSUE_TEMPLATE/broken.yml", "labels: [bug"),
+        (".github/ISSUE_TEMPLATE/deep.yml", &deep),
+        (".github/ISSUE_TEMPLATE/deep.md", &front),
     ]
     .iter()
     .enumerate()
@@ -1597,6 +1739,9 @@ fn a_known_command_that_can_store_a_secret_is_not_trusted() {
         "curl --libcurl a.c -H \"X-Key: $PASS\" https://example.com",
         "curl -sS --trace-ascii log -H \"X-Key: $PASS\" https://example.com",
         "npm install \"git+https://u:$PASS@example.com/a/b\"",
+        "npm run deploy -- --token \"$PASS\"",
+        "firebase deploy --token \"$PASS\"",
+        "supabase link --project-ref a --password \"$PASS\"",
     ] {
         let report = scan_step(script);
         assert_eq!(
@@ -1621,6 +1766,92 @@ fn a_known_command_that_can_store_a_secret_is_not_trusted() {
     ] {
         let report = scan_step(script);
         assert_eq!(severity(&report, "SAN103"), None, "{script}");
+    }
+}
+
+#[test]
+fn curl_stores_a_secret_only_at_the_address_of_a_file() {
+    let agent = "run: claude -p hi --allowedTools \"Bash(cat:*),WebFetch\"";
+    let scan_step = |script: &str| {
+        let script = script.replace('\n', "\n  ");
+        let step = format!("env:\n  PASS: ${{{{ secrets.REGISTRY }}}}\nrun: |\n  {script}");
+        with_workflow("curl-address", &issue_steps(&[&step, agent]))
+    };
+    for script in [
+        // Text that only mentions a file.
+        "curl -X POST -d '{\"text\":\"Changed file: a.txt\"}' \"$PASS\"",
+        "curl --data-raw \"Profile: prod\" -H \"X-Key: $PASS\" https://example.com",
+        "curl -H 'X-Source: file:///a.txt' -H \"X-Key: $PASS\" https://example.com",
+        "curl -d @- \"$PASS\" <<END\nSee file:///a.txt\nEND",
+        "curl -sSd 'Changed file: a.txt' --form-string=note=file:///a.txt \"$PASS\"",
+        "curl -d'Changed file: a.txt' -u \"file:$PASS\" https://example.com",
+        "curl -d \"Changed file: a.txt in ${{ github.sha }}\" \"$PASS\"",
+        // Options from the input.
+        "curl -K - <<END\nurl = \"$PASS\"\ndata = \"Changed file: a.txt\"\nEND",
+        "printf 'header = \"X-Key: %s\"\\n' \"$PASS\" | curl -sK - https://example.com",
+        "curl -K <(printf 'header = \"X-Key: %s\"' \"$PASS\") https://example.com",
+        "cat <<END | curl -K- https://example.com\n# file:\nheader = \"X-Key: $PASS\"\nEND",
+        "printf '%s\\n' \"user = 100%:$PASS\" 'silent' | curl -K - https://example.com",
+        "echo \"user = $PASS\" | curl --conf=- https://example.com",
+        // Addresses that are not local.
+        "curl -T a.txt -H \"X-Key: $PASS\" https://example.com",
+        "curl --proto-default https -H \"X-Key: $PASS\" example.com",
+    ] {
+        let report = scan_step(script);
+        assert_eq!(severity(&report, "SAN103"), None, "{script}");
+    }
+    for script in [
+        "curl -T - file:///tmp/pass <<< \"$PASS\"",
+        "printf %s \"$PASS\" | curl -sST - --url FILE:/tmp/pass",
+        "printf %s \"$PASS\" | curl --upload-file - --url=file:///tmp/pass",
+        "printf %s \"$PASS\" | curl -T - -bfoob file:///tmp/pass",
+        "printf %s \"$PASS\" | curl -T - '{file:///tmp/pass,https://example.com}'",
+        "printf %s \"$PASS\" | curl --proto-default file -T - /tmp/pass",
+        "printf %s \"$PASS\" | curl -#T - file:///tmp/pass",
+        "printf %s \"$PASS\" | curl --upload-f - file:///tmp/pass",
+        "printf %s \"$PASS\" | curl -K settings file:///tmp/pass",
+        "printf %s \"$PASS\" | curl file:///dev/stdin -o /tmp/pass",
+        "curl -#c jar -b \"$PASS\" https://example.com",
+        "to=file:///tmp/pass\nprintf %s \"$PASS\" | curl -T - \"$to\"",
+        "to='-T - file:///tmp/${{ github.run_id }}'\nprintf %s \"$PASS\" | curl $to",
+        "to='- file:///tmp/${{ github.run_id }}'\nprintf %s \"$PASS\" | curl -T $to",
+        "to='a:b ${{ github.run_id }} -T - file:///tmp/a'\nprintf %s \"$PASS\" | curl -H $to",
+        "to='file -T - /tmp/${{ github.run_id }}'\nprintf %s \"$PASS\" | curl --proto-default $to",
+        "printf %s \"$PASS\" | curl --proto-def file -T - /tmp/pass",
+        "curl -w '%output{/tmp/pass}'\"$PASS\" https://example.com",
+        "curl --cookie-j jar -b \"$PASS\" https://example.com",
+        "xargs curl -T a <<< \"file:///tmp/$PASS\"",
+        "curl -H \"X-Key: $PASS\" --url @addresses",
+        // Options from the input.
+        "curl --conf - <<END\nupload-file = a\nurl = file:///tmp/$PASS\nEND",
+        "curl -K - <<END\nupload-file = a\nurl:file:///tmp/$PASS\nEND",
+        "curl -K - <<END\n  -T a\n  --url FILE:/tmp/$PASS\nEND",
+        "curl -K - <<END\nurl = https://example.com\nuser = \"$PASS\"\ntrace-ascii = /tmp/log\nEND",
+        "printf 'user = \"%s\"\\n-c jar' \"$PASS\" | curl -K - https://example.com",
+        "curl -K <(printf 'user = \"%s\"\\nstderr:/tmp/log' \"$PASS\") https://example.com",
+        "printf '%s = \"%s\"\\n' trace jar user \"$PASS\" | curl -K - https://example.com",
+        "cat <<END | curl -K - https://example.com\nuser = \"$PASS\"\n-sc jar\nEND",
+        "printf 'url = \"%s/%s\"' file:///tmp \"$PASS\" | curl -T a -K -",
+        "curl -K <(echo 'trace = jar'; echo \"user = $PASS\") https://example.com",
+        "curl -sK<(printf 'user = \"%s\"\ntrace = jar' \"$PASS\") https://example.com",
+        "curl --config=<(printf 'user = \"%s\"\n-cjar' \"$PASS\") https://example.com",
+        // Options that the script does not show.
+        "curl -K settings -H \"X-Key: $PASS\" https://example.com",
+        "(echo 'trace = jar'; echo \"user = $PASS\") | curl -K - https://example.com",
+        "echo \"user = $PASS\" | tr -d x | curl -K - https://example.com",
+        "curl -K <(cat settings; echo \"user = $PASS\") https://example.com",
+        "curl -K <(echo \"user = $PASS\"\ncat settings) https://example.com",
+        "curl -K - https://example.com <<END\nconfig = other\nuser = \"$PASS\"\nEND",
+        "printf 'user = \"%s\"\\n\\164race = a' \"$PASS\" | curl -K - https://example.com",
+        // A variable that holds the header.
+        "auth='X-Key: ${{ secrets.REGISTRY }}'\nall=$auth\necho \"$all\" > /tmp/pass",
+    ] {
+        let report = scan_step(script);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::High),
+            "{script}"
+        );
     }
 }
 

@@ -3665,8 +3665,10 @@ dependencies = [
  "jsonschema",
  "regex",
  "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
