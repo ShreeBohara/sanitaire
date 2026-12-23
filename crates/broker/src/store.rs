@@ -542,6 +542,14 @@ impl Store {
         let _ = remove(&self.marker("asked", id));
     }
 
+    /// Removes a grant. Without it, nothing here can revoke the credential or say what became of it.
+    pub(crate) fn forget(&self, id: &str) {
+        if let Some(path) = self.grant_path(id) {
+            let _ = remove(&path);
+            self.forget_request(id);
+        }
+    }
+
     /// Lists a credential as the session's before its grant is saved. Until the returned lock is
     /// dropped or this process ends, the log need not show the issue.
     ///

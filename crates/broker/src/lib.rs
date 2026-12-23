@@ -396,7 +396,10 @@ impl Broker {
         sessions.extend(
             grants
                 .iter()
-                .filter(|grant| open_off_the_log(grant))
+                // Nothing is queued any more if only the last save of a record failed.
+                .filter(|grant| {
+                    open_off_the_log(grant) || grant.revocation.is_some() && !self.finished(grant)
+                })
                 .map(|grant| grant.session.clone()),
         );
         // Found again even if the broker looked at the log before and has lost its record since.
@@ -668,7 +671,10 @@ impl Broker {
                 // Nothing was made for it, and nobody received it.
                 return Err(match self.store.save(&grant) {
                     Ok(()) => why,
-                    Err(error) => format!("{why}; and its record could not be updated ({error})"),
+                    Err(error) => {
+                        self.forget_unlogged(ledger, &grant);
+                        format!("{why}; and its record could not be updated ({error})")
+                    }
                 });
             }
             grant.revocation = Some(Revocation {
@@ -681,9 +687,13 @@ impl Broker {
                 .save(&grant)
                 .and_then(|()| self.store.set_pending(ledger.id(), Some(0)))
             {
-                return undo(format!(
+                let undone = undone(format!(
                     "{why}; and its record could not be updated ({error})"
                 ));
+                if backend::confirmed_probe(backend.as_ref(), held).sight == Sight::Dead {
+                    self.forget_unlogged(ledger, &grant);
+                }
+                return Err(undone);
             }
             let deadline = Instant::now() + REFUSED_BUDGET;
             if let Ok(lock) = self.store.lock_within(REFUSED_BUDGET) {
@@ -700,6 +710,16 @@ impl Broker {
             grant,
             secret: minted.secret,
         })
+    }
+
+    /// Removes the record of a credential that nobody received and that works no more, if it cannot be
+    /// brought up to date: a full disk still lets files go. If the log names the credential, a fence
+    /// may ask for it, so the record stays.
+    fn forget_unlogged(&self, ledger: &dyn Ledger, grant: &Grant) {
+        let log = ledger.entries();
+        if log.is_ok_and(|log| !shows_issue(&log, &grant.node)) {
+            self.store.forget(&grant.id);
+        }
     }
 
     /// What is known of a credential that was minted and not handed out.

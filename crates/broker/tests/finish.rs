@@ -2195,6 +2195,55 @@ fn a_log_made_anew_takes_the_requests_it_can() {
     }
 }
 
+/// The log has the proof, but the last save of the broker's record failed.
+#[test]
+fn verify_finishes_a_record_that_could_not_be_saved() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let broker = broker(&fixture);
+    let asked = std::slice::from_ref(&id);
+    broker.revoke(asked, Duration::from_secs(5)).unwrap();
+    change(&fixture, &id, |grant| {
+        grant["revocation"]["logged"] = json!(false);
+    });
+    assert_eq!(broker.still_open().0.len(), 1);
+    let reports = broker.cascade_all(BUDGET);
+    assert_eq!(broker.still_open().0, [], "{reports:?}");
+    assert!(broker.cascade_all(BUDGET).is_empty());
+    let standing = broker.standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    assert_eq!(receipts(&fixture), 1);
+}
+
+/// A full disk takes no new record, but lets go of the old one. That stays if the credential works.
+#[test]
+fn a_credential_refused_on_a_full_disk_leaves_no_record_once_it_is_dead() {
+    for (credential, works) in [
+        ("shop-push", false),
+        ("shop-push", true),
+        ("manifest", false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        fixture.github.state.lock().unwrap().ignore_revoke = works;
+        let grants = fixture.env.state.join("broker/grants");
+        let full = || {
+            for file in std::fs::read_dir(&grants).unwrap().flatten() {
+                let temporary = format!("tmp-{}", std::process::id());
+                std::fs::create_dir(file.path().with_extension(temporary)).unwrap();
+            }
+        };
+        let session = FailsAfterRecording(GuardSession::new(&fixture.env, SESSION), Some(&full));
+        let refused = broker(&fixture).issue_in(&session, &request(credential));
+        let why = refused.map(|_| ()).unwrap_err();
+        assert!(why.contains("could not be updated"), "{why}");
+        assert_eq!(unasked(&fixture).len(), usize::from(works), "{why}");
+        assert_eq!(fixture.github.live_tokens(), usize::from(works));
+    }
+}
+
 /// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
 /// has to get the outcome.
 #[test]
