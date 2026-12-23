@@ -37,7 +37,7 @@ MAY_SKIP: tuple[Skip, ...] = ()
 # The jobs on a Mac. The comment at the top of ci.yml says which event starts which. GitHub does not
 # list a job that a matrix leaves out, so without this nobody would notice if one were missing.
 MACS = ("Python (macos-latest)", "Rust (macos-latest)", "TypeScript (macos-latest)")
-MACS_IN_PULL_REQUESTS = ("Rust (macos-15-intel)",)
+MACS_IN_PULL_REQUESTS = ("Rust (macos-26-intel)",)
 DEPENDABOT = "dependabot[bot]"
 
 

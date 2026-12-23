@@ -13,8 +13,10 @@
 #
 # `CI OK` knows these rules, and fails if a Mac is missing.
 #
-# GitHub will end this Intel Mac on 29 November 2027:
-# https://github.com/actions/runner-images/issues/15456. Its successor is `macos-26-intel`.
+# GitHub has two Intel Macs, both free for public repositories, and one comes as fast as the other.
+# This is the newer one, because it lasts longer: GitHub expects to keep `macos-26-intel` until
+# November 2028 (https://github.com/actions/runner-images/issues/13739#issuecomment-3971668146), and
+# ends `macos-15-intel` a year earlier (https://github.com/actions/runner-images/issues/15456).
 #
 # Hardening: every action is pinned to a full commit SHA (Dependabot bumps the SHA and the
 # trailing version comment together), the default token is read-only (`permissions: {}` here,
@@ -55,11 +57,11 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
-          - ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
         exclude: # no Mac for Dependabot, as explained at the top
           - os: >-
               ${{ github.event.pull_request.user.login == 'dependabot[bot]'
-              && github.actor == 'dependabot[bot]' && 'macos-15-intel' || 'none' }}
+              && github.actor == 'dependabot[bot]' && 'macos-26-intel' || 'none' }}
     defaults:
       run:
         shell: bash

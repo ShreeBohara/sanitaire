@@ -14,7 +14,7 @@ from ci_ok import DEPENDABOT, MACS, SELF, Skip, macs_for, problems
 # not read. Two macOS jobs never got a machine, and the rule of the time passed.
 NEVER_RAN = json.loads((Path(__file__).parent / "testdata" / "jobs_never_ran.json").read_text())
 NEEDS = {"rust": {"result": "success"}, "docs": {"result": "success"}}
-INTEL = "Rust (macos-15-intel)"
+INTEL = "Rust (macos-26-intel)"
 
 
 def jobs_with(**docs: object) -> list[dict]:
