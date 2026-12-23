@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
-use saphyr_parser::{Event, Parser};
+use saphyr_parser::{Event, Parser, Tag};
 
 /// How deep lists and mappings may nest. The library calls itself once for each level. GitHub takes
 /// no more than 50 levels in a workflow and 100 in an action:
@@ -119,6 +119,11 @@ impl Node {
     }
 }
 
+/// The length of a tag. The library writes it out at every value, also what `%TAG` says once.
+fn length(tag: Option<&Tag>) -> usize {
+    tag.map_or(0, |tag| tag.handle.len() + tag.suffix.len())
+}
+
 /// Checks that `text` stays within the limits, without building its values. An alias counts as what
 /// it stands for.
 fn check(text: &str) -> Result<(), String> {
@@ -132,15 +137,21 @@ fn check(text: &str) -> Result<(), String> {
     // The library says what is wrong with a text that breaks off.
     while let Some(Ok((event, _))) = parser.next_event() {
         let (anchor, depth, size) = match event {
-            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
-                open.push((anchor, 0, VALUE));
+            Event::SequenceStart(anchor, tag) | Event::MappingStart(anchor, tag) => {
+                let tag = length(tag.as_deref());
+                copies = copies.saturating_add(tag);
+                open.push((anchor, 0, VALUE + tag));
                 (0, 0, 0)
             }
             Event::SequenceEnd | Event::MappingEnd => match open.pop() {
                 Some((anchor, depth, size)) => (anchor, depth + 1, size),
                 None => break,
             },
-            Event::Scalar(text, _, anchor, _) => (anchor, 0, VALUE + text.len()),
+            Event::Scalar(text, _, anchor, tag) => {
+                let tag = length(tag.as_deref());
+                copies = copies.saturating_add(tag);
+                (anchor, 0, VALUE + text.len() + tag)
+            }
             Event::Alias(anchor) => {
                 let (depth, size) = anchors.get(&anchor).copied().unwrap_or_default();
                 copies = copies.saturating_add(size);
@@ -157,7 +168,7 @@ fn check(text: &str) -> Result<(), String> {
             copies = copies.saturating_add(size);
         }
         if copies > MAX_COPIES {
-            return Err("its anchors copy too much to read".to_owned());
+            return Err("its anchors or tags copy too much to read".to_owned());
         }
         if let Some((_, deepest, total)) = open.last_mut() {
             *deepest = depth.max(*deepest);

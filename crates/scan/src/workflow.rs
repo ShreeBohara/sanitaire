@@ -1405,8 +1405,10 @@ impl Workflow {
                 }
                 let inputs = step.wrapped_agent().and(step.wrapped_inputs());
                 if let Some(Err(why)) = inputs {
-                    let problem = format!("the inputs under `with` could not be read ({why})");
-                    self.not_followed.push((step.at, problem));
+                    let place = format!("{} › {}, line {}", job.id, step.label(), step.at.line);
+                    let problem =
+                        format!("the agent's inputs in {place}, could not be read: {why}");
+                    self.unread.insert((self.path.clone(), problem));
                 }
             }
             job.start_written(repo);

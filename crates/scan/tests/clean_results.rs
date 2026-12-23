@@ -457,8 +457,8 @@ fn deep_nesting_is_said_in_every_file_that_is_yaml() {
         (
             "wrapped",
             vec![(".github/workflows/a.yml", wrapped.as_str())],
-            None,
-            Some("the inputs under `with` could not be read"),
+            Some(".github/workflows/a.yml"),
+            Some("the agent's inputs in triage › acme/retry@v3, line 9, could not be read: "),
         ),
         (
             "lock",
@@ -489,15 +489,27 @@ fn a_file_that_copies_too_much_is_not_a_pass() {
         let long = "x".repeat(100_000);
         format!("\n  - &a {long}\n{}", "  - *a\n".repeat(count))
     };
-    for (name, text, is_read) in [
-        ("nested", nested, false),
-        ("aliases", aliases(700), false),
-        ("aliases-few", aliases(50), true),
+    // The parser writes out the prefix of a tag at every value.
+    let prefix = format!("%TAG !e! tag:{}\n---\n", "x".repeat(100_000));
+    let tags =
+        |value: &str, count: usize| format!("\n{}", format!("  - !e!a {value}\n").repeat(count));
+    let tag_and_aliases =
+        |value: &str| format!("\n  - &a !e!a {value}\n{}", "  - *a\n".repeat(700));
+    for (name, head, text, is_read) in [
+        ("nested", "", nested, false),
+        ("aliases", "", aliases(700), false),
+        ("aliases-few", "", aliases(50), true),
+        ("tags", &prefix, tags("b", 700), false),
+        ("tags-list", &prefix, tags("[]", 700), false),
+        ("tags-map", &prefix, tags("{}", 700), false),
+        ("tags-few", &prefix, tags("b", 50), true),
+        ("tags-alias", &prefix, tag_and_aliases("b"), false),
+        ("tags-list-alias", &prefix, tag_and_aliases("[]"), false),
     ] {
-        let workflow = format!("{}x: {text}\n", issue_workflow("true"));
+        let workflow = format!("{head}{}x: {text}\n", issue_workflow("true"));
         let report = with_workflow(&format!("copies-{name}"), &workflow);
         assert_eq!(unread(&report).is_empty(), is_read, "{name}");
-        let is_said = text::render(&report).contains("its anchors copy too much to read");
+        let is_said = text::render(&report).contains("its anchors or tags copy too much to read");
         assert_eq!(is_said, !is_read, "{name}");
     }
 }

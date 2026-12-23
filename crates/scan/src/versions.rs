@@ -25,14 +25,18 @@ const NAME: &str = "claude-code-action";
 /// The first version with the fix.
 const FIXED: [u64; 3] = [1, 0, 298];
 
-/// The versions of all releases up to that one, by the hash of the commit and of the tag.
-static RELEASES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
-    include_str!("claude_code_action.txt")
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| line.split_once(' '))
-        .flat_map(|(version, hashes)| hashes.split(' ').map(move |hash| (hash, version)))
-        .collect()
+/// The versions of all releases up to that one, by the hash of the commit and of the tag. A few
+/// commits were released more than once.
+static RELEASES: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
+    let lines = include_str!("claude_code_action.txt").lines();
+    let lines = lines.filter(|line| !line.starts_with('#'));
+    let mut releases = HashMap::<_, Vec<_>>::new();
+    for (version, hashes) in lines.filter_map(|line| line.split_once(' ')) {
+        for hash in hashes.split(' ') {
+            releases.entry(hash).or_default().push(version);
+        }
+    }
+    releases
 });
 
 /// `owner/claude-code-action@version`, with or without a folder. An expression may stand for a part
@@ -88,13 +92,19 @@ fn has_fix(numbers: &[u64]) -> bool {
     *numbers >= FIXED[..FIXED.len().min(numbers.len())]
 }
 
-/// The version of a release up to the first with the fix.
-fn released(version: &str) -> Version {
+/// The version of a commit with the releases `versions`, up to the first with the fix. If `comment`
+/// names one of them, that is the one to show.
+fn released(versions: &[&str], comment: Option<&str>) -> Version {
+    let named = |version: &&&str| Some(**version) == comment;
+    let known = versions.iter().find(named).or(versions.last());
+    let version = known.copied().unwrap_or_default();
     if numbers(version).is_some_and(|numbers| has_fix(&numbers)) {
-        Version::Fixed
-    } else {
-        Version::Old(version.to_owned())
+        return Version::Fixed;
     }
+    Version::Old(match comment.filter(|comment| *comment != version) {
+        Some(comment) => format!("{version}, although its comment says {comment}"),
+        None => version.to_owned(),
+    })
 }
 
 fn foreign() -> Version {
@@ -107,12 +117,7 @@ fn version(owner: &str, name: &str, comment: Option<&str>) -> Version {
     let name = name.strip_prefix("refs/tags/").unwrap_or(name);
     let is_commit = name.len() == 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
     if let Some(known) = RELEASES.get(name.to_ascii_lowercase().as_str()) {
-        return match (released(known), comment) {
-            (Version::Old(version), Some(comment)) if comment != version => {
-                Version::Old(format!("{version}, although its comment says {comment}"))
-            }
-            (version, _) => version,
-        };
+        return released(known, comment);
     }
     if [owner, name].iter().any(|part| part.contains("${{")) {
         return Version::Unknown("an expression gives it".to_owned());
@@ -151,7 +156,7 @@ fn version(owner: &str, name: &str, comment: Option<&str>) -> Version {
 /// The version of a reference whose commit is in `actions.lock`.
 fn locked_version(owner: &str, name: &str, commit: &str) -> Version {
     if let Some(known) = RELEASES.get(commit) {
-        return released(known);
+        return released(known, None);
     }
     if !owner.eq_ignore_ascii_case(OWNER) {
         return foreign();
@@ -180,6 +185,18 @@ fn values<'n>(node: &'n Node, key: &str, found: &mut Vec<(&'n str, &'n Node)>) {
             }
         }
         Value::Str(_) | Value::Null | Value::Bool(_) => {}
+    }
+}
+
+/// Whether there is any `uses:` in a workflow.
+fn uses_something(node: &Node) -> bool {
+    match &node.value {
+        Value::Seq(items) => items.iter().any(uses_something),
+        Value::Map(entries) => {
+            let mut entries = entries.iter();
+            entries.any(|entry| entry.key == "uses" || uses_something(&entry.value))
+        }
+        Value::Str(_) | Value::Null | Value::Bool(_) => false,
     }
 }
 
@@ -212,6 +229,8 @@ pub struct Versions {
     locked: BTreeMap<String, BTreeSet<String>>,
     /// The same for all workflows together.
     all_locked: BTreeSet<String>,
+    /// Whether a workflow uses something and is not in `actions.lock`.
+    is_partial: bool,
     /// Versions without the fix, and versions that cannot be told.
     pub findings: Vec<Finding>,
     /// Versions that were believed.
@@ -270,8 +289,10 @@ impl Versions {
         Ok(())
     }
 
-    /// Checks a workflow or an action.
+    /// Checks a workflow or an action. The workflows have to come first.
     pub fn analyze(&mut self, file: &str, text: &str, tree: &Node) {
+        let is_workflow = is_workflow(file);
+        self.is_partial |= is_workflow && !self.locked.contains_key(file) && uses_something(tree);
         let mut found = Vec::new();
         values(tree, "", &mut found);
         let lines = text.lines().collect::<Vec<_>>();
@@ -287,11 +308,12 @@ impl Versions {
                 let version = COMMENT.captures(rest).and_then(|found| found.get(1));
                 comment = (node.line, version.map(|version| version.as_str()));
             }
-            // What an action here uses is listed for the workflows that use the action.
-            let locked = if is_workflow(file) {
+            // What an action here uses is listed for the workflows that use the action. For one that
+            // is not in the file, the tag still decides.
+            let locked = if is_workflow {
                 self.locked.get(file)
             } else {
-                Some(&self.all_locked)
+                (!self.is_partial).then_some(&self.all_locked)
             };
             if locked.is_some_and(|locked| locked.contains(&locked_name(owner, name))) {
                 continue;

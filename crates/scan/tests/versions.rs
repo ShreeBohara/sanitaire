@@ -10,6 +10,8 @@ use sanitaire_scan::{Options, Report, Severity, scan};
 const OLD: &str = "a052a3efa871868d76f33efdaf97d0a367b6798d";
 /// The tag object of the same release.
 const OLD_TAG: &str = "6ba2f3004bed55b3aff90b2321740b3b33c84c17";
+/// The commit of two releases, 1.0.285 and 1.0.286.
+const TWICE: &str = "acfe7992852970efb4fee683d63d628e3e52df67";
 /// The commit of 1.0.298, the first release with the fix.
 const FIXED: &str = "bbf0250c9672175517039bce8e01e0ec1dfc7b23";
 /// A commit of no release.
@@ -106,6 +108,13 @@ fn old_versions_are_found_however_they_are_named() {
             "1.0.297, although its comment says 1.0.298.",
         ),
         (format!("@{OLD_TAG} # v1.0.297"), "1.0.297."),
+        (format!("@{TWICE}"), "1.0.286."),
+        (format!("@{TWICE} # v1.0.285"), "1.0.285."),
+        (format!("@{TWICE} # v1.0.286"), "1.0.286."),
+        (
+            format!("@{TWICE} # v1.0.287"),
+            "1.0.286, although its comment says 1.0.287.",
+        ),
         (format!("@{} # v1.0.297", OLD.to_uppercase()), "1.0.297."),
     ];
     let names = cases.iter().map(|(name, _)| name.as_str());
@@ -374,6 +383,28 @@ fn a_lock_file_decides_which_version_runs() {
         places.collect::<Vec<_>>(),
         ["a", "b"].map(|name| format!(".github/workflows/{name}.yml:6:15"))
     );
+
+    // An action here is locked for the workflows that the file lists. Another one that uses it gets
+    // what the tag points to.
+    let local = format!("runs:\n  using: composite\n  steps:\n    - uses: {beta}\n");
+    let listed = lock(&[(&beta, FIXED)]);
+    let calls = workflow("./review");
+    let nothing = calls.replace("uses: ./review", "run: make");
+    for (name, other, is_locked) in [
+        ("lock_local", &nothing, true),
+        ("lock_local_partial", &calls, false),
+    ] {
+        let files = [
+            (".github/workflows/a.yml", calls.as_str()),
+            (".github/workflows/b.yml", other),
+            ("review/action.yml", &local),
+            (LOCK, &listed),
+        ];
+        let report = repository(name, &files);
+        let places = found(&report).into_iter().map(|(place, ..)| place);
+        let places = places.collect::<Vec<_>>();
+        assert_eq!(places.is_empty(), is_locked, "{name}: {places:?}");
+    }
 
     // A lock file in a form that this scan does not know.
     for (name, text) in [
