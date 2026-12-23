@@ -2121,6 +2121,12 @@ fn unasked_and_live(grant: &Grant) -> bool {
     grant.revocation.is_none() && grant.failed.is_none() && grant.expires_ms > now_ms()
 }
 
+/// [`unasked_and_live`], or expired less than a day ago: its server may not heed that, and a probe can
+/// still tell.
+fn unasked_and_kept(grant: &Grant) -> bool {
+    grant.revocation.is_none() && grant.failed.is_none() && still_to_deal_with(grant)
+}
+
 /// What the guard keeps about a session, to tell whether its log was lost or cut back.
 #[derive(Default)]
 struct Records {
@@ -2215,7 +2221,7 @@ fn ask_for_lost(env: &Env, store: &Store, session: &str) {
         .into_iter()
         .filter_map(|grant| grant.ok().flatten())
         .collect();
-    let log = if grants.iter().any(unasked_and_live) {
+    let log = if grants.iter().any(unasked_and_kept) {
         store::read_log(&guard, session)
     } else {
         Ok(Vec::new())
@@ -2238,7 +2244,7 @@ fn ask_for_lost(env: &Env, store: &Store, session: &str) {
             .parent
             .as_deref()
             .is_some_and(|parent| asked.contains(parent));
-        if !unasked_and_live(grant) || !(derived || kept.lost_request(grant)) {
+        if !unasked_and_kept(grant) || !(derived || kept.lost_request(grant)) {
             continue;
         }
         asked.insert(&grant.id);

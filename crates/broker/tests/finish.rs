@@ -2244,6 +2244,28 @@ fn a_credential_refused_on_a_full_disk_leaves_no_record_once_it_is_dead() {
     }
 }
 
+/// Its server may not heed the expiry. Without the log, nobody else asks for it.
+#[test]
+fn an_exposed_session_that_lost_its_log_asks_for_what_has_just_expired() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    std::fs::remove_dir_all(fixture.env.store().session_dir(SESSION)).unwrap();
+    fixture.start(SESSION);
+    change(&fixture, &id, |grant| {
+        grant["expires_ms"] = json!(now_ms() - 60_000);
+    });
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    fixture.read_web(SESSION);
+    let broker = broker(&fixture);
+    let _ = broker.cascade_all(Duration::from_secs(1));
+    assert_eq!(broker.still_open().0.len(), 1, "it still works");
+    github_forgets(&fixture);
+    let reports = broker.cascade_all(BUDGET);
+    assert!(verified(&fixture, &id), "{reports:?}");
+    assert_eq!(broker.still_open().0, []);
+}
+
 /// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
 /// has to get the outcome.
 #[test]

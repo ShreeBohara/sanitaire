@@ -269,8 +269,10 @@ later call finds it even if the launcher is killed.
 
 A fence asks for every high-sensitivity credential of the agent that the session's log names. If the
 log is lost, the session's next hook call while it is exposed, or `broker verify`, asks for what the
-broker issued to the session as well. If the broker's list of that (`broker/issued/`) was cut short
-too, nobody asks, but `broker verify` names each credential that is missing there and exits 1.
+broker issued to the session as well, up to a day after its expiry, which a server may not heed. If
+the broker's list of that (`broker/issued/`) was cut short too, nobody asks, but `broker verify` names
+each credential that is missing there and exits 1. A credential that expired without anybody asking
+for its revocation counts as dead: nothing probes it, and `broker verify` does not name it.
 
 If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
 What was requested before that is still revoked and probed. `broker revoke` still works too, also on
