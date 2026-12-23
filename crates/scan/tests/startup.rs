@@ -1069,7 +1069,10 @@ fn a_command_is_shown_exactly_and_safely() {
     });
     let report = repository("shown", &[(".claude/settings.json", settings)]);
     let found = commands(&report);
-    let message = &found[1].message;
+    let mut long = found
+        .iter()
+        .filter(|finding| finding.message.contains("echo one"));
+    let message = &long.next().unwrap().message;
     assert!(
         message.contains(
             ": `echo one\\necho \\u{1b}[2Jtwo\\t\\u{202e} [50 blanks] rm -r x; TOKEN=ghp_********"
