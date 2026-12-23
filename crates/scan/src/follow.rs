@@ -165,6 +165,8 @@ static STARTS_PROGRAMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:exec|spawn|fork|write|append)\w*\s*[(\[]|\bexec\s*\.|\$`|\bimport\b\s*[({\w*]",
         r"|\brequire\([^)]*(?:child|exec|shell|zx|sdk|agent|cli|claude|codex|gemini|copilot)",
+        // A file of the repository, or a path that is put together.
+        r#"|\brequire\(\s*(?:["'`]\s*(?:[./~]|\$\{)|[^"'`\s)])"#,
         r"|exportVariable",
     ))
     .expect("valid pattern")
@@ -740,6 +742,41 @@ fn unwrap(words: &[String]) -> Option<Vec<String>> {
     Some(command.get(*positional..).unwrap_or_default().to_vec())
 }
 
+/// Whether `words` opens a shell that reads its commands from the input: `sudo -i`, `su - user`.
+fn opens_shell(words: &[String]) -> bool {
+    let Some((first, args)) = words.split_first() else {
+        return false;
+    };
+    match agents::program_name(first) {
+        "su" => !args
+            .iter()
+            .any(|word| word.starts_with("-c") || word.starts_with("--command")),
+        "sudo" | "doas" => {
+            let mut shell = false;
+            let mut args = args.iter();
+            while let Some(word) = args.next() {
+                let Some(flags) = word.strip_prefix('-') else {
+                    // `sudo -i NAME=value` still opens one.
+                    if shell::assignment(word).is_some() {
+                        continue;
+                    }
+                    return false;
+                };
+                let long = flags.starts_with('-');
+                shell |= ["--login", "--shell"].contains(&word.as_str())
+                    || (!long && flags.contains(['i', 's']));
+                if ["--user", "--group"].contains(&word.as_str())
+                    || (!long && flags.ends_with(['u', 'g', 'h', 'p', 'C', 'D', 'R', 'T', 'U']))
+                {
+                    args.next();
+                }
+            }
+            shell
+        }
+        _ => false,
+    }
+}
+
 /// A short, safe way to show a command in a report.
 fn show(text: &str) -> String {
     let text = secrets::mask(text.trim());
@@ -821,6 +858,12 @@ impl<'a> Tracer<'a> {
                 file.map(ToOwned::to_owned),
                 format!("it ends inside {open}, so commands in it may have been taken for text"),
             ));
+        }
+        if let Some(name) = exported_text(self.repo, source) {
+            self.skip(
+                &name,
+                "a program gets its text, which names an agent, and may run it",
+            );
         }
         for Line { cli, args, output } in unexplained_agents(self.repo, source) {
             let known = self.out.agents[before..]
@@ -924,10 +967,9 @@ impl<'a> Tracer<'a> {
             reach::is_secret(text) || variables(text).any(|name| holders.contains(name))
         };
         // Quotes inside an expression split it: `'${{ secrets['NAME'] }}'`.
-        if !(command.piped && flows
-            || args.iter().chain(&command.stdin).any(has_secret)
-            || reach::is_secret(&args.join(" ")))
-        {
+        let piped = command.piped && flows || command.stdin.iter().any(has_secret);
+        let split = !args.iter().any(has_secret) && reach::is_secret(&args.join(" "));
+        if !(piped || split || args.iter().any(has_secret)) {
             return false;
         }
         let program = agents::program_name(first);
@@ -949,7 +991,9 @@ impl<'a> Tracer<'a> {
         let fate = if followed && command.outputs.is_empty() {
             Fate::Printed
         } else {
-            reach::fate(program, args, &command.outputs)
+            let holds = |word: &String| split || has_secret(word);
+            let stdin = command.stdin.as_ref();
+            reach::fate(program, args, stdin, &command.outputs, piped, holds)
         };
         self.out.keeps |= fate == Fate::Kept;
         fate != Fate::Sent
@@ -976,6 +1020,10 @@ impl<'a> Tracer<'a> {
         let mut words = command.words.clone();
         for _ in 0..24 {
             if self.started(&words, context) {
+                return;
+            }
+            if opens_shell(&words) {
+                self.shell_program(command, &["sh".to_owned()], context);
                 return;
             }
             match unwrap(&words) {
@@ -1944,6 +1992,35 @@ fn runs_what_it_stores(line: &str, later: &str) -> bool {
     files.len() > 8 || (!files.is_empty() && may_run(&files, &joined))
 }
 
+/// The variable, if there is one, that keeps a here-document with an agent's name in it and is
+/// exported to a Node or Python program.
+fn exported_text(repo: &Repo, source: &str) -> Option<String> {
+    let runs_code = |line: &str| {
+        line.split_whitespace().any(|word| {
+            let program = agents::program_name(word);
+            INTERPRETERS.contains(&program) || program.starts_with("python")
+        })
+    };
+    if !source.contains("<<")
+        || !repo.spend(4 * source.len())
+        || agents::in_line(source).next().is_none()
+        || !source.lines().any(runs_code)
+    {
+        return None;
+    }
+    let exported = source
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("export "))
+        .flat_map(str::split_whitespace)
+        .map(|word| word.split('=').next().unwrap_or(word))
+        .collect::<BTreeSet<_>>();
+    STORES
+        .captures_iter(source)
+        .filter_map(|hit| hit.get(1).or(hit.get(2)))
+        .find(|name| exported.contains(name.as_str()))
+        .map(|name| name.as_str().to_owned())
+}
+
 /// Shell commands that give a variable a value, or hand it to other programs.
 const SETS_VARIABLE: &[&str] = &[
     "export",
@@ -2060,6 +2137,9 @@ fn only_text(line: &str, open: bool) -> Option<Vec<String>> {
         && script.commands.iter().all(|command| {
             let mut words = command.words.clone();
             for _ in 0..8 {
+                if opens_shell(&words) {
+                    return false;
+                }
                 match unwrap(&words) {
                     Some(inner) => words = inner,
                     None => break,

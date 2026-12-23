@@ -68,117 +68,303 @@ pub fn is_secret(text: &str) -> bool {
     SECRET.is_match(text)
 }
 
-/// Programs that print what they are given or pass it on, or only look at it. It reaches a file through a
-/// redirection or the next command.
-const PRINTS: &[&str] = &[
-    "echo",
-    "printf",
-    "cat",
-    "base64",
-    "jq",
-    "grep",
-    "egrep",
-    "rg",
-    "cut",
-    "tr",
-    "head",
-    "tail",
-    "sort",
-    "uniq",
-    "wc",
-    "sha256sum",
-    "shasum",
-    "md5sum",
-    "diff",
-    "test",
-    "[",
-    "[[",
-    "case",
-    "for",
-    "read",
-    "export",
-    "declare",
-    "local",
-    "readonly",
-    "typeset",
-    "set",
-    "unset",
-    "return",
-    "exit",
-    "true",
-    "false",
-    ":",
-    "sleep",
-    "ls",
-    "rm",
-    "mkdir",
-    "touch",
-    "which",
-    "type",
-    "write-host",
-    "write-output",
-    "basename",
-    "dirname",
-    "realpath",
-    "eval",
-    "envsubst",
-    // These send it, and may print it too: `helm template`, `docker run`.
-    "uv",
-    "docker",
-    "podman",
-    "kubectl",
-    "helm",
-    "ssh",
-    "sshpass",
-    "psql",
-    "mysql",
+/// How a program that is known handles a secret: where the secret goes, the subcommands that this is
+/// true of (all of them if none are named), and what in its command line can store it in a file.
+struct Handling {
+    programs: &'static [&'static str],
+    fate: Fate,
+    subcommands: &'static [&'static str],
+    stores: &'static [&'static str],
+}
+
+/// A row of [`HANDLED`].
+const fn handled(
+    programs: &'static [&'static str],
+    fate: Fate,
+    subcommands: &'static [&'static str],
+    stores: &'static [&'static str],
+) -> Handling {
+    Handling {
+        programs,
+        fate,
+        subcommands,
+        stores,
+    }
+}
+
+/// The programs that only print a secret or send it to a service. A program, subcommand or option
+/// belongs here only if it is certain that the secret does not end up in a file: `helm repo add`
+/// keeps a password in its settings, and `sort -o` writes a file. `sed` has its own check.
+const HANDLED: &[Handling] = &[
+    // They print it, or only look at it.
+    handled(
+        &[
+            "echo",
+            "printf",
+            "cat",
+            "jq",
+            "grep",
+            "egrep",
+            "rg",
+            "cut",
+            "tr",
+            "head",
+            "tail",
+            "wc",
+            "sha256sum",
+            "shasum",
+            "md5sum",
+            "diff",
+            "test",
+            "[",
+            "[[",
+            "case",
+            "for",
+            "read",
+            "export",
+            "declare",
+            "local",
+            "readonly",
+            "typeset",
+            "set",
+            "unset",
+            "return",
+            "exit",
+            "true",
+            "false",
+            ":",
+            "sleep",
+            "ls",
+            "rm",
+            "which",
+            "type",
+            "write-host",
+            "write-output",
+            "basename",
+            "dirname",
+            "realpath",
+            "eval",
+            "envsubst",
+        ],
+        Fate::Printed,
+        &[],
+        &[],
+    ),
+    handled(&["sort", "base64"], Fate::Printed, &[], &["-o", "--o"]),
+    handled(
+        &["yq"],
+        Fate::Printed,
+        &[],
+        &["-i", "--in", "-s", "--split"],
+    ),
+    // They send it, and may print it too: `helm template`, `docker run`.
+    handled(
+        &["docker", "podman"],
+        Fate::Printed,
+        &["run", "exec", "push", "pull"],
+        &["-v", "--volume", "--mount"],
+    ),
+    handled(
+        &["kubectl"],
+        Fate::Printed,
+        &[
+            "create", "apply", "get", "set", "patch", "annotate", "label", "delete", "rollout",
+            "exec", "run",
+        ],
+        &["--output-dir"],
+    ),
+    handled(
+        &["helm"],
+        Fate::Printed,
+        &["upgrade", "install", "template", "push", "lint"],
+        &["--output-dir", "--post-renderer"],
+    ),
+    handled(&["ssh"], Fate::Printed, &[], &["-E"]),
+    handled(
+        &["sshpass"],
+        Fate::Printed,
+        &["ssh", "scp", "sftp", "rsync"],
+        &[],
+    ),
+    // A backslash starts a command of the client's own, such as `\o file`.
+    handled(
+        &["psql"],
+        Fate::Printed,
+        &[],
+        &["-o", "--o", "-L", "--log", "\\"],
+    ),
+    handled(
+        &["mysql"],
+        Fate::Printed,
+        &[],
+        &["--tee", "\\", "tee ", "pager ", "system "],
+    ),
+    // What these print is the service's answer.
+    handled(
+        &["curl"],
+        Fate::Sent,
+        &[],
+        &[
+            "--trace",
+            "--libcurl",
+            "--stderr",
+            "-c",
+            "--cookie-jar",
+            "file:",
+        ],
+    ),
+    handled(
+        &["wget"],
+        Fate::Sent,
+        &[],
+        &["-o", "--output-f", "-a", "--append", "--warc", "--save-c"],
+    ),
+    handled(
+        &["gh", "glab"],
+        Fate::Sent,
+        &[
+            "api", "pr", "mr", "issue", "release", "secret", "variable", "workflow", "run", "ci",
+            "label", "gist",
+        ],
+        &[],
+    ),
+    handled(
+        &["git"],
+        Fate::Sent,
+        &["push", "fetch", "pull", "ls-remote"],
+        &["-u", "--set-upstream"],
+    ),
+    handled(
+        &["npm", "pnpm", "yarn", "bun"],
+        Fate::Sent,
+        &[
+            "publish",
+            "ci",
+            "whoami",
+            "dist-tag",
+            "access",
+            "owner",
+            "deprecate",
+            "unpublish",
+            "view",
+            "npm",
+        ],
+        &[],
+    ),
+    handled(&["uv", "poetry"], Fate::Sent, &["publish"], &[]),
+    handled(&["cargo"], Fate::Sent, &["publish", "yank", "owner"], &[]),
+    handled(&["twine"], Fate::Sent, &["upload"], &[]),
+    handled(&["gem"], Fate::Sent, &["push", "yank", "owner"], &[]),
+    handled(&["buildah"], Fate::Sent, &["push", "pull"], &[]),
+    handled(
+        &["skopeo"],
+        Fate::Sent,
+        &["copy", "inspect", "delete", "list-tags"],
+        &[],
+    ),
+    handled(
+        &["cosign"],
+        Fate::Sent,
+        &["sign", "verify", "attest"],
+        &["--output", "--bundle"],
+    ),
+    handled(
+        &["aws"],
+        Fate::Sent,
+        &[],
+        &[
+            "configure",
+            "login",
+            "update-kubeconfig",
+            "--output-template",
+        ],
+    ),
+    handled(
+        &["gcloud", "wrangler"],
+        Fate::Sent,
+        &["secrets", "secret"],
+        &[],
+    ),
+    handled(
+        &["flyctl", "fly", "supabase"],
+        Fate::Sent,
+        &["secrets"],
+        &[],
+    ),
+    handled(
+        &["az"],
+        Fate::Sent,
+        &[
+            "acr",
+            "container",
+            "containerapp",
+            "deployment",
+            "functionapp",
+            "keyvault",
+            "rest",
+            "sql",
+            "staticwebapp",
+            "storage",
+            "webapp",
+        ],
+        &["login"],
+    ),
+    handled(&["vercel"], Fate::Sent, &[], &["login"]),
+    handled(&["netlify"], Fate::Sent, &["deploy", "api", "env:set"], &[]),
+    handled(&["heroku"], Fate::Sent, &["config:set"], &[]),
+    handled(
+        &["sentry-cli"],
+        Fate::Sent,
+        &[
+            "releases",
+            "deploys",
+            "sourcemaps",
+            "debug-files",
+            "upload-dif",
+        ],
+        &[],
+    ),
+    handled(&["codecov", "redis-cli"], Fate::Sent, &[], &[]),
 ];
 
-/// Programs that print what they are given unless a flag has them change a file in place.
-const EDITS: &[&str] = &["sed", "gsed", "yq", "sd"];
+/// A `sed` script that only replaces, prints or drops lines. `w` writes a file, and `e` runs a
+/// command.
+#[allow(clippy::expect_used)]
+static SED_PRINTS: LazyLock<Regex> = LazyLock::new(|| {
+    let replace = "/|,#@~%:+!".chars().map(|mark| {
+        let part = format!(r"(?:\\.|[^\\{mark}\n])*");
+        format!(r"s\{mark}{part}\{mark}{part}\{mark}[gpiI0-9]*")
+    });
+    let replace = replace.collect::<Vec<_>>().join("|");
+    let one = format!(r"\s*(?:[0-9,$]*|/[^/\n]*/)\s*(?:{replace}|[pdq])?\s*");
+    Regex::new(&format!("^(?:{one})(?:[;\n]{one})*$")).expect("valid pattern")
+});
 
-/// Programs that send what they are given to a service. What they print is its answer.
-const SENDS_TO_SERVICE: &[&str] = &[
-    "curl",
-    "wget",
-    "http",
-    "https",
-    "gh",
-    "glab",
-    "git",
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "cargo",
-    "twine",
-    "poetry",
-    "gem",
-    "mvn",
-    "gradle",
-    "gradlew",
-    "buildah",
-    "skopeo",
-    "cosign",
-    "aws",
-    "gcloud",
-    "az",
-    "vercel",
-    "netlify",
-    "wrangler",
-    "flyctl",
-    "fly",
-    "firebase",
-    "heroku",
-    "railway",
-    "supabase",
-    "codecov",
-    "sentry-cli",
-    "redis-cli",
-    "nc",
-    "mail",
-    "sendmail",
-];
+/// Whether `sed` with these arguments only prints: no file is changed or written.
+fn sed_prints(args: &[String]) -> bool {
+    let mut scripts = Vec::new();
+    let mut others = Vec::new();
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        if let Some(script) = word.strip_prefix("--expression=") {
+            scripts.push(script);
+        } else if let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.is_empty()) {
+            if word == "--expression" || flags.ends_with('e') && !word.starts_with("--") {
+                scripts.extend(args.next().map(String::as_str));
+            }
+            let harmless = ["--quiet", "--silent", "--regexp-extended", "--expression"];
+            if !harmless.contains(&word.as_str()) && !flags.chars().all(|c| "nerEuzs".contains(c)) {
+                return false;
+            }
+        } else {
+            others.push(word.as_str());
+        }
+    }
+    if scripts.is_empty() {
+        scripts.extend(others.first());
+    }
+    scripts.iter().all(|script| SED_PRINTS.is_match(script))
+}
 
 /// Where a secret goes that a command is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,27 +377,109 @@ pub enum Fate {
     Sent,
 }
 
-/// What `program` does with a secret in its arguments or its input. Of a program that is not known
-/// to only print or send it, it is assumed that it can end up in a file.
-#[must_use]
-pub fn fate(program: &str, args: &[String], outputs: &[String]) -> Fate {
-    let program = program.to_ascii_lowercase();
-    let known = |list: &[&str]| list.contains(&program.as_str());
-    let in_place = |word: &String| {
-        word.starts_with("--in")
-            || (word.starts_with('-')
-                && !word.starts_with("--")
-                && word.chars().take_while(|c| *c != '.').any(|c| c == 'i'))
+impl Handling {
+    /// Whether the secret goes there with this subcommand and these options.
+    fn applies(&self, program: &str, args: &[String], stdin: Option<&String>) -> bool {
+        // A word after a flag may be the flag's value.
+        let mut after_flag = false;
+        let subcommand = args.iter().find(|word| {
+            let flag = word.starts_with('-');
+            let found = !flag && (!after_flag || self.subcommands.contains(&word.as_str()));
+            after_flag = flag && !word.contains('=');
+            found
+        });
+        let known = self.subcommands.is_empty()
+            || subcommand.is_some_and(|word| self.subcommands.contains(&word.as_str()));
+        known
+            && !self.stores.iter().any(|store| {
+                if store.starts_with("--") {
+                    args.iter().any(|word| word.starts_with(store))
+                } else if let Some(flag) = store.strip_prefix('-') {
+                    args.iter().any(|word| has_flag(program, word, flag))
+                } else if store.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                    args.iter().any(|word| word == store)
+                } else {
+                    args.iter().chain(stdin).any(|word| word.contains(store))
+                }
+            })
+    }
+}
+
+/// Whether `word` holds the short option `flag`, on its own or among others: `-o`, `-ofile`, `-do`.
+fn has_flag(program: &str, word: &str, flag: &str) -> bool {
+    // Options whose value may follow at once, as in `-Upostgres`.
+    let valued = match program {
+        "psql" => "cdfhpvFPRTU",
+        "curl" => "AbCdDeEFhHKmoPQrtTuUwxXyYz",
+        "sort" => "kStT",
+        "docker" | "podman" => "ehlmpuw",
+        _ => "",
     };
-    if known(SENDS_TO_SERVICE) {
-        Fate::Sent
-    } else if outputs.iter().any(|file| is_kept_file(file))
-        || !(known(PRINTS) || known(EDITS))
-        || (known(EDITS) && (program == "sd" || args.iter().any(in_place)))
-    {
-        Fate::Kept
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.starts_with('-')
+            && flags
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .find(|c| flag.contains(*c) || valued.contains(*c))
+                .is_some_and(|c| flag.contains(c))
+    })
+}
+
+/// The arguments without those that a program only keeps in memory: variables for a container, and
+/// settings for one run of `git`.
+fn lasting<'a>(program: &str, args: &'a [String]) -> Vec<&'a String> {
+    let mut kept = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let (alone, joined) = match program {
+            "docker" | "podman" => (
+                ["-e", "--env"].contains(&word.as_str()),
+                word.starts_with("-e") || word.starts_with("--env="),
+            ),
+            // After its subcommand, as in `git clone -c`, it is written down.
+            "git" if kept.iter().all(|word: &&String| word.starts_with('-')) => {
+                (word == "-c", false)
+            }
+            _ => (false, false),
+        };
+        if alone {
+            words.next();
+        } else if !joined {
+            kept.push(word);
+        }
+    }
+    kept
+}
+
+/// What `program` does with a secret in its arguments or its input `stdin`. `holds` says whether an
+/// argument has it, and `piped` whether the input does. Of a program that is not known to only
+/// print or send it, it is assumed that it can end up in a file.
+#[must_use]
+pub fn fate(
+    program: &str,
+    args: &[String],
+    stdin: Option<&String>,
+    outputs: &[String],
+    piped: bool,
+    holds: impl Fn(&String) -> bool,
+) -> Fate {
+    let program = program.to_ascii_lowercase();
+    let program = program.as_str();
+    let fate = if ["sed", "gsed"].contains(&program) {
+        sed_prints(args).then_some(Fate::Printed)
     } else {
-        Fate::Printed
+        let row = HANDLED.iter().find(|row| row.programs.contains(&program));
+        row.filter(|row| {
+            let passing = !piped && !lasting(program, args).into_iter().any(&holds);
+            passing && ["git", "docker", "podman"].contains(&program)
+                || row.applies(program, args, stdin)
+        })
+        .map(|row| row.fate)
+    };
+    match fate {
+        Some(Fate::Printed) if outputs.iter().any(|file| is_kept_file(file)) => Fate::Kept,
+        Some(fate) => fate,
+        None => Fate::Kept,
     }
 }
 

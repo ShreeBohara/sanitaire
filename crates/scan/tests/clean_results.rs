@@ -1572,6 +1572,99 @@ fn a_secret_counts_as_left_whatever_command_puts_it_in_a_file() {
 }
 
 #[test]
+fn a_known_command_that_can_store_a_secret_is_not_trusted() {
+    let agent = "run: claude -p hi --allowedTools \"Bash(cat:*),WebFetch\"";
+    let scan_step = |script: &str| {
+        let script = script.replace('\n', "\n  ");
+        let step = format!("env:\n  PASS: ${{{{ secrets.REGISTRY }}}}\nrun: |\n  {script}");
+        with_workflow("known-command", &issue_steps(&[&step, agent]))
+    };
+    for script in [
+        "helm repo add own https://charts.example.com --username ci --password \"$PASS\"",
+        "echo \"$PASS\" | base64 --decode -o key.p8",
+        "echo \"$PASS\" | sort -uo pass",
+        "echo \"$PASS\" | sed 'w pass'",
+        "sed -n \"s/@pass@/$PASS/w pass\" settings.xml",
+        "echo \"$PASS\" | yq --split-exp '.name'",
+        "psql -h db -o pass -c \"select '$PASS'\"",
+        "psql <<END\n\\o pass\nselect '$PASS';\nEND",
+        "docker build --build-arg \"PASS=$PASS\" .",
+        "docker run -v \"$PWD:/w\" alpine sh -c \"echo $PASS > /w/pass\"",
+        "git submodule add \"https://u:$PASS@example.com/a/b\" b",
+        "git commit --allow-empty -m \"$PASS\"",
+        "gem sources --add \"https://u:$PASS@gems.example.com\"",
+        "curl --libcurl a.c -H \"X-Key: $PASS\" https://example.com",
+        "curl -sS --trace-ascii log -H \"X-Key: $PASS\" https://example.com",
+        "npm install \"git+https://u:$PASS@example.com/a/b\"",
+    ] {
+        let report = scan_step(script);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::High),
+            "{script}"
+        );
+    }
+    for script in [
+        "helm upgrade app ./chart --install --set \"pass=$PASS\"",
+        "echo \"$PASS\" | base64 --decode | wc -c",
+        "echo \"$PASS\" | sed -e 's|a/b|w|g; s/ //' -e '/^$/d'",
+        "psql \"postgres://ops:$PASS@db/app\" -Upostgres -tAc 'select 1'",
+        "docker run --rm -v \"$PWD:/w\" -e \"PASS=$PASS\" app:test",
+        "docker push --creds \"ci:$PASS\" app:1",
+        "git -c \"http.extraheader=X-Key: $PASS\" submodule update --init",
+        "git push \"https://u:$PASS@example.com/a/b\" HEAD:main",
+        "curl -sSLo a.tgz -ucarl:x -H \"X-Key: $PASS\" https://example.com/a.tgz",
+        "gh secret set PASS --body \"$PASS\"",
+        "kubectl create secret generic a --from-literal \"a=$PASS\"",
+    ] {
+        let report = scan_step(script);
+        assert_eq!(severity(&report, "SAN103"), None, "{script}");
+    }
+}
+
+#[test]
+fn a_shell_that_sudo_opens_runs_its_input() {
+    let step = |run: &str| format!("run: |\n  {}", run.replace('\n', "\n  "));
+    for run in [
+        "sudo -i <<'END'\nclaude -p hi\nEND",
+        "sudo -s <<'END'\nclaude -p hi\nEND",
+        "sudo -iu build <<'END'\nclaude -p hi\nEND",
+        "su - build <<'END'\nclaude -p hi\nEND",
+        "sudo su build <<'END'\nclaude -p hi\nEND",
+    ] {
+        let report = with_workflow("sudo-shell", &issue_steps(&[&step(run)]));
+        assert!(rules(&report).contains(&"SAN101"), "{run}");
+    }
+    let text = step("sudo tee /etc/motd <<'END'\nRun `claude -p hi`.\nEND");
+    let report = with_workflow("sudo-text", &issue_steps(&[&text]));
+    assert_eq!(rules(&report), Vec::<&str>::new());
+}
+
+#[test]
+fn exported_text_that_a_program_may_run_is_noted() {
+    let store = "X=$(cat <<'END'\n  claude -p hi\n  END\n  )";
+    for (run, noted) in [
+        (format!("{store}\n  export X\n  node ci/run.js"), true),
+        (format!("export {store}\n  python3 ci/run.py"), true),
+        (format!("{store}\n  gh pr comment 1 -b \"$X\""), false),
+    ] {
+        let step = format!("run: |\n  {run}");
+        let workflow = issue_steps(&[&step]);
+        let files = [
+            (".github/workflows/a.yml", workflow.as_str()),
+            ("ci/run.js", "run(process.env.X)\n"),
+            ("ci/run.py", "run(os.environ['X'])\n"),
+        ];
+        let report = repository("exported-text", &files);
+        let found = report
+            .notes
+            .iter()
+            .any(|note| format!("{note:?}").contains("may run it"));
+        assert_eq!(found, noted, "{run}");
+    }
+}
+
+#[test]
 fn a_quoted_here_document_is_text_unless_something_runs_it() {
     let step = |run: &str| format!("run: |\n  {}", run.replace('\n', "\n  "));
     for (index, run) in [
@@ -1662,6 +1755,8 @@ fn a_github_script_that_only_writes_about_an_agent_does_not_run_it() {
         "const out = await exec.getExecOutput('claude', ['-p', 'hi'])",
         "const { query } = require('@anthropic-ai/claude-code')\nquery({ prompt: 'hi' })",
         "core.exportVariable('COMMAND', 'claude -p hi')",
+        "const { run } = require('./ci/lib.js')\nawait run('claude -p hi')",
+        "const lib = require(`${process.env.GITHUB_WORKSPACE}/ci/lib.js`)\nlib.run('claude -p hi')",
     ]
     .iter()
     .enumerate()

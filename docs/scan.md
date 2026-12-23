@@ -214,7 +214,11 @@ What it does not see:
   - from a script that another step writes, if the script starts the agent through `npx`, a variable
     or a function, or splits its command over several lines. The same if the step that runs it names
     it through a variable, or gives it to a program that reads commands from a file, such as
-    `parallel`.
+    `parallel`;
+  - from text in an exported variable that another program runs. A Node or Python program gets a
+    note.
+- **A secret that takes a detour before it lands in a file.** If a step passes it through a shell
+  function, `read`, or `exec > file`, the scanner may not see that the file holds it.
 - **Some local files.** Taskfiles and other task runners get a note, and so do `go run` and
   `cargo run`. Another program in a compiled language gets none, and a file over 4 MiB is not read.
   Scripts and workflows that grow too large, or call each other too deeply, are read in part and get
