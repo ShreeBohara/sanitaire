@@ -4,6 +4,8 @@
 #
 #   sh install.sh [--to FOLDER] [--from ADDRESS] [--version VERSION]
 #
+# It stops if it finds a newer version there, unless --version names this one.
+#
 # It cannot vouch for itself. Before you run it, check who built it, as this page shows:
 # https://github.com/ShreeBohara/sanitaire/blob/main/docs/install.md
 #

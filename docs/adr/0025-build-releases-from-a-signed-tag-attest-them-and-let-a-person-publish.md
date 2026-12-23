@@ -62,8 +62,8 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 - Only GitHub's own actions run, pinned by commit, and no caches, which other workflows can write.
 - No job can both run our code and sign or draft. A file changed after signing fails the check.
 - **Files on their way between jobs.** Jobs pass files on as artifacts, and any job of the run can
-  replace those. So each job also puts out its files' checksums, and the next one compares them
-  first. One missing, extra or changed file stops the release before anything is signed. Every
+  replace those. So the checksums travel as job outputs, and every job compares its files with them
+  first. If one is missing, extra or changed, `attest` signs nothing and `draft` drafts nothing. Each
   system has a build job of its own, because the jobs of a matrix can overwrite each other's outputs.
 - **What remains:**
   - A bad dependency or commit on `main` is built and attested like any other, and so is whatever
