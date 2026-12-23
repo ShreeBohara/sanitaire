@@ -1,0 +1,231 @@
+"""Tests for the release script and installer: python3 -m unittest discover -s .github/scripts"""
+# ruff: noqa: PT009, PT027, S603, S607 - unittest, so that CI can run these with nothing installed
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from release import ROOT, TARGETS, current_version, package, problems, replace, sha256
+
+COMMIT = "c" * 40
+SIGNED = {
+    f"compare/main...{COMMIT}": {"status": "behind"},
+    f"commits/{COMMIT}/check-runs?check_name=CI%20OK": {
+        "check_runs": [
+            {"app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success"}
+        ]
+    },
+    "git/ref/tags/v0.1.0": {"object": {"type": "tag", "sha": "t"}},
+    "git/tags/t": {
+        "object": {"sha": COMMIT},
+        "verification": {"verified": True, "reason": "valid"},
+    },
+}
+
+
+def checked(tag: str | None = "v0.1.0", version: str = "0.1.0", **changes: dict) -> list[str]:
+    """What the check says when GitHub's answers are those above, except for `changes`."""
+    paths = {"main": 0, "ci": 1, "ref": 2, "signature": 3}
+    answers = dict(SIGNED)
+    for name, answer in changes.items():
+        answers[list(SIGNED)[paths[name]]] = answer
+    return problems(version, COMMIT, tag, ask=answers.__getitem__)
+
+
+class Check(unittest.TestCase):
+    def assert_refused(self, found: list[str], reason: str) -> None:
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], reason)
+
+    def test_a_signed_tag_on_main_that_passed_ci(self) -> None:
+        self.assertEqual(checked(), [])
+        self.assertEqual(checked(tag=None), [])
+        self.assertEqual(checked(main={"status": "identical"}), [])
+
+    def test_a_commit_that_is_not_on_main(self) -> None:
+        for status in ("ahead", "diverged"):
+            self.assert_refused(checked(main={"status": status}), "not on main")
+
+    def test_ci_has_to_have_passed(self) -> None:
+        def run(conclusion: str | None, app: str = "github-actions") -> dict:
+            return {"app": {"slug": app}, "status": "in_progress", "conclusion": conclusion}
+
+        for runs in ([], [run("failure")], [run(None)], [run("success"), run("failure")]):
+            self.assert_refused(checked(ci={"check_runs": runs}), "CI OK has not passed")
+        # Another app could report a check by the same name.
+        self.assert_refused(checked(ci={"check_runs": [run("success", "other")]}), "never ran")
+
+    def test_the_tag_has_to_match_and_be_signed(self) -> None:
+        self.assert_refused(checked(version="0.2.0"), "tag is v0.1.0, but Cargo.toml says 0.2.0")
+        self.assert_refused(
+            checked(ref={"object": {"type": "commit", "sha": COMMIT}}), "not a signed tag"
+        )
+        signature = {"object": {"sha": COMMIT}}
+        unsigned = {**signature, "verification": {"verified": False, "reason": "unsigned"}}
+        self.assert_refused(checked(signature=unsigned), "could not verify .* unsigned")
+        moved = {**SIGNED["git/tags/t"], "object": {"sha": "d" * 40}}
+        self.assert_refused(checked(signature=moved), "v0.1.0 is for ddd")
+
+    def test_the_placeholder_version(self) -> None:
+        self.assert_refused(checked(tag=None, version="0.0.0"), "still 0.0.0")
+
+
+class Files(unittest.TestCase):
+    """The installer runs for real here, on a program that only prints its version."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.dist = self.folder / "dist"
+        self.dist.mkdir()
+        self.version = current_version()
+        for target in TARGETS:
+            self.pack(target, f'echo "sanitaire {self.version}"')
+
+    def pack(self, target: str, script: str) -> None:
+        program = self.folder / ("sanitaire.exe" if "windows" in target else "sanitaire")
+        program.write_text(f"#!/bin/sh\n{script}\n")
+        program.chmod(0o755)
+        with tarfile.open(self.dist / f"sanitaire-{target}.tar.gz", "w:gz") as tar:
+            tar.add(program, program.name)
+
+    def install(self, system: str = "Linux x86_64", path: str = "") -> tuple[int, str]:
+        """Runs the installer as if on `system`. The program would go to self.folder/home."""
+        commands = self.folder / "commands"
+        commands.mkdir(exist_ok=True)
+        kernel, processor = system.split()
+        (commands / "uname").write_text(
+            f"#!/bin/sh\ncase $1 in -s) echo {kernel} ;; -m) echo {processor} ;; esac\n"
+        )
+        (commands / "sysctl").write_text("#!/bin/sh\nexit 1\n")
+        for command in commands.iterdir():
+            command.chmod(0o755)
+        done = subprocess.run(
+            ["sh", self.dist / "install.sh", "--from", self.dist.as_uri()],
+            # Only the system's own commands: this machine may have a sanitaire of its own.
+            env={
+                "HOME": str(self.folder / "home"),
+                "PATH": f"{path}{commands}:/usr/bin:/bin:/usr/sbin:/sbin",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return done.returncode, done.stdout + done.stderr
+
+    def installed(self) -> list[str]:
+        home = self.folder / "home"
+        return [str(file.relative_to(home)) for file in home.rglob("*") if file.is_file()]
+
+    def test_installs_the_right_archive_on_each_system(self) -> None:
+        systems = {
+            "aarch64-apple-darwin": "Darwin arm64",
+            "aarch64-unknown-linux-musl": "Linux aarch64",
+            "x86_64-pc-windows-msvc": "MINGW64_NT-10.0-26100 x86_64",
+            "x86_64-unknown-linux-musl": "Linux x86_64",
+        }
+        self.assertEqual(sorted(systems), sorted(TARGETS))
+        for target in TARGETS:
+            self.pack(target, f'echo "sanitaire {self.version}" # {target}')
+        package(self.dist, self.version)
+        for target, system in systems.items():
+            with self.subTest(system):
+                code, said = self.install(system)
+                self.assertEqual(code, 0, said)
+                name = "sanitaire.exe" if "windows" in target else "sanitaire"
+                program = self.folder / "home/.local/bin" / name
+                self.assertIn(target, program.read_text())
+
+    def test_says_when_the_shell_would_not_find_the_program(self) -> None:
+        package(self.dist, self.version)
+        self.assertIn("is not on your PATH yet", self.install()[1])
+        folder = self.folder / "home/.local/bin"
+        self.assertNotIn("PATH", self.install(path=f"{folder}:")[1])
+        other = self.folder / "other"
+        other.mkdir()
+        (folder / "sanitaire").rename(other / "sanitaire")
+        said = self.install(path=f"{other}:{folder}:")[1]
+        self.assertIn(f"Another one comes first on your PATH: {other}/sanitaire", said)
+
+    def test_refuses_a_changed_archive_and_keeps_the_old_program(self) -> None:
+        package(self.dist, self.version)
+        self.assertEqual(self.install()[0], 0)
+        self.pack("x86_64-unknown-linux-musl", "echo changed")
+        code, said = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn("not the file this installer was made for", said)
+        self.assertEqual(self.installed(), [".local/bin/sanitaire"])
+        program = self.folder / "home/.local/bin/sanitaire"
+        self.assertNotIn("changed", program.read_text())
+
+    def test_installs_nothing_that_does_not_run(self) -> None:
+        self.pack("x86_64-unknown-linux-musl", "exit 1")
+        package(self.dist, self.version)
+        code, said = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn("does not run on this system", said)
+        self.assertEqual(self.installed(), [])
+
+    def test_says_what_to_do_on_other_systems(self) -> None:
+        package(self.dist, self.version)
+        for system in ("Darwin x86_64", "Linux riscv64", "FreeBSD amd64"):
+            code, said = self.install(system)
+            self.assertEqual(code, 1)
+            self.assertIn(f"no ready-made program for {system}", said)
+            self.assertIn("cargo install", said)
+
+    def test_a_missing_file_stops_it(self) -> None:
+        package(self.dist, self.version)
+        (self.dist / "sanitaire-x86_64-unknown-linux-musl.tar.gz").unlink()
+        code, said = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn("could not download", said)
+
+    def test_the_template_alone_installs_nothing(self) -> None:
+        self.dist.joinpath("install.sh").write_text(
+            (ROOT / ".github/scripts/install.sh").read_text()
+        )
+        self.assertNotEqual(self.install()[0], 0)
+        self.assertEqual(self.installed(), [])
+
+    def test_a_release_needs_every_archive_and_nothing_else(self) -> None:
+        extra = self.dist / "notes.txt"
+        extra.write_text("")
+        with self.assertRaisesRegex(SystemExit, "Missing: nothing. Unexpected: notes.txt"):
+            package(self.dist, self.version)
+        extra.unlink()
+        gone = "sanitaire-aarch64-apple-darwin.tar.gz"
+        (self.dist / gone).unlink()
+        with self.assertRaisesRegex(SystemExit, f"Missing: {re.escape(gone)}. Unexpected: nothing"):
+            package(self.dist, self.version)
+
+    def test_the_checksums_cover_every_file(self) -> None:
+        package(self.dist, self.version)
+        listed = dict(
+            reversed(line.split("  "))
+            for line in (self.dist / "SHA256SUMS").read_text().splitlines()
+        )
+        files = {file.name: sha256(file) for file in self.dist.iterdir()}
+        del files["SHA256SUMS"]
+        self.assertEqual(listed, files)
+
+
+class Version(unittest.TestCase):
+    def test_changes_only_what_the_pattern_names(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "Cargo.toml"
+            file.write_text('version = "0.0.0"\nother = "0.0.0"\n')
+            replace(file, r'^(version = )"0\.0\.0"', "0.1.0")
+            self.assertEqual(file.read_text(), 'version = "0.1.0"\nother = "0.0.0"\n')
+            with self.assertRaisesRegex(SystemExit, "found no version to change"):
+                replace(file, r'^(version = )"0\.0\.0"', "0.1.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

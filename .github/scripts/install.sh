@@ -1,0 +1,93 @@
+#!/bin/sh
+# Installs sanitaire @VERSION@: downloads one archive, compares its SHA-256 with the one written
+# below, and puts one file in ~/.local/bin.
+#
+#   sh install.sh [--to FOLDER] [--from ADDRESS]
+#
+# This cannot prove who made this script. Check that first, with GitHub's gh:
+#
+#   gh attestation verify install.sh -R ShreeBohara/sanitaire
+#
+# In the repository this is a template: .github/scripts/release.py fills in the version and the sums.
+set -eu
+
+version='@VERSION@'
+address="https://github.com/ShreeBohara/sanitaire/releases/download/v$version"
+folder="${HOME:?}/.local/bin"
+
+sum_for() {
+    case $1 in
+    # @CHECKSUMS@
+    esac
+}
+
+stop() {
+    echo "install.sh: $*" >&2
+    exit 1
+}
+
+# Everything is in a function that the last line calls, so half a download does nothing.
+main() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --to) folder=${2:?--to needs a folder} ;;
+        --from) address=${2:?--from needs an address} ;;
+        *) stop "unknown option $1" ;;
+        esac
+        shift 2
+    done
+
+    system="$(uname -s) $(uname -m)"
+    # On an Apple silicon Mac, a terminal under Rosetta says x86_64.
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then system='Darwin arm64'; fi
+    program=sanitaire
+    case $system in
+    'Darwin arm64') target=aarch64-apple-darwin ;;
+    'Linux aarch64' | 'Linux arm64') target=aarch64-unknown-linux-musl ;;
+    'Linux x86_64') target=x86_64-unknown-linux-musl ;;
+    MINGW*' x86_64' | MSYS*' x86_64') target=x86_64-pc-windows-msvc program=sanitaire.exe ;;
+    *) stop "there is no ready-made program for $system. Build it with Rust instead:" \
+        "cargo install --locked --git https://github.com/ShreeBohara/sanitaire --tag v$version sanitaire-cli" ;;
+    esac
+
+    archive=sanitaire-$target.tar.gz
+    temporary=$(mktemp -d)
+    trap 'rm -rf "$temporary" "$folder/.new-$program"' EXIT
+    trap 'exit 1' HUP INT TERM
+    # No --retry: with it, curl 8.14.1 on macOS returns 0 even if every try failed.
+    curl -fsSL -o "$temporary/$archive" "$address/$archive" ||
+        stop "could not download $address/$archive"
+
+    if command -v sha256sum >/dev/null; then
+        sum=$(sha256sum <"$temporary/$archive")
+    elif command -v shasum >/dev/null; then
+        sum=$(shasum -a 256 <"$temporary/$archive")
+    else
+        stop "needs sha256sum or shasum to check the download"
+    fi
+    sum=${sum%% *}
+    if [ "$sum" != "$(sum_for "$target")" ]; then
+        stop "$archive is not the file this installer was made for. Its SHA-256 is $sum. Nothing was installed."
+    fi
+
+    # The old program is replaced only by one that runs here.
+    tar -xzf "$temporary/$archive" -C "$temporary" "$program"
+    mkdir -p "$folder"
+    cp "$temporary/$program" "$folder/.new-$program"
+    chmod 755 "$folder/.new-$program"
+    if [ "$("$folder/.new-$program" --version)" != "sanitaire $version" ]; then
+        stop "the program does not run on this system. Nothing was installed."
+    fi
+    mv -f "$folder/.new-$program" "$folder/$program" ||
+        stop "could not replace $folder/$program. Close what is using it, and try again."
+
+    echo "Installed sanitaire $version as $folder/$program."
+    case $(command -v sanitaire || :) in
+    "$folder/sanitaire" | "$folder/$program") ;;
+    '') echo "$folder is not on your PATH yet. Add it to use the program." ;;
+    *) echo "Another one comes first on your PATH: $(command -v sanitaire)." ;;
+    esac
+    echo "To guard Claude Code (2.1.295 or later), run: sanitaire guard install"
+}
+
+main "$@"

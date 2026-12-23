@@ -187,5 +187,30 @@ scan:
 docs:
     pnpm --filter @sanitaire/docs --fail-if-no-match run build
 
+# Write a new version everywhere it is copied, for a release (docs/releasing.md has the steps)
+release-version version:
+    python3 .github/scripts/release.py set-version '{{version}}'
+
+# Check that main may be released, then sign and push the tag that starts it. For the owner only
+release-tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git fetch --quiet origin main
+    commit="$(git rev-parse origin/main)"
+    if [ "$(git rev-parse HEAD)" != "$commit" ] || [ -n "$(git status --porcelain)" ]; then
+        echo "First check out the newest commit of main, with nothing changed."
+        exit 1
+    fi
+    tag="v$(python3 .github/scripts/release.py version)"
+    python3 .github/scripts/release.py check "$commit"
+    if [ -n "$(git ls-remote origin "refs/tags/$tag")" ]; then
+        echo "$tag is on GitHub already."
+        exit 1
+    fi
+    read -rp "Sign $tag for ${commit:0:7} and push it? That starts the release. [y/N] " answer
+    [ "$answer" = y ]
+    git tag --sign "$tag" --message "Sanitaire ${tag#v}" "$commit"
+    git push origin "refs/tags/$tag"
+
 # Everything CI runs, locally
 ci: lint test codegen-check tla tla-witnesses lint-actions scan docs
