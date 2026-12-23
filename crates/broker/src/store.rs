@@ -225,8 +225,8 @@ pub struct Revocation {
     /// holder's evidence log, if that names the credential at all. Until then it stays queued.
     #[serde(default)]
     pub logged: bool,
-    /// Who asked for it, if the holder's log has not taken the request: only the broker has it on
-    /// record then.
+    /// Who asked for it, if the holder's log has not taken the request, or only a later one: only the
+    /// broker has it on record then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<String>,
 }
@@ -381,7 +381,7 @@ impl Grant {
             .then(|| revocation.verified_ms?.checked_sub(revocation.requested_ms))?
     }
 
-    /// When its revocation was requested, if the log did not take that request.
+    /// When its revocation was requested, if the log did not take that request, or took a later one.
     pub(crate) fn asked_ms(&self) -> Option<u64> {
         let revocation = self.revocation.as_ref()?;
         revocation

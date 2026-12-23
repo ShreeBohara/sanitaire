@@ -1167,6 +1167,8 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
         // A folder on Windows takes new files even if it is marked as read-only.
         #[cfg(unix)]
         ("a person asked, and no wait can be saved", false),
+        ("a person asked after a launcher that was stopped", true),
+        ("a person who was stopped asked before the launcher", true),
         ("released", true),
         ("exposing", true),
         ("exposed", true),
@@ -1190,6 +1192,14 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
                 "given back" => ask(&id, "sanitaire-broker (withdrawn)"),
                 "a person asked" | "a person asked, and no wait can be saved" => {
                     ask(&id, "sanitaire-broker");
+                }
+                "a person asked after a launcher that was stopped" => {
+                    stopped(&fixture, &id, "sanitaire-broker (withdrawn)");
+                    ask(&id, "sanitaire-broker");
+                }
+                "a person who was stopped asked before the launcher" => {
+                    stopped(&fixture, &id, "sanitaire-broker");
+                    ask(&id, REPLACED);
                 }
                 "exposed" => {
                     fixture.read_web_with(SESSION, &NoRevoker);
@@ -1334,6 +1344,125 @@ fn a_person_can_revoke_a_credential_whose_sessions_log_cannot_take_the_request()
 
 /// The log gets a request that it could not take only once somebody asks again. The credential may
 /// have been working since the first.
+#[test]
+fn a_receipt_counts_from_the_first_request_if_whoever_made_it_was_stopped_or_waited() {
+    for case in ["stopped", "stopped, and its launcher left", "waited"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let parent = issue_to(&fixture, SESSION, "shop-push");
+        let child = derive_from(&fixture, &parent);
+        let asked = [parent.clone()];
+        let broker = broker(&fixture);
+        let five = Duration::from_secs(5);
+        if case == "waited" {
+            let held = fixture.env.store().lock(SESSION).unwrap();
+            std::thread::scope(|scope| {
+                let asking = scope.spawn(|| broker.revoke(&asked, five).unwrap());
+                while !noted(&fixture, &parent) || !noted(&fixture, &child) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+                drop(held);
+                asking.join().unwrap();
+            });
+        } else {
+            stopped(&fixture, &parent, "sanitaire-broker");
+            std::thread::sleep(Duration::from_millis(1500));
+            if case == "stopped" {
+                broker.revoke(&asked, five).unwrap();
+            } else {
+                broker.withdraw(&asked, five).unwrap();
+            }
+        }
+        assert!(broker.operator_revoked(SESSION, &asked).unwrap(), "{case}");
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 2, "{case}");
+        for one in &standing {
+            assert_eq!(one.outcome, receipt::Outcome::ProvenDead, "{case}");
+            assert!(one.window_ms >= Some(1500), "{case}: {one:?}");
+        }
+        for id in [&parent, &child] {
+            assert!(!noted(&fixture, id), "{case}: the note has done its work");
+        }
+        assert!(broker.still_open().0.is_empty(), "{case}");
+        assert_eq!(broker.store().pending().0, [], "{case}");
+    }
+}
+
+/// The log has the first request then, and it alone says when that was.
+#[test]
+fn a_later_request_changes_nothing_about_the_time() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let parent = issue_to(&fixture, SESSION, "shop-push");
+    let child = derive_from(&fixture, &parent);
+    fixture.read_web_with(SESSION, &NoRevoker);
+    let broker = broker(&fixture);
+    let held = fixture.env.store().lock(SESSION).unwrap();
+    std::thread::scope(|scope| {
+        let asked = [parent.clone()];
+        let broker = &broker;
+        let asking = scope.spawn(move || broker.revoke(&asked, Duration::from_secs(5)).unwrap());
+        while !noted(&fixture, &parent) || !noted(&fixture, &child) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        drop(held);
+        asking.join().unwrap();
+    });
+    let standing = broker.standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 2);
+    for one in &standing {
+        assert_eq!(one.asked_ms, None, "{one:?}");
+        assert!(one.window_ms >= Some(1000), "{one:?}");
+    }
+}
+
+/// Between the two requests nothing measured the time.
+#[test]
+fn a_first_request_from_before_the_clock_was_set_back_gives_no_duration() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    stopped(&fixture, &id, "sanitaire-broker");
+    let note = fixture.env.state.join("broker/asked").join(&id);
+    let ahead = json!(["sanitaire-broker", now_ms() + 60_000, 0]);
+    std::fs::write(note, ahead.to_string()).unwrap();
+    let broker = broker(&fixture);
+    broker.revoke(&[id], Duration::from_secs(5)).unwrap();
+    let standing = broker.standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    assert_eq!(standing[0].window_ms, None, "{:?}", standing[0]);
+}
+
+/// Most requests are in the log at once, and then a receipt has nothing to add.
+#[test]
+fn a_request_that_waited_for_nothing_has_one_time() {
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        let broker = broker(&fixture);
+        broker.revoke(&[id], Duration::from_secs(5)).unwrap();
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 1);
+        match standing[0].asked_ms {
+            None => Ok(()),
+            Some(_) => Err(format!("{:?}", standing[0])),
+        }
+    });
+}
+
+/// What a process leaves that asks to revoke a credential and is stopped before the log takes it.
+fn stopped(fixture: &Fixture, id: &str, who: &str) {
+    broker(fixture).note_request(SESSION, &[id], who).unwrap();
+}
+
+fn noted(fixture: &Fixture, id: &str) -> bool {
+    fixture.env.state.join("broker/asked").join(id).exists()
+}
+
 #[test]
 fn a_receipt_counts_from_the_first_request_if_the_log_took_only_a_later_one() {
     for fenced in [false, true] {

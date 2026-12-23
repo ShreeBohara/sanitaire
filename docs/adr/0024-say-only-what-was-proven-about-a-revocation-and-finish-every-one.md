@@ -160,9 +160,12 @@ against that rule, we found places where it does not hold:
   `session.json` is gone, nothing can be repaired, so that is no error. Anything else is one.
 - **A request is on the broker's record before it waits for the session's log.** Another process may
   hold the session's lock for longer than Claude Code lets a launcher live. The note is a file of
-  its own, so it waits for no lock. Once the log has the request, the note is removed. If the
-  process is killed between the notes for a credential and for what is derived from it, the broker
-  adds the rest.
+  its own, so it waits for no lock. Once the log has the request, the note is removed, unless it is
+  older than the log's request by a tenth of a second or more. Then whoever made it had to wait, or
+  was stopped, and the broker keeps its time as that of the first request. If the process is killed
+  between the notes for a credential and for what is derived from it, the broker adds the rest. The
+  price: if a hook or `broker verify` finishes a request that was cut off, the log does not show it,
+  and no receipt is written, though the log could have taken it.
 - **An all-clear needs a log that shows the issue.** The broker knows what it issued. If a session's
   log does not show that the gate allowed one of its credentials, the log was lost or cut back, and a
   request may have gone with it. The credential's name elsewhere in the log, such as a subagent's, does

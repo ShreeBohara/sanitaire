@@ -226,12 +226,13 @@ outside the session's lock, within the configured budget:
    what was revoked and how long it took. A revocation leaves the queue only once the probe that
    proved it is in the log, so a failed write is retried rather than lost.
    The **zombie window** is the time from the first request to the probe that saw the credential
-   dead. If the log could not take that request, its time comes from the broker's own record, and
-   the receipt says so. If the machine's clock was set back in between, or that time cannot be
-   right, the notice and the receipt say that the window cannot be measured. A smaller correction,
-   by less than the time that passed, only makes the window look shorter, and nothing shows it. As
-   soon as one probe sees the credential live, the notice and `status` say it is still working.
-   After twelve such probes they add the advice to rotate whatever minted it.
+   dead. If the log did not take that request, or took one only later, the time comes from the
+   broker's own record, and the receipt says so. So it is if `broker revoke` was stopped while it
+   waited, and somebody asked again. If the machine's clock was set back in between, or that time
+   cannot be right, the notice and the receipt say that the window cannot be measured. A smaller
+   correction, by less than the time that passed, only makes the window look shorter, and nothing
+   shows it. As soon as one probe sees the credential live, the notice and `status` say it is still
+   working. After twelve such probes they add the advice to rotate whatever minted it.
 
 Every revocation ends in one of these ways, and only the first is proof:
 
@@ -267,7 +268,8 @@ later call finds it even if the launcher is killed.
 
 A fence asks for every high-sensitivity credential of the agent that the session's log names. If the
 log is lost, the session's next hook call while it is exposed, or `broker verify`, asks for what the
-broker issued to the session as well.
+broker issued to the session as well. If the broker's list of that (`broker/issued/`) was cut short
+too, nobody asks, but `broker verify` names each credential that is missing there and exits 1.
 
 If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
 What was requested before that is still revoked and probed. `broker revoke` still works too, also on
@@ -276,6 +278,11 @@ in that record, which `broker status` shows, and `broker verify` goes by that. I
 `broker verify` adds the outcome of every request the log has. If the log cannot take a request for
 another reason, such as a damaged file, the credential is revoked all the same. The command then says
 so and exits 1.
+
+If `broker revoke` is stopped before the log has its request, a later hook or `broker verify` carries
+the request out. The log is not told of it then, and no receipt is written, though the log is whole.
+The outcome is in the broker's own record. If somebody asks again before that, the log gets the
+request, and there is a receipt.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock

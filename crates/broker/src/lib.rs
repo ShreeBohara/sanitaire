@@ -78,6 +78,9 @@ const REPLACED: &str = "sanitaire-broker (replaced)";
 /// What the log calls a revocation an operator asked for.
 const OPERATOR: &str = "sanitaire-broker";
 
+/// Two requests closer than this were made at the same time: a receipt shows tenths of a second.
+const SAME_TIME_MS: u64 = 100;
+
 /// What the log calls one that whoever was issued the credential asked for, as the launcher does for
 /// a fenced session's server.
 const WITHDRAWN: &str = "sanitaire-broker (withdrawn)";
@@ -970,12 +973,9 @@ impl Broker {
                 // The log may keep this process waiting for longer than it lives.
                 let ids: Vec<&str> = recorded.iter().map(|grant| grant.id.as_str()).collect();
                 let noted = self.note_request(session, &ids, backend);
-                let logged = ledger.revoke_credentials(&nodes, backend).map(|requested| {
-                    for node in requested.iter().chain(&nodes) {
-                        self.store
-                            .forget_request(node.rsplit('/').next().unwrap_or(node));
-                    }
-                });
+                let logged = ledger
+                    .revoke_credentials(&nodes, backend)
+                    .map(|requested| self.forget_logged(&ledger, &requested));
                 requests.push(logged.or_else(|error| {
                     noted.map_err(|record| {
                         format!("{error}; and the broker could not record the request: {record}")
@@ -1056,6 +1056,39 @@ impl Broker {
             Ok(())
         } else {
             Err(errors.join("; "))
+        }
+    }
+
+    /// Removes the notes about a session's credentials that add nothing to its log, which has just
+    /// taken the requests for the nodes `new`. One from clearly before the log's request stays: it is
+    /// the first, by a process that was stopped or had to wait. It goes when the grant is next saved.
+    fn forget_logged(&self, ledger: &dyn Ledger, new: &[String]) {
+        let now = now_ms();
+        let mut logged: Option<BTreeMap<String, u64>> = None;
+        for id in self.store.issued(ledger.id()) {
+            let Ok(Some(grant)) = self.store.grant(&id) else {
+                continue;
+            };
+            let Some(first) = grant.asked_ms() else {
+                continue;
+            };
+            let same = if new.contains(&grant.node) {
+                // One from later than now is from before the clock was set back.
+                now.checked_sub(first).is_some_and(|ms| ms < SAME_TIME_MS)
+            } else {
+                let logged = logged.get_or_insert_with(|| {
+                    let revoked = receipt::revocations(&ledger.entries().unwrap_or_default());
+                    let times = revoked.into_iter();
+                    times
+                        .map(|one| (one.credential, one.requested_ms))
+                        .collect()
+                });
+                let at = logged.get(&grant.node);
+                at.is_some_and(|at| at.saturating_sub(first) < SAME_TIME_MS)
+            };
+            if same {
+                self.store.forget_request(&id);
+            }
         }
     }
 
@@ -1174,17 +1207,24 @@ impl Broker {
     fn asked_and_due(&self, ledger: &dyn Ledger) -> Result<bool, String> {
         let entries = ledger.entries()?;
         let own = |backend: &str| matches!(backend, REPLACED | WITHDRAWN);
-        let given_up: BTreeSet<&str> = entries
+        let logged: BTreeMap<&str, &str> = entries
             .iter()
             .filter_map(|entry| match &entry.event.body {
                 EventBody::RevocationRequested {
                     credential,
                     backend,
                     ..
-                } if own(backend) => Some(credential.0.as_str()),
+                } => Some((credential.0.as_str(), backend.as_str())),
                 _ => None,
             })
             .collect();
+        // The log and the broker's record may name two who asked, one after the other.
+        let given_up = |grant: &Grant| {
+            let noted = grant.revocation.as_ref();
+            let noted = noted.and_then(|revocation| revocation.asked_by.as_deref());
+            let logged = logged.get(grant.node.as_str()).copied();
+            (logged.is_some() || noted.is_some()) && logged.into_iter().chain(noted).all(own)
+        };
         let open: BTreeSet<String> = receipt::revocations(&entries)
             .into_iter()
             .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
@@ -1197,12 +1237,8 @@ impl Broker {
             .0
             .iter()
             .any(|grant| match &grant.revocation {
-                None => open.contains(&grant.node) && !given_up.contains(grant.node.as_str()),
-                Some(revocation) => {
-                    !revocation.asked_by.as_deref().is_some_and(own)
-                        && !given_up.contains(grant.node.as_str())
-                        && grant.next_due(now).is_some_and(|due| due <= now)
-                }
+                None => open.contains(&grant.node) && !given_up(grant),
+                Some(_) => !given_up(grant) && grant.next_due(now).is_some_and(|due| due <= now),
             }))
     }
 
