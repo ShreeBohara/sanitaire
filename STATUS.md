@@ -90,8 +90,7 @@ A suggested order; decide again with fresh information.
   one-command install.
 
 These need the owner:
-- Allow GitHub Actions to create pull requests (Settings → Actions → General), or release-please
-  keeps failing.
+- Follow `docs/releasing.md` for the first release: a few settings, the version, the tag, the draft.
 - Reserve the package names on PyPI, npm and crates.io, and set up trusted publishing.
 - A Cloudflare account for the docs site.
 - An API key and a budget for real-model AgentDojo runs.
