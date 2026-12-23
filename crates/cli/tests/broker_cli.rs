@@ -315,6 +315,26 @@ fn doctor_checks_each_backend_and_agents_cannot_issue() {
 }
 
 /// Runs `sanitaire` with `args`, and returns whether it exited 0 and what it printed.
+/// It prints what each server answers, whether that is good or bad.
+#[test]
+fn doctor_escapes_what_a_server_says() {
+    let hostile = "\u{1b}[2J\u{1b}[1;1Hok\u{202e}";
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().intercepted =
+        Some((200, json!({ "account": { "login": hostile } })));
+    fixture.bao.state.lock().unwrap().intercepted = Some((502, json!({ "errors": [hostile] })));
+    let (success, output) = run(&fixture, &["broker", "doctor"]);
+    assert!(!success, "{output}");
+    for line in ["  ok    github: ", "  FAIL  bao: "] {
+        let line = output.lines().find(|found| found.starts_with(line));
+        assert!(
+            line.is_some_and(|line| line.contains("\\u{1b}[2J")),
+            "{output:?}"
+        );
+    }
+    assert!(!acts_on_a_terminal(&output), "{output:?}");
+}
+
 fn run(fixture: &Fixture, args: &[&str]) -> (bool, String) {
     let output = command(fixture, args).output().unwrap();
     (output.status.success(), text(&output))

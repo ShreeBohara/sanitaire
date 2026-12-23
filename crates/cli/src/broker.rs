@@ -650,7 +650,7 @@ fn print_verification(bundle: &receipt::Bundle, verification: &receipt::Verifica
 
 fn doctor(env: &Env) -> Result<()> {
     let broker = open(env)?;
-    println!(
+    say!(
         "{}: {} backend(s), {} credential(s)",
         env.state.join(CONFIG_FILE).display(),
         broker.config().backends.len(),
@@ -659,10 +659,10 @@ fn doctor(env: &Env) -> Result<()> {
     let mut failed = false;
     for (name, result) in broker.check_backends() {
         match result {
-            Ok(found) => println!("  ok    {name}: {found}"),
+            Ok(found) => say!("  ok    {name}: {found}"),
             Err(problem) => {
                 failed = true;
-                println!("  FAIL  {name}: {problem}");
+                say!("  FAIL  {name}: {problem}");
             }
         }
     }
@@ -672,7 +672,7 @@ fn doctor(env: &Env) -> Result<()> {
         say!("  FAIL  cannot read {file}");
     }
     if !pending.is_empty() {
-        println!(
+        say!(
             "  {} session(s) have revocations not verified yet: run `sanitaire broker verify`",
             pending.len()
         );
