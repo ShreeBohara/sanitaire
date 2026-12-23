@@ -3,9 +3,8 @@
 release.py version              prints the version in Cargo.toml
 release.py set-version 0.1.0    changes every copy of it (`just release-version`)
 release.py check COMMIT [TAG]   says why they may not be released, if they may not
-release.py package FOLDER [SUMS]
-                                adds the installer and the checksums to the archives in FOLDER,
-                                if they have the SUMS that release.yml's build jobs put out
+release.py package FOLDER JOBS  adds the installer and the checksums to the archives in FOLDER, if
+                                each has the checksum that its build job put out
 
 release.yml and the justfile run this. docs/releasing.md has the steps; test_release.py tests it.
 """
@@ -134,8 +133,9 @@ def main(arguments: list[str]) -> int:
             for problem in found:
                 print(f"Not ready: {problem}", file=sys.stderr)
             return 1 if found else 0
-        case ["package", folder, *rest] if len(rest) <= 1:
-            package(Path(folder), current_version(), json.loads(rest[0]) if rest else None)
+        case ["package", folder, jobs]:
+            built = {name: job["outputs"].get("sha256") for name, job in json.loads(jobs).items()}
+            package(Path(folder), current_version(), built)
         case _:
             sys.exit(__doc__)
     return 0

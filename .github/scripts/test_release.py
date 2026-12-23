@@ -267,18 +267,20 @@ class Files(unittest.TestCase):
         package(self.dist, self.version, built)
 
     def test_later_jobs_refuse_other_files(self) -> None:
-        """Runs the step of release.yml that guards trying, signing and drafting, word for word."""
+        """Runs the step of release.yml that comes before trying, signing and drafting."""
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        step = r"- name: Refuse files that are not the packaged ones\n(?: {8}.*\n)*? {8}run: \|\n"
-        scripts = re.findall(rf"{step}((?: {{10}}.*\n)+)", workflow)
-        self.assertEqual([len(scripts), len(set(scripts))], [3, 1])
-        for act in ("sh dist/install.sh", "uses: actions/attest@", "gh release create"):
-            job = workflow[: workflow.index(act)].rsplit("\n    steps:\n", 1)[1]
-            self.assertIn("- name: Refuse files that are not the packaged ones", job, act)
+        for job in ("try", "attest", "draft"):
+            steps = re.search(
+                rf"^  {job}:\n(?:(?:    .*)?\n)*?    steps:\n((?: {{6}}.*\n)+)", workflow, re.M
+            )
+            names = re.findall(r"^      - (?:&|\*|name: )(.*)$", steps[1], re.M)
+            self.assertEqual(names[:2], ["get-files", "refuse-other-files"], job)
+        step = r"- &refuse-other-files\n(?: {8}.*\n)*? {8}run: \|\n((?: {10}.*\n)+)"
+        [script] = re.findall(step, workflow)
 
         def refuses(packaged: str) -> bool:
             done = subprocess.run(
-                ["bash", "-eo", "pipefail", "-c", textwrap.dedent(scripts[0])],
+                ["bash", "-eo", "pipefail", "-c", textwrap.dedent(script)],
                 cwd=self.folder,
                 env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "PACKAGED": packaged},
                 capture_output=True,

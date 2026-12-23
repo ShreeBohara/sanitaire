@@ -25,36 +25,27 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The C runtime goes into the program, so that it needs nothing installed. macOS ignores this.
+  RUSTFLAGS: -C target-feature=+crt-static
 
+# Our code runs in the build jobs and in `try`, and while a run lasts, any of its jobs can replace an
+# artifact. But no job can change another job's outputs. So the checksums travel as outputs, and
+# whoever takes files from an artifact compares them first. A matrix would undo that for the build
+# jobs, because its jobs share their outputs.
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+  # Each build job is named after its target, which its steps know as GITHUB_JOB.
+  aarch64-apple-darwin:
+    name: Build aarch64-apple-darwin
+    runs-on: macos-latest
     timeout-minutes: 60
-    permissions:
+    permissions: &read-only
       contents: read # check out the repository
-    outputs: # the checksum of each archive. The jobs of a matrix share these, so each has its own
-      aarch64-apple-darwin: ${{ steps.pack.outputs.aarch64-apple-darwin }}
-      aarch64-unknown-linux-musl: ${{ steps.pack.outputs.aarch64-unknown-linux-musl }}
-      x86_64-pc-windows-msvc: ${{ steps.pack.outputs.x86_64-pc-windows-msvc }}
-      x86_64-unknown-linux-musl: ${{ steps.pack.outputs.x86_64-unknown-linux-musl }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: macos-latest, target: aarch64-apple-darwin, program: sanitaire }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, program: sanitaire }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, program: sanitaire.exe }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, program: sanitaire }
-    env:
-      TARGET: ${{ matrix.target }}
-      PROGRAM: ${{ matrix.program }}
-      # The C runtime goes into the program, so that it needs nothing installed. macOS ignores this.
-      RUSTFLAGS: -C target-feature=+crt-static
-    defaults:
+    outputs: &checksum
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    defaults: &bash
       run:
         shell: bash
-    steps:
+    steps: &build
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,7 +53,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: |
           rustup toolchain install
-          rustup target add "${TARGET}"
+          rustup target add "${GITHUB_JOB}"
       - name: Install a C compiler for static programs
         if: runner.os == 'Linux'
         run: |
@@ -72,29 +63,63 @@ jobs:
       - name: Test
         run: |
           cargo test --locked --workspace --exclude sanitaire-py --exclude sanitaire-node \
-            --target "${TARGET}" --no-fail-fast
+            --target "${GITHUB_JOB}" --no-fail-fast
       - name: Build
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked -p sanitaire-cli --bins --target "${TARGET}"
+        run: cargo build --release --locked -p sanitaire-cli --bins --target "${GITHUB_JOB}"
       - name: Pack
         id: pack
         run: |
-          tar -czf "sanitaire-${TARGET}.tar.gz" LICENSE -C "target/${TARGET}/release" "${PROGRAM}"
-          tar -tzvf "sanitaire-${TARGET}.tar.gz"
-          sum="$(shasum -a 256 "sanitaire-${TARGET}.tar.gz")"
-          echo "${TARGET}=${sum%% *}" >> "${GITHUB_OUTPUT}"
+          archive="sanitaire-${GITHUB_JOB}.tar.gz"
+          program=sanitaire
+          if [ "${RUNNER_OS}" = Windows ]; then program=sanitaire.exe; fi
+          tar -czf "${archive}" LICENSE -C "target/${GITHUB_JOB}/release" "${program}"
+          tar -tzvf "${archive}"
+          sum="$(sha256sum "${archive}")"
+          echo "sha256=${sum%% *}" >> "${GITHUB_OUTPUT}"
       - name: Hand over the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: archive-${{ matrix.target }}
-          path: sanitaire-${{ matrix.target }}.tar.gz
+          name: archive-${{ github.job }}
+          path: sanitaire-${{ github.job }}.tar.gz
           if-no-files-found: error
           compression-level: 0
 
+  aarch64-unknown-linux-musl:
+    name: Build aarch64-unknown-linux-musl
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions: *read-only
+    outputs: *checksum
+    defaults: *bash
+    steps: *build
+
+  x86_64-pc-windows-msvc:
+    name: Build x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions: *read-only
+    outputs: *checksum
+    defaults: *bash
+    steps: *build
+
+  x86_64-unknown-linux-musl:
+    name: Build x86_64-unknown-linux-musl
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions: *read-only
+    outputs: *checksum
+    defaults: *bash
+    steps: *build
+
   package:
     name: Add the checksums and the installer
-    needs: build
+    needs:
+      - aarch64-apple-darwin
+      - aarch64-unknown-linux-musl
+      - x86_64-pc-windows-msvc
+      - x86_64-unknown-linux-musl
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -122,18 +147,15 @@ jobs:
           pattern: archive-*
           merge-multiple: true
           path: dist
-      # Our programs run in the jobs before and after this one, and while a run lasts, any of its jobs
-      # can replace an artifact. No job can change what another one put out. So the checksums travel
-      # that way, and every later job compares its files with them.
       - name: Write the checksums and the installer
         id: files
         env:
-          BUILT: ${{ toJSON(needs.build.outputs) }}
+          BUILT: ${{ toJSON(needs) }}
           LC_ALL: C
         run: |
           python3 .github/scripts/release.py package dist "${BUILT}"
           ls -l dist
-          { echo 'files<<END'; (cd dist && shasum -a 256 -- *); echo END; } >> "${GITHUB_OUTPUT}"
+          { echo 'files<<END'; (cd dist && sha256sum -- *); echo END; } >> "${GITHUB_OUTPUT}"
           cat dist/SHA256SUMS
       - name: Keep the files of the release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -157,19 +179,21 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Get the files of the release
+      - &get-files
+        name: Get the files of the release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           path: dist
-      - name: Refuse files that are not the packaged ones
+      - &refuse-other-files
+        name: Refuse files that are not the packaged ones
         env:
           PACKAGED: ${{ needs.package.outputs.files }}
           LC_ALL: C # sorts the names as `package` does
         shell: bash
         run: |
           shopt -s dotglob
-          found="$(cd dist && shasum -a 256 -- *)"
+          found="$(cd dist && sha256sum -- *)"
           diff <(echo "${PACKAGED}") <(echo "${found}")
       # Only the address differs from what people run. On Windows, curl needs the path `pwd -W` gives.
       - name: Install it
@@ -198,20 +222,8 @@ jobs:
       id-token: write # get a signing certificate that names this workflow and tag
       attestations: write # store the attestation with the repository
     steps:
-      - name: Get the files of the release
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release
-          path: dist
-      - name: Refuse files that are not the packaged ones
-        env:
-          PACKAGED: ${{ needs.package.outputs.files }}
-          LC_ALL: C # sorts the names as `package` does
-        shell: bash
-        run: |
-          shopt -s dotglob
-          found="$(cd dist && shasum -a 256 -- *)"
-          diff <(echo "${PACKAGED}") <(echo "${found}")
+      - *get-files
+      - *refuse-other-files
       - name: Say where they were built, and sign it
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -225,20 +237,8 @@ jobs:
     permissions:
       contents: write # create the draft, which only people who can write here see
     steps:
-      - name: Get the files of the release
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release
-          path: dist
-      - name: Refuse files that are not the packaged ones
-        env:
-          PACKAGED: ${{ needs.package.outputs.files }}
-          LC_ALL: C # sorts the names as `package` does
-        shell: bash
-        run: |
-          shopt -s dotglob
-          found="$(cd dist && shasum -a 256 -- *)"
-          diff <(echo "${PACKAGED}") <(echo "${found}")
+      - *get-files
+      - *refuse-other-files
       - name: Create the draft
         env:
           GH_REPO: ${{ github.repository }}
