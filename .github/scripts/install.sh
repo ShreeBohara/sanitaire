@@ -2,7 +2,7 @@
 # Installs sanitaire @VERSION@: downloads one archive, compares its SHA-256 with the one written
 # below, and puts one file in ~/.local/bin.
 #
-#   sh install.sh [--to FOLDER] [--from ADDRESS]
+#   sh install.sh [--to FOLDER] [--from ADDRESS] [--version VERSION]
 #
 # It cannot vouch for itself. Before you run it, check who built it, as this page shows:
 # https://github.com/ShreeBohara/sanitaire/blob/main/docs/install.md
@@ -13,6 +13,7 @@ set -eu
 version='@VERSION@'
 address="https://github.com/ShreeBohara/sanitaire/releases/download/v$version"
 folder="${HOME:?}/.local/bin"
+wanted=
 
 sum_for() {
     case $1 in
@@ -25,12 +26,21 @@ stop() {
     exit 1
 }
 
+# A number that grows with the version. 0.2.0-rc.1 comes before 0.2.0.
+rank() (
+    IFS=.-
+    # shellcheck disable=SC2086 # Split at the dots and the dash.
+    set -- $1
+    echo $(( (($1 * 10000 + $2) * 10000 + $3) * 10000 + ${5:-9999} ))
+)
+
 # Everything is in a function that the last line calls, so half a download does nothing.
 main() {
     while [ $# -gt 0 ]; do
         case $1 in
         --to) folder=${2:?--to needs a folder} ;;
         --from) address=${2:?--from needs an address} ;;
+        --version) wanted=${2:?--version needs a version} ;;
         *) stop "unknown option $1" ;;
         esac
         shift 2
@@ -48,6 +58,16 @@ main() {
     *) stop "there is no ready-made program for $system. Build it with Rust instead:" \
         "cargo install --locked --git https://github.com/ShreeBohara/sanitaire --tag v$version sanitaire-cli" ;;
     esac
+
+    # An older installer is signed too, so it must not quietly take a newer program's place.
+    case $wanted in '' | "$version") ;; *) stop "this one installs $version, not $wanted" ;; esac
+    installed=$("$folder/$program" --version 2>/dev/null || :)
+    installed=${installed#sanitaire }
+    if [ -z "$wanted" ] && echo "$installed" | grep -Eqx '[0-9]+(\.[0-9]+){2}(-rc\.[0-9]+)?' &&
+        [ "$(rank "$installed")" -gt "$(rank "$version")" ]; then
+        stop "$installed is installed, and $version is older. Nothing was changed." \
+            "If you want the older one, add: --version $version"
+    fi
 
     archive=sanitaire-$target.tar.gz
     temporary=$(mktemp -d)

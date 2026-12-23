@@ -90,6 +90,16 @@ class Files(unittest.TestCase):
         for target in TARGETS:
             self.pack(target, f'echo "sanitaire {self.version}"')
 
+    def release(self, version: str) -> None:
+        """Makes `version` the release that `install` gets."""
+        self.dist = self.folder / version
+        self.dist.mkdir(exist_ok=True)
+        for file in self.dist.iterdir():
+            file.unlink()
+        for target in TARGETS:
+            self.pack(target, f'echo "sanitaire {version}"')
+        package(self.dist, version)
+
     def pack(self, target: str, script: str) -> None:
         program = self.folder / ("sanitaire.exe" if "windows" in target else "sanitaire")
         program.write_text(f"#!/bin/sh\n{script}\n")
@@ -168,6 +178,44 @@ class Files(unittest.TestCase):
         self.assertEqual(self.installed(), [".local/bin/sanitaire"])
         program = self.folder / "home/.local/bin/sanitaire"
         self.assertNotIn("changed", program.read_text())
+
+    def test_replaces_a_newer_version_only_if_told_which(self) -> None:
+        program = self.folder / "home/.local/bin/sanitaire"
+        for newer, older in (
+            ("0.2.0", "0.1.9"),
+            ("0.10.0", "0.9.0"),
+            ("1.0.0", "0.10.10"),
+            ("0.1.0", "0.1.0-rc.2"),
+            ("0.1.0-rc.10", "0.1.0-rc.9"),
+        ):
+            with self.subTest(newer=newer, older=older):
+                self.release(newer)
+                self.assertEqual(self.install(version=newer)[0], 0)
+                self.release(older)
+                code, said = self.install()
+                self.assertEqual(code, 1)
+                self.assertIn(f"{newer} is installed, and {older} is older", said)
+                self.assertIn(f'"sanitaire {newer}"', program.read_text())
+                code, said = self.install(version=newer)
+                self.assertEqual(code, 1)
+                self.assertIn(f"this one installs {older}, not {newer}", said)
+                self.assertEqual(self.install(version=older)[0], 0)
+                self.assertIn(f'"sanitaire {older}"', program.read_text())
+                # The same version again, then the newer one: neither needs a word.
+                self.assertEqual(self.install()[0], 0)
+                self.release(newer)
+                self.assertEqual(self.install()[0], 0)
+
+    def test_replaces_a_program_that_names_no_version(self) -> None:
+        program = self.folder / "home/.local/bin/sanitaire"
+        for script in ("exit 1", "echo sanitaire", "echo 'sanitaire 9.9.9 or so'"):
+            with self.subTest(script):
+                program.parent.mkdir(parents=True, exist_ok=True)
+                program.write_text(f"#!/bin/sh\n{script}\n")
+                program.chmod(0o755)
+                self.release("0.1.0")
+                self.assertEqual(self.install()[0], 0)
+                self.assertIn('"sanitaire 0.1.0"', program.read_text())
 
     def test_installs_nothing_that_does_not_run(self) -> None:
         self.pack("x86_64-unknown-linux-musl", "exit 1")
