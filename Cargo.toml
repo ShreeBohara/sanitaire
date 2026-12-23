@@ -41,3 +41,9 @@ todo = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The kernel's tests check many signatures, which is slow in an unoptimized build. With this library
+# optimized they take 9 seconds instead of 45 on GitHub's Linux machines, and a first build takes no
+# longer. Optimizing `biscuit-auth`, `ed25519-dalek` and `sha2` as well brought nothing more.
+[profile.dev.package.curve25519-dalek]
+opt-level = 2

@@ -22,6 +22,9 @@ In the repository's **Settings** on GitHub:
 3. **Protect `main`.** **New branch ruleset**, active, for the default branch, with **Restrict
    deletions** and **Block force pushes**. Require the status check `CI OK` too if you merge with
    GitHub's button. It would refuse a merge made on your computer, which CI has not seen yet.
+4. **Hear about known holes in libraries.** Advanced Security → enable **Dependabot alerts** and
+   **Dependabot security updates**. Without them, Dependabot only looks for new versions once a
+   month.
 
 ## For each release
 
@@ -30,7 +33,7 @@ In the repository's **Settings** on GitHub:
    let the README send people to [Install](install.md) instead of building from source.
 2. **Open a pull request.** Besides CI it runs **Release**, which builds the files and tries them on
    every system, but signs nothing. Merge it when both pass.
-3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run only the Rust
+3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run at most the Rust
    tests on a Mac. The Python and TypeScript tests run on one only here. Allow an hour or more, and
    merge nothing else until the tag is pushed: a newer push to `main` ends this run. GitHub often
    has no Mac free. From 19 to 22 December 2026 it gave up on nearly half of the Mac jobs, after 15
