@@ -36,21 +36,27 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   - **macOS** is not notarized, which needs a paid Apple account. **Windows** is not signed.
 - **Install.** GitHub's `gh`, logged in, checks that this repository's release workflow built the
   installer from a version tag. The installer holds the SHA-256 of every archive, so that one check
-  covers them all.
+  covers them all. A new folder keeps the user's own files out of it.
 
   ```sh
-  gh release download -R ShreeBohara/sanitaire -p install.sh --clobber &&
+  (folder=$(mktemp -d) && cd "$folder" &&
+    gh release download -R ShreeBohara/sanitaire -p install.sh &&
     gh attestation verify install.sh -R ShreeBohara/sanitaire --cert-identity-regex \
-      '^https://github.com/ShreeBohara/sanitaire/.github/workflows/release.yml@refs/tags/v[0-9.]+$' &&
-    sh install.sh
+      '^https://github\.com/ShreeBohara/sanitaire/\.github/workflows/release\.yml@refs/tags/v[0-9.]+$' &&
+    sh install.sh)
   ```
 
   It puts one file in `~/.local/bin` and names the next step, `sanitaire guard install`. On
   Windows it runs in Git Bash. An older installer passes the same check, so it stops if it finds a
   newer version, unless the user names the older one.
-- **Install without a logged-in `gh`.** People download an archive and compare its SHA-256 by hand.
-  That proves less, and `docs/install.md` says so: the file is the one on the release page, whoever
-  built it.
+- **`gh` has to be 2.93.0 or later.** The check came with 2.49.0, and before 2.93.0 it sent the
+  user's GitHub token to a server that should not get it.
+- **Install without a logged-in `gh`.** People download the installer and `SHA256SUMS`, and compare
+  them. That proves less, and `docs/install.md` says so: the installer is the one on the release
+  page, whoever built it.
+- **Update.** Claude Code may start the guard at any moment. So the installer makes the new program
+  ready next to the old one, and one rename replaces it. Windows cannot do that while the program is
+  in use, so people end their sessions there first.
 - **Claude Code.** The guard needs 2.1.295 or later. Older versions let a call through when the
   guard's hook fails or times out.
 - **Dry run.** A pull request that touches the release files runs every job up to `try`, and keeps
