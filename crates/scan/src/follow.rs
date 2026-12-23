@@ -1924,14 +1924,24 @@ fn runs_what_it_stores(line: &str, later: &str) -> bool {
         return false;
     };
     let joined = later.replace("\\\n", " ");
-    let mut uses = joined
-        .lines()
-        .filter(|line| variables(line).any(|used| used == name.as_str()));
-    uses.any(|line| {
-        line.trim_start().trim_start_matches('"').starts_with('$')
-            || only_text(line, false)
-                .is_none_or(|files| !files.is_empty() && may_run(&files, &joined))
-    })
+    let mut files = Vec::new();
+    for line in joined.lines() {
+        if !variables(line).any(|used| used == name.as_str()) {
+            continue;
+        }
+        let first = line.split_whitespace().next().unwrap_or_default();
+        let copies = ["export", "declare", "local", "readonly", "typeset"].contains(&first);
+        match only_text(line, false) {
+            Some(written) if !copies && !first.trim_start_matches('"').starts_with('$') => {
+                files.extend(written);
+            }
+            _ => return true,
+        }
+    }
+    // Each file is looked for in all of the text, so a hostile script gets no more.
+    files.sort_unstable();
+    files.dedup();
+    files.len() > 8 || (!files.is_empty() && may_run(&files, &joined))
 }
 
 /// The lines of a here-document up to `end`, and what comes after it.

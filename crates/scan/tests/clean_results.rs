@@ -1604,6 +1604,7 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
         "read -r -d '' X <<'END'\nclaude -p hi\nEND\nssh build@example.com \"$X\"",
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\necho \"$X\" > go.sh\nbash go.sh",
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nY=$X\nbash -c \"$Y\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nexport Y=\"$X\"\nbash -c \"$Y\"",
         // Without quotes the shell itself runs it.
         "cat > reply.md <<END\nRun `claude -p fix`.\nEND",
     ]
