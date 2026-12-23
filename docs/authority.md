@@ -317,7 +317,8 @@ The launcher starts the real server as its child and relays MCP between them:
   Claude Code moves on to a new session after `/clear`, the next call does three things. It revokes
   what the server still holds, issues credentials for the session now running, and restarts the
   server with them, replaying the MCP handshake. A credential an operator revoked while the session
-  stayed clean is not reissued.
+  stayed clean is not reissued. If that happens while it is being replaced, its replacement is
+  revoked too.
 - **It renews credentials before they expire.** Renewing is issuing: the session's gate is asked
   again, and the server is restarted with the new credential. This happens when a call arrives with
   less than five minutes left, or a quarter of the credential's life, and no other call is running.

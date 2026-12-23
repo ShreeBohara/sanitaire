@@ -73,6 +73,13 @@ const LEAST_TIME: Duration = Duration::from_millis(50);
 /// housekeeping, not an incident.
 const REPLACED: &str = "sanitaire-broker (replaced)";
 
+/// What the log calls a revocation an operator asked for.
+const OPERATOR: &str = "sanitaire-broker";
+
+/// What the log calls one that whoever was issued the credential asked for, as the launcher does for
+/// a fenced session's server.
+const WITHDRAWN: &str = "sanitaire-broker (withdrawn)";
+
 /// What a user can do about a grant's file that cannot be read.
 pub const UNREADABLE_HELP: &str = "Such a file may belong to any session, and its credential may still work. Restore the file if you can. If not, revoke its credential at the issuer, or wait until it has expired, and then delete the file";
 
@@ -793,7 +800,36 @@ impl Broker {
     /// # Errors
     /// Fails if none of the grants can be looked up.
     pub fn revoke(&self, ids: &[String], budget: Duration) -> Result<Vec<CascadeReport>, String> {
-        self.revoke_as(ids, "sanitaire-broker", budget)
+        self.revoke_as(ids, OPERATOR, budget)
+    }
+
+    /// [`Broker::revoke`] by whoever was issued the credentials. Unlike an operator's request, it does
+    /// not keep the session from getting fresh ones.
+    ///
+    /// # Errors
+    /// As [`Broker::revoke`].
+    pub fn withdraw(&self, ids: &[String], budget: Duration) -> Result<Vec<CascadeReport>, String> {
+        self.revoke_as(ids, WITHDRAWN, budget)
+    }
+
+    /// Whether it was an operator who first asked to revoke one of `ids`, by the log of `session`.
+    /// Their records say it only later: whoever asks may have to wait for the broker's lock.
+    ///
+    /// # Errors
+    /// Fails if the log cannot be read.
+    pub fn operator_revoked(&self, session: &str, ids: &[String]) -> Result<bool, String> {
+        let entries = GuardSession::new(&self.env, session).entries()?;
+        Ok(entries.iter().any(|entry| match &entry.event.body {
+            EventBody::RevocationRequested {
+                credential,
+                backend,
+                cause: None,
+                ..
+            } if backend == OPERATOR => ids
+                .iter()
+                .any(|id| credential.0.rsplit('/').next() == Some(id.as_str())),
+            _ => false,
+        }))
     }
 
     /// [`Broker::revoke`] for credentials their holder has replaced with fresh ones: housekeeping,
