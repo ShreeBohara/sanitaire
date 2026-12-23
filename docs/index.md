@@ -8,7 +8,8 @@ description: Security for AI coding agents. Once an agent has read untrusted con
 Sanitaire is an open-source security tool for AI coding agents. It keeps track of what each agent has
 read. Once an agent has read untrusted content, Sanitaire withholds credentials and risky actions from
 it, and revokes the sensitive credentials it had issued to it. Then it checks whether each revoked
-credential still works, and a signed receipt says which ones are proven dead and which are not.
+credential still works. Once every revocation has ended, a signed receipt says which ones are proven
+dead and which are not.
 
 Containment across many agents, and recovery, are planned but not built yet.
 

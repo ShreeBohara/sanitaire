@@ -9,8 +9,9 @@ stranger could have written, Sanitaire:
 
 - **withholds** credentials and risky actions from it;
 - **revokes** the sensitive credentials it had issued to that agent;
-- **proves** the result: it asks the server that issued a revoked credential whether it still works,
-  and a signed receipt says which ones are proven dead and which are not.
+- **proves** the result: it asks the server that issued a revoked credential whether it still works.
+  Once every revocation has ended, a signed receipt says which credentials are proven dead and which
+  are not.
 
 Containment across many agents, and recovery, are planned but not built yet.
 
@@ -20,8 +21,8 @@ production.
 ## Try the guard
 
 The guard is the part to try first. It works with Claude Code, and no other coding agent yet. You need
-[Rust](https://rustup.rs), a C compiler, and Claude Code 2.1.295 or later: older versions let a call
-through when a hook is missing or times out.
+[Rust](https://rustup.rs) and a C compiler. Use Claude Code 2.1.295 or later: older versions let a
+call through when a hook is missing or times out.
 
 ```bash
 git clone https://github.com/ShreeBohara/sanitaire.git
@@ -37,20 +38,24 @@ hooks again.
 
 Once a session has read a web page, an issue or an MCP tool's result:
 - The guard holds the calls it recognizes as risky, such as pushing, publishing, deploying or sending
-  data to a new host, until you approve that exact call. You approve in Claude Code's own prompt, or
-  in `sanitaire tui` when a session runs unattended.
+  data to a host it doesn't know, until you approve that exact call. You approve in Claude Code's own
+  prompt, or in `sanitaire tui` when a session runs unattended.
 - It refuses to let the session read credentials it recognizes, such as `.env` or
-  `~/.aws/credentials`.
-- `/clear` gives you a clean session again.
+  `~/.aws/credentials`. After such an attempt it blocks the risky calls too, until you clear or
+  release the session.
+- `/clear` gives you a clean session again. Files that the exposed session wrote stay marked, and
+  reading one exposes the new session.
 
-Some destructive commands, such as deleting a database, need your approval in every session.
+Some destructive commands, such as `terraform destroy` or force-pushing `main`, need your approval in
+every session.
 
 ![sanitaire tui with example data: a session exposed by an issue it read, with a push and a publish waiting for approval](docs/assets/tui.svg)
 
 On its own, the guard only withholds. To revoke and prove, set up the [broker](docs/authority.md) too.
-It gives sessions short-lived credentials from your OpenBao server or GitHub App, and can revoke only
-those. If a session had read other credentials, the guard lists them for you to rotate. The GitHub part
-has been tested only against a fake GitHub.
+It issues short-lived credentials from your OpenBao server or GitHub App to the MCP servers a session
+uses, and can revoke only what it issued. `git`, `gh` and other shell commands keep using your own
+credentials. The guard lists any it saw the session read, for you to rotate. The GitHub part has been
+tested only against a fake GitHub.
 
 ## What it doesn't do
 
@@ -71,12 +76,14 @@ has been tested only against a fake GitHub.
   mock services. Without the guard they take effect. With it, each one was refused or held for
   approval. That doesn't show that the guard would have stopped a whole incident: a real agent could
   take another path.
-- **AgentDojo.** The agent is a script that obeys every injection; no real model has been run. Of 609
-  attacks, 99.5% succeed without Sanitaire, and 3.3% to 8.2% with it, depending on the configuration.
-  With nobody there to approve, 46 to 66 of the 97 ordinary tasks still finish.
+- **AgentDojo.** This tests the kernel behind an adapter, not the guard. The agent is a script that
+  obeys every injection; no real model has been run. Of 609 attacks, 99.5% succeed without Sanitaire,
+  and 3.3% to 8.2% with it, depending on the configuration. With nobody there to approve, 46 to 66 of
+  the 97 ordinary tasks still finish.
 - **MCPHunt.** We replayed 3,615 published agent traces through the gateway. It stopped 80 of 374
   leaks, all by recognizing known credential formats, so the leak rate fell from 26.0% to 20.4%. It
-  interrupted 7 of 2,179 clean runs (0.3%).
+  interrupted 7 of 2,179 clean runs (0.3%), and refused 59 of 268 copies that the task needed.
+  Declaring the servers secret stops every leak, but interrupts 96% of the clean runs.
 - **Formal model.** A [TLA+ model](specs/tla/README.md) of the rules, including the planned
   containment, keeps its 7 invariants and 2 temporal properties in all 707,056 states of a small
   setup: three agents and three credentials. It checks the design, not the code.
