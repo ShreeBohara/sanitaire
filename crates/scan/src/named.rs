@@ -396,7 +396,8 @@ pub(crate) fn values(text: &str, all: bool) -> Vec<Value> {
             };
             // Some services take a key as the user and no password.
             let is_key = start == end;
-            add(if is_key { name..start - 1 } else { start..end }, false);
+            let value = if is_key { name..start - 1 } else { start..end };
+            add(bare(text, value), false);
         }
     }
     found.sort_by_key(|value| value.range.start);

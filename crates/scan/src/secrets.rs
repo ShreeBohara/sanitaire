@@ -360,12 +360,17 @@ fn matches(text: &str) -> Vec<(Secret, Range<usize>)> {
     found
 }
 
-/// Where tokens and passwords are in the command `text`. What to mask in a URL, also in that of a
-/// database, is up to [`crate::named::logins`].
+/// Where tokens and passwords are in the command `text`. A password ends where a shell ends the
+/// command. In quotes it does not, but one that holds such a sign is shown anyway. What to mask in a
+/// URL, also in that of a database, is up to [`crate::named::logins`].
 pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
     let found = matches(text).into_iter();
     let found = found.filter(|(secret, _)| secret.kind != DATABASE);
-    found.map(|(_, value)| value).collect()
+    let found = found.map(|(_, value)| {
+        let end = text[value.clone()].find([';', '|', '&', '<', '>', '(', ')']);
+        value.start..end.map_or(value.end, |end| value.start + end)
+    });
+    found.collect()
 }
 
 /// `text` with credentials masked, safe to print: the userinfo of any URL (`scheme://user:pass@`)

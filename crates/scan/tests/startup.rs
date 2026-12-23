@@ -524,11 +524,7 @@ fn signs_of_an_attack_make_it_worse() {
         ),
         (
             "hides a command in what looks like a password",
-            vec![
-                "tool --password=hunter2;{node,x.js}",
-                "tool --password=hunter2|sh",
-                "export API_TOKEN='node x.js' && $API_TOKEN",
-            ],
+            vec!["export API_TOKEN='node x.js' && $API_TOKEN"],
         ),
         (
             "opens a shell for another machine",
@@ -709,6 +705,11 @@ fn a_password_with_odd_characters_is_no_sign_of_an_attack() {
         "set API_KEY=your key&& node x.js",
         "set \"API_KEY=your & key\" && node x.js",
         "echo API_KEY=abc > .env && . ./.env && node x.js",
+        // Without quotes, a password ends where the command does.
+        "export PGPASSWORD=postgres; psql -U postgres",
+        "export MYSQL_PWD=hunter22&& node x.js",
+        "mysql --password=hunter22; node x.js",
+        "mysql --password=hunter22|sort",
     ];
     for (severity, message) in verdicts("languages", &commands) {
         assert_eq!(severity, Severity::Medium, "{message}");
@@ -1684,7 +1685,7 @@ fn a_command_is_shown_exactly_and_safely() {
     assert!(message.contains(" characters left out] "), "{message}");
     let end = message.rsplit_once("node long.js &&  end` (SHA-256 ");
     assert!(
-        end.is_some_and(|(_, hash)| hash.len() == 16 + "…).".len()),
+        end.is_some_and(|(_, hash)| hash.len() == 32 + "…).".len()),
         "{message}"
     );
     assert!(message.chars().count() < 1400, "{message}");

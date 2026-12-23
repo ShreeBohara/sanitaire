@@ -254,17 +254,26 @@ looks random, because a short password could be guessed from it.
   - a variable: `NAME=…`, `NAME+=…`, `${NAME:-…}`, `setx NAME …` or `set -x NAME …`;
   - an option: `--name …`, `--name=…` or `/name:…`;
   - a header or a key in JSON: `Name: …` or `"name": "…"`.
-- **By its place:** the password in `curl -u name:…`, and the name and the password in a URL, if they
-  hold nothing but unaccented letters, digits, `._+=-` and encoded letters such as `%40`.
+- **By its place:** the password in `curl -u name:…`, and a name, a password or both before the `@` in a
+  URL, if they hold nothing but unaccented letters, digits, `._+=-` and encoded letters such as `%40`.
 - **What a helper prints:** each word or text in quotes after `echo`, `printf` and the like in a
-  command such as `apiKeyHelper`, from 6 characters on.
+  command such as `apiKeyHelper`, from 6 characters on. A `\n` at its end does not count. It is shown if
+  it holds a `%` before a small letter, as in `%s` or `%5.1f`, or only letters after a `-`, as in
+  `-NoNewline`.
 
 Quotes and backslashes are never masked, because they tell what is text and what is code. A value that
-may be a command stays, because otherwise this would be a place to hide one. So these are shown, even if
-they are secret:
-- a password that holds a blank, a backtick, one of `;|&<>(){}`, a variable such as `$NAME`, or a
-  backslash before a letter or digit;
-- one that looks like a path, an address or the name of a file;
+may be a command stays, because otherwise this would be a place to hide one. So these can stay readable,
+even if they are secret:
+- a password in quotes that holds a blank, a backtick or one of `;|&<>)`. If the quotes are around the
+  whole assignment, as in `make "API_KEY=a b"`, or there are none, as in `set API_KEY=a b` for `cmd`, it
+  is masked up to there, and only the rest is shown;
+- one that holds one of `({}`, a variable such as `$NAME`, or a backslash before a letter or digit;
+- one after an option that begins with `-`, as in `--token -abc123`, because it may be another option;
+- one that looks like an address, a path or a file: it holds `://`; it or a part of it after `,`, `:` or
+  `=` begins with `/`, `./`, `../`, `~/` or `C:\`; it consists of words of small letters, digits and
+  `_.@-` with `/` between them, as in `bin/tool`; or it has an ending of up to five letters and digits in
+  one case, as in `run.js`. Any other single word is masked, even if it names a package, a program or a
+  host, except for words such as `true`, `1`, `none` and `basic`;
 - a secret under another name, such as `SESSION_ID=…`, or without any, as in `vault login …`;
 - a name and a password in a URL that hold anything else, such as `$`, `!` or `#`, and all that follows
   the first `@`. The real host may be in there: `https://example.com#@example.org` leads to
@@ -339,7 +348,8 @@ suppress:
 
 The finding comes back when anything in the message changes: the command, a sign of an attack, or only
 the wording in a later release of the scanner. It does not come back when only the script changes that
-the command runs, or a masked value that has no SHA-256 behind it.
+the command runs, or a masked value. Only a new word in place of one that was masked for its random look
+brings it back.
 
 Google's example `gemini-dispatch.yml` is a finding you may want to accept. It also starts on new
 issues, which anyone can open. If you use it as it is and accept that, name the caller, where the

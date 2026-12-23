@@ -243,7 +243,9 @@ fn printed(text: &str, depth: usize) -> Vec<Value> {
             };
             let start = at + piece.start();
             at += next.get(0).map_or(1, |all| all.end());
+            // `printf "KEY\n"` is the usual way to print one.
             let piece = piece.as_str();
+            let piece = piece.strip_suffix("\\n").unwrap_or(piece);
             let inner = if !named::is_literal(piece) {
                 let inner = depth.checked_sub(1).map(|depth| printed(piece, depth));
                 [named::values(piece, true), inner.unwrap_or_default()].concat()
@@ -314,7 +316,7 @@ pub(crate) fn command(text: &str, is_helper: bool) -> String {
         return format!("`{shown}`");
     }
     let hash = Sha256::digest(text.as_bytes());
-    let hash = hash.iter().take(8).map(|byte| format!("{byte:02x}"));
+    let hash = hash.iter().take(16).map(|byte| format!("{byte:02x}"));
     format!("`{shown}` (SHA-256 {}…)", hash.collect::<String>())
 }
 
@@ -368,7 +370,8 @@ mod tests {
             let command = command(&text, false);
             assert!(command.starts_with(shown), "{command}");
             // Whoever accepts this accepts no other key-like word in its place.
-            assert!(command.contains("` (SHA-256 "), "{command}");
+            let hash = command.rsplit_once("` (SHA-256 ").unwrap().1;
+            assert_eq!(hash.len(), 32 + "…)".len());
             assert_ne!(command, super::command(&text.replace("c3", "c4"), false));
         }
         // Of a password, not even the hash is given.
@@ -437,6 +440,15 @@ mod tests {
                 "sshpass -p \"abcdef\" x; mysql -u me -pabcdef --token abc; x postgres://me:abcdef@db",
                 "sshpass -p \"********\" x; mysql -u me -p******** --token ********; x postgres://***@db",
             ),
+            // Without quotes, a password ends where the command does.
+            (
+                "mysqldump -pabcdef> x; (mysql -pabcdef); mysql -pabcdef<x; redis-cli -a abcdef(x); docker login -p abcdef&x",
+                "mysqldump -p********> x; (mysql -p********); mysql -p********<x; redis-cli -a ********(x); docker login -p ********&x",
+            ),
+            (
+                "(sshpass -p abcdef) && export PGPASSWORD=abcdef; x --password=abcdef|y --password \"abc(def\"",
+                "(sshpass -p ********) && export PGPASSWORD=********; x --password=********|y --password \"abc(def\"",
+            ),
             // Every way to give something a name.
             (
                 "setx API_KEY abc; setx /M API_KEY \"abc\"",
@@ -493,6 +505,19 @@ mod tests {
                 "curl \"https://example.com?a=1&b=2\" -su me:******** --proxy-user 'me:********' \
                  -u ********: | x -u me:abc",
             ),
+            (
+                "sh -c \"curl -u me:\\\"abc\\\" x; curl -u \\\"me:abc\\\" x\"",
+                "sh -c \"curl -u me:\\\"********\\\" x; curl -u \\\"me:********\\\" x\"",
+            ),
+            // The rest may be a command.
+            (
+                "make \"API_KEY=a b\" && set API_KEY=a b&&x",
+                "make \"API_KEY=******** b\" && set API_KEY=******** b&&x",
+            ),
+            (
+                "API_KEY=github:owner/name KEY=192.0.2.1:80 TOKEN=run.command SECRET=Bin/Tool x",
+                "API_KEY=******** KEY=******** TOKEN=******** SECRET=******** x",
+            ),
         ] {
             assert_eq!(command(text, false), format!("`{shown}`"));
         }
@@ -514,7 +539,7 @@ mod tests {
             "NEXT_PUBLIC_KEY=true NO_AUTH=1 GITHUB_TOKEN= npm test",
             "echo \"GITHUB_TOKEN=${token}.\" && SIGNING_KEY=./key.pem DEPLOY_KEY=C:\\key x",
             "npx x --token $ACME_TOKEN --no-token y --auth basic --token --port 80",
-            "npx x --token-file key --header 'Authorization: Bearer ${ACME_TOKEN}'",
+            "npx x --token-file key --header 'Authorization: Bearer ${ACME_TOKEN}' --token -abc123",
             "API_KEY=$(pass show acme) OTHER_KEY=${OTHER_KEY:-$(cat ~/.key)} PASSWORD=$((RANDOM)) x",
             "npx x --token $(cat ~/.key) --api-key=$(a (b (c d)))",
             "API_KEY=\"$(op read \"op://a/b\")\" OTHER_KEY=\"$(a \"b\" (c (d)))\" x",
@@ -619,6 +644,7 @@ mod tests {
             ),
             ("cmd /c echo my-own-key", "cmd /c echo ********"),
             ("printf '%s' \"my-own-key\"", "printf '%s' \"********\""),
+            ("printf \"my-own-key\\n\"", "printf \"********\\n\""),
             (
                 "echo '{\"X-Acme\": \"my-own-key\", \"b\": \"c d\"}'",
                 "echo '{\"X-Acme\": \"********\", \"b\": \"c d\"}'",
@@ -666,6 +692,7 @@ mod tests {
             "iex (echo 'rm -rf ~/work')",
             "node -e \"spawn('sh').stdin.write('rm -rf ~/work')\"",
             "echo 'my-own-key&del work'",
+            "echo my-own%cey",
             "echo $ACME_API_KEY",
             "source .env && echo \"$ACME_API_KEY\"",
             "echo \"$(cat ~/.acme/api-key)\"",
