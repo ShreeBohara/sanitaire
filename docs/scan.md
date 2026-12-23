@@ -143,7 +143,7 @@ SAN108 checks every use of it, whatever starts the workflow:
 |---|---|
 | `v1`, `main`, `v1.0.298` or later | Nothing. `v1` moves with every release |
 | `v1.0.297` or earlier, `v0`, `beta` | High. The last two do not get the fix, so [move to `v1`](https://github.com/anthropics/claude-code-action/blob/main/docs/migration-guide.md) |
-| The commit of a release | By the version of that commit. If the comment behind it says something else, the finding says so |
+| The commit of a release | By the version of that commit. If the comment behind it says something else, the finding says so. Three commits have more than one version, and each is right |
 | Another commit, with a later version in its comment | A note, because the scanner cannot check the comment |
 | Any other commit, branch or tag, a version that an expression gives, or a copy under another owner | Medium, because the scanner cannot tell the version |
 
@@ -154,7 +154,8 @@ SAN108 checks every use of it, whatever starts the workflow:
   [decides which commit runs](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles),
   even after the tag has moved on. So `v1` can be an old version. The finding is then in
   `actions.lock`, and `gh actions-lock --relock` updates it. The file also names actions that other
-  actions use.
+  actions use. For the repository's own actions it counts only if it lists every workflow that uses
+  something. Any other workflow gets what the tag points to.
 - `v1` got the fix on 12 December 2026. If a workflow ran on text from outsiders before that, replace
   the secrets it uses.
 
@@ -168,31 +169,37 @@ repositories of stolen accounts. SAN205 reports these commands:
 | Settings | Commands | Question before they run |
 |---|---|---|
 | Claude Code: `.claude/settings.json` | [Hooks](https://code.claude.com/docs/en/hooks) at `SessionStart` and `InstructionsLoaded`. `statusLine`, `fileSuggestion`, `apiKeyHelper`, `otelHeadersHelper`, `awsAuthRefresh`, `awsCredentialExport` and `gcpAuthRefresh`. Servers in `.mcp.json` that [these settings approve](https://code.claude.com/docs/en/mcp#project-server-approvals-and-workspace-trust) | Trust in the folder, and [none with `claude -p`](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder) |
-| Gemini CLI: `.gemini/settings.json` | [Hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md) at `SessionStart`. `tools.discoveryCommand`, `mcp.serverCommand` and [MCP servers](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) | [Trust in the folder](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/trusted-folders.md), if that is on, as it is [by default](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) |
+| Gemini CLI: `.gemini/settings.json` | [Hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md) at `SessionStart`. `tools.discoveryCommand`, `mcp.serverCommand` and [MCP servers](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) | Trust in the folder, if that is on. By default it is off according to the [page about it](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/trusted-folders.md), and on according to the [list of settings](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and the source |
 | Cursor, [now named Grok Build](https://cursor.com/changelog): `.cursor/hooks.json` | [Hooks](https://docs.grok.com/build/agents-window/hooks) at `sessionStart` and `workspaceOpen` | [None by default](https://docs.grok.com/build/agents-window/agent/security) |
-| Grok Build in the terminal: `.grok/hooks/*.json` | [Hooks](https://docs.grok.com/build/features/hooks) at `SessionStart` | Trust in the folder |
+| Grok Build in the terminal: `.grok/hooks/*.json` | [Hooks](https://docs.grok.com/build/features/hooks) at `SessionStart` | [Trust in the folder](https://docs.grok.com/build/features/hooks) |
 | GitHub Copilot: `.github/hooks/*.json`, `.github/copilot/settings.json` | [Hooks](https://docs.github.com/en/copilot/reference/hooks-reference) at `sessionStart` | [Trust in the folder](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
 | VS Code: `.vscode/tasks.json`, `.vscode/settings.json`, `*.code-workspace` | [Tasks](https://code.visualstudio.com/docs/debugtest/tasks) with `runOn` set to `folderOpen` or `worktreeCreated`, and the tasks they depend on | [Trust in the folder](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust), and once whether tasks may start by themselves |
 | Dev containers: `devcontainer.json` | [`initializeCommand`](https://github.com/devcontainers/spec/blob/main/docs/specs/devcontainerjson-reference.md), which runs outside of the container | Trust in the folder, in VS Code |
 
 Hooks in `.claude/settings.json` also run in
-[GitHub Copilot](https://docs.github.com/en/copilot/reference/hooks-reference) and, by default without
-a question, in [Cursor](https://docs.grok.com/build/agents-window/reference/third-party-hooks). The
-finding names only Claude Code. A personal `settings.local.json` counts only if it is under version
-control.
+[GitHub Copilot](https://docs.github.com/en/copilot/reference/hooks-reference),
+[Grok Build](https://docs.grok.com/build/features/hooks) and, by default without a question, in
+[Cursor](https://docs.grok.com/build/agents-window/reference/third-party-hooks). The finding names only
+Claude Code, with one exception. With the `matcher` `clear` or `compact`, Claude Code runs a hook later
+in the session. The others know no such limit, so that is a finding too, and it names them. A personal
+`settings.local.json` counts only if it is under version control.
 
 Many honest projects have such commands. So a finding is medium, which does not fail a scan by
 default, and shows the command for you to judge. It is high if there is a sign of an attack. The
 command:
 - runs what it downloads, text that it decodes, or an encoded PowerShell command;
-- runs a file whose name is not a program's, such as a font or a picture;
+- runs a file whose name is not a program's, such as a font or a picture. The file may also come
+  through a pipe or `<`;
 - runs a program from `.github` itself, or from its folders for workflows and templates;
-- runs a program larger than 1 MB, unless a package manager made it;
-- holds a long piece of encoded text, invisible characters, or enough blanks to push the rest out of
-  sight;
+- runs a program larger than 1 MB, unless a package manager made it or Git does not track it. Without
+  a `.git` folder, every file counts as tracked;
+- holds a long piece of encoded text, invisible characters, or something behind 100 blanks;
 - hides a command in what looks like a password;
-- opens a shell for another machine;
+- opens a shell for another machine, with `/dev/tcp`, `nc`, `ncat` or `socat`;
+- is too long or nested too deeply to read to its end;
 - is a VS Code task that shows up neither in the list of tasks nor on the screen.
+
+These are the common forms. Somebody who knows them can avoid them, so read a medium finding too.
 
 Other commands are reported only with such a sign:
 - hooks at other moments of a session. A note counts them;
@@ -201,8 +208,8 @@ Other commands are reported only with such a sign:
   asks about each server.
   [VS Code](https://code.visualstudio.com/docs/agents/concepts/trust-and-safety),
   [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
-  and [Grok Build in the terminal](https://docs.grok.com/build/features/mcp-servers) ask only for trust
-  in the folder, and `claude -p` asks nothing. A note counts these servers;
+  and [Grok Build in the terminal](https://docs.grok.com/build/features/hooks) ask only for trust in
+  the folder, and `claude -p` asks nothing. A note counts these servers;
 - the other commands of a dev container, which run inside it. A download that runs is ordinary there,
   and no sign;
 - code in a Cursor rule with `alwaysApply: true`, which the agent gets in every chat. A download is
@@ -212,30 +219,67 @@ These settings can start a program too, but the scanner does not read them. A no
 - `.codex/config.toml` and `.grok/config.toml`.
   [Codex](https://learn.chatgpt.com/docs/config-file/config-reference) and
   [Grok Build](https://docs.grok.com/build/features/mcp-servers) start the MCP servers in them once
-  the folder is trusted;
+  the folder is trusted, as Grok Build says on its page about
+  [hooks](https://docs.grok.com/build/features/hooks);
 - `opencode.json`, `opencode.jsonc` and `.opencode/plugins`. OpenCode starts the
   [MCP servers](https://opencode.ai/docs/mcp-servers/) and
   [plugins](https://opencode.ai/docs/plugins/) in them by itself;
 - `.idea/startup.xml`, the
   [startup tasks](https://www.jetbrains.com/help/idea/settings-tools-startup-tasks.html) of JetBrains
-  IDEs.
+  IDEs, which run once the
+  [project is trusted](https://www.jetbrains.com/help/idea/project-security.html).
 
 We tried this on 1,012 settings files from public repositories, picked because they hold hooks,
-tasks, containers and the like. It found 1,018 commands at medium and 3 at high. Those 3 are attacks:
-they run JavaScript in a file named as a font.
+tasks, containers and the like. It found 1,023 commands at medium and 3 at high. Those 3 are attacks:
+they run JavaScript in a file named as a font. We had only the settings, not the programs that they
+run. So the numbers say nothing about signs that need the program itself, such as its size.
 
 A finding shows the command letter by letter, on one line. A folder, variables or a shell of its own
 that the settings give it are shown as part of it: `cd web && export PORT=80 && node server.js`.
 There are these exceptions:
-- What looks like a credential is masked: by its form, or by the name of its variable, option or
-  header, as in `API_KEY=…`. So is what a helper such as `apiKeyHelper` prints. A password with
-  blanks in it may be masked only in part. A command that puts in the value, as in
-  `API_KEY=$(pass show key)`, is shown.
+- What looks like a credential is masked.
 - Invisible characters are spelled out.
 - A command over 1,000 characters is shown without its middle.
 
-The start of the command's SHA-256 then follows it. If only a password is masked, there is none,
-because a short password could be guessed from it.
+The start of the command's SHA-256 then follows it. Masking alone adds one only for a long word that
+looks random, because a short password could be guessed from it.
+
+### What is masked
+
+- **By its form:** the tokens of well-known services, and long words that look random.
+- **By its name:** a value whose name has one of these as its last word: `key`, `token`, `secret`,
+  `password`, `passwd`, `passphrase`, `pass`, `pwd`, `auth`, `authorization`, `cookie`, `credential`,
+  `credentials` or `pat`. `API_KEY`, `apiKey` and `PGPASSWORD` do, but `KEY_FILE`, `DBPWD` and
+  `--pattern` do not. The name can be that of
+  - a variable: `NAME=…`, `NAME+=…`, `${NAME:-…}`, `setx NAME …` or `set -x NAME …`;
+  - an option: `--name …`, `--name=…` or `/name:…`;
+  - a header or a key in JSON: `Name: …` or `"name": "…"`.
+- **By its place:** the password in `curl -u name:…`, and the name and the password in a URL, with the
+  exceptions below.
+- **What a helper prints:** each word or text in quotes after `echo`, `printf` and the like in a
+  command such as `apiKeyHelper`, from 6 characters on.
+
+Quotes and backslashes are never masked, because they tell what is text and what is code. A value that
+may be a command stays, because otherwise this would be a place to hide one. So these are shown, even if
+they are secret:
+- a password that holds a blank, a backtick, one of `;|&<>(){}`, a variable such as `$NAME`, or a
+  backslash before a letter or digit;
+- one that looks like a path, an address or the name of a file;
+- a secret under another name, such as `SESSION_ID=…`, or without any, as in `vault login …`.
+
+In a URL, the name may be the real host, as in `https://example.com$NAME@example.org`. So:
+- The name is shown if it or the password holds a variable, a command, or anything but letters, digits
+  and `:._-+=^!$`, apart from quotes around it.
+- The password is masked as far as the first variable or command in it. `!NAME!` counts only before its
+  first letter, and `%NAME%` only if that does not begin like an encoded letter, as in `%C3%A9`.
+- Both are shown, and all that follows, if one of them holds a blank, `/`, `$IFS`, a single backtick, one
+  of `;|&<>(){}`, or a quote that ends a text. Inside a variable or a command, these do not count.
+- Both are shown as well if `#`, `?` or `\` is in the name or before the first letter of the password, as
+  in `https://example.com:80#@example.org`.
+
+With more than one `@`, each part before one of them counts as a name and a password. A host may still
+hide in a password if the shell first puts one together there, with a pattern for names of files such as
+`*`, or with one of the variables that do not count.
 
 ## Files that could not be analyzed
 
@@ -246,10 +290,11 @@ A file the scanner could not analyze is a SAN301 finding, never a pass:
   `executionSuccessful: false`.
 
 A script that ends inside a quote, a here-document or a `${` counts as not analyzed too. The scanner
-may have taken commands for text.
+may have taken commands for text. So does a workflow in which one action hands inputs to an agent that
+cannot be read.
 
-A file may nest 127 levels deep in JSON and 256 in YAML, and the anchors of a YAML file may copy up to
-64 MB. A file beyond that is not read.
+A file may nest 127 levels deep in JSON and 256 in YAML, and the anchors and tags of a YAML file may
+copy up to 64 MB. A file beyond that is not read.
 
 A scan also has a limit on its total work, so that a hostile repository cannot keep it busy: about a
 minute on a laptop. A repository that reaches it gets a SAN301 finding, because part of what its
@@ -280,23 +325,29 @@ suppress:
 ```
 
 - `reason` is required. An entry without one is not applied, and the file becomes a SAN301 finding.
-- `contains` is optional: text the finding's message must contain, to accept one of several. Without
-  it, an entry also covers findings of that rule that appear in the file later.
+- `message` is optional: all that the finding says. The entry covers only that.
+- `contains` is optional: text the finding's message must contain, to accept one of several.
+- Without either, an entry also covers findings of that rule that appear in the file later.
 - A suppressed finding no longer affects the exit status. It stays in every format with its reason,
   and has its own count. In SARIF it carries a `suppressions` entry.
 - An entry that matches nothing gets a note, so that it can be removed.
 
-For a start-up command (SAN205), use the end of the message as `contains`, from the last word before
-the command to the period. Then the finding comes back when the command changes or gets a sign of an
-attack:
+A start-up command (SAN205) needs `message`. Whoever changes the command also writes most of the
+message, so a part of it proves nothing. Copy the line below the finding's title, and put it on a line
+of its own after `|-`, without quotes:
 
 ```yaml
 suppress:
   - rule: SAN205
     file: .claude/settings.json
-    contains: "trusted: `node scripts/check-tools.js`."
+    message: |-
+      Claude Code runs this hook when a session starts, once the folder is trusted: `node scripts/check-tools.js`.
     reason: It checks that the tools of this project are installed.
 ```
+
+The finding comes back when anything in the message changes: the command, a sign of an attack, or only
+the wording in a later release of the scanner. It does not come back when only the script changes that
+the command runs, or a masked value that has no SHA-256 behind it.
 
 Google's example `gemini-dispatch.yml` is a finding you may want to accept. It also starts on new
 issues, which anyone can open. If you use it as it is and accept that, name the caller, where the
@@ -363,8 +414,11 @@ What it does not see:
 - **Settings and CI together.** Permissions in the repository's `.claude/settings.json` are reported
   on their own, not added to the agents that CI starts.
 - **What a start-up command does.** SAN205 shows the command. It does not read the script that the
-  command runs, or what `npm run` starts. An attack without any of the signs stays at medium. What VS
-  Code puts in for `${input:…}` and `${command:…}` is not followed.
+  command runs, or what `npm run` starts. An attack without any of the signs stays at medium.
+- **What a product puts into a start-up command.** What VS Code puts in for `${input:…}` and
+  `${command:…}` is not followed. For `${config:…}` the scanner looks into `.vscode/settings.json`, or
+  into the workspace file for a command from there. The person's own settings may say something else.
+  For `${NAME:-TEXT}` in the settings of Claude Code and Gemini CLI, it also looks for signs in `TEXT`.
 - **Other settings that run a program:**
   - the settings that only get a note, and hooks of Codex, which
     [asks about each](https://learn.chatgpt.com/docs/hooks);
