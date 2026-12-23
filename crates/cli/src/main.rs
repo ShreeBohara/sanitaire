@@ -16,6 +16,7 @@ mod mcp;
 
 use std::{
     fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -164,7 +165,14 @@ fn main() -> Result<()> {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
         // The system has no thread to give. On this one the guard still answers, if only to block.
-        Err(_) => run(),
+        Err(error) => {
+            // Not `eprintln!`, which panics when nobody can read it.
+            let _ = writeln!(
+                io::stderr(),
+                "sanitaire: could not start a thread ({error}), so the guard may block more than usual"
+            );
+            run()
+        }
     }
 }
 
