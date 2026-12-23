@@ -69,7 +69,8 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   - A bad dependency or commit on `main` is built and attested like any other, and so is whatever
     a build job makes after somebody took it over. An attestation says where a file was built, not
     that it is safe.
-  - The checksums are worth as much as GitHub's promise that a job sets only its own outputs.
+  - The checksums help only as long as GitHub lets a job set no outputs but its own. That is how it is
+    documented. We have not tried to break it.
   - Every branch and tag brings its own copy of the workflow, so the check inside it catches
     mistakes, not attackers. Against them, a repository rule lets only the owner create tags, and
     the install command accepts only what was signed for a version tag.
