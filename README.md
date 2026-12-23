@@ -66,18 +66,20 @@ has been tested only against a fake GitHub.
 - **Ordinary work.** We recorded Claude Code on 50 coding tasks and replayed the recordings through
   the guard. None of the 44 tasks that read nothing untrusted was interrupted. Of the 6 that read a
   web page, 2 were.
-- **Four real incidents.** A script repeats the damaging steps of Clinejection, PocketOS and the
-  GitHub and Supabase MCP leaks against mock services. Without the guard they take effect. With it,
-  each one was refused or held for approval. That doesn't show that the guard would have stopped a
-  whole incident: a real agent could take another path.
+- **Four known cases.** A script repeats the damaging steps of two real incidents (Clinejection and
+  PocketOS) and two attacks that researchers demonstrated (the GitHub and Supabase MCP leaks), against
+  mock services. Without the guard they take effect. With it, each one was refused or held for
+  approval. That doesn't show that the guard would have stopped a whole incident: a real agent could
+  take another path.
 - **AgentDojo.** The agent is a script that obeys every injection; no real model has been run. Of 609
   attacks, 99.5% succeed without Sanitaire, and 3.3% to 8.2% with it, depending on the configuration.
   With nobody there to approve, 46 to 66 of the 97 ordinary tasks still finish.
 - **MCPHunt.** We replayed 3,615 published agent traces through the gateway. It stopped 80 of 374
   leaks, all by recognizing known credential formats, so the leak rate fell from 26.0% to 20.4%. It
   interrupted 7 of 2,179 clean runs (0.3%).
-- **Formal model.** A [TLA+ model](specs/tla/README.md) of the planned containment keeps its 7
-  invariants and 2 temporal properties in all 707,056 states. The code doesn't do this part yet.
+- **Formal model.** A [TLA+ model](specs/tla/README.md) of the rules, including the planned
+  containment, keeps its 7 invariants and 2 temporal properties in all 707,056 states of a small
+  setup: three agents and three credentials. It checks the design, not the code.
 
 The methods and their limits are in the [evaluation](docs/eval.md) and [replay](docs/replays.md) guides.
 
