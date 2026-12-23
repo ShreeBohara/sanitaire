@@ -35,20 +35,22 @@ It puts one file in `~/.local/bin`, and tells you if your terminal does not look
 
 ## Without a logged-in gh
 
-Download the archive for your system, and compare its SHA-256 with the one in the release. In
-PowerShell, `Get-FileHash` shows it.
+Download the archive for your system, and compare its SHA-256 with the one in the release. Put your
+system's archive in the first line:
 
 ```sh
-archive=sanitaire-aarch64-apple-darwin.tar.gz # the one for your system
+archive=sanitaire-aarch64-apple-darwin.tar.gz
 release=https://github.com/ShreeBohara/sanitaire/releases/latest/download
 curl -fL -O "$release/$archive" -O "$release/SHA256SUMS"
-grep "$archive" SHA256SUMS | shasum -a 256 --check # or: sha256sum -c
+grep "$archive" SHA256SUMS | shasum -a 256 --check
 ```
 
-If it says `OK`, unpack the program into a folder that your terminal looks in:
+The last line has to say `OK`. Where there is no `shasum`, `sha256sum -c` does the same, and
+PowerShell has `Get-FileHash`. Then unpack the program into a folder that your terminal looks in. On
+Windows it is called `sanitaire.exe`.
 
 ```sh
-mkdir -p ~/.local/bin && tar -xzf "$archive" -C ~/.local/bin sanitaire # Windows: sanitaire.exe
+mkdir -p ~/.local/bin && tar -xzf "$archive" -C ~/.local/bin sanitaire
 ```
 
 **This proves less than the recommended way.** It shows that you have the file that is on the
