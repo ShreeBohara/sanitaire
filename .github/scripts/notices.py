@@ -8,7 +8,9 @@ that builds the program has these texts already: cargo keeps them with each libr
 toolchain and Ubuntu's musl package bring their own.
 
 release.yml writes the files. ci.yml runs the check on every pull request, so that a library without
-a text is noticed when it comes in, not at the next release. test_notices.py tests both.
+a text is noticed when it comes in, not at the next release. The check proves that some license text
+is there, not that it is the right one. When a new library comes in, a person has to look at that.
+test_notices.py tests both.
 """
 
 from __future__ import annotations
