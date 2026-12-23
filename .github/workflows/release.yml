@@ -1,0 +1,208 @@
+# Builds a release, tries it, signs it, and leaves it as a draft for a person to publish. A signed
+# `v*` tag starts it (`just release-tag`). A pull request that changes how we release goes as far as
+# trying it, and keeps the files. docs/releasing.md has the steps, and ADR-0025 the reasons.
+#
+# Hardening beyond ci.yml: only GitHub's own actions run here, there is no cache, and no job that
+# runs our code can sign or publish.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/scripts/install.sh"
+      - ".github/scripts/release.py"
+      - ".github/workflows/release.yml"
+      - "Cargo.toml" # which holds the version
+      - "rust-toolchain.toml"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read # check out the repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, program: sanitaire }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, program: sanitaire }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, program: sanitaire.exe }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, program: sanitaire }
+    env:
+      TARGET: ${{ matrix.target }}
+      PROGRAM: ${{ matrix.program }}
+      # The C runtime goes into the program, so that it needs nothing installed. macOS ignores this.
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add "${TARGET}"
+      - name: Install a C compiler for static programs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-tools
+      # CI tested this commit, but linked in another way. That once hid a guard that blocked everything.
+      - name: Test
+        run: |
+          cargo test --locked --workspace --exclude sanitaire-py --exclude sanitaire-node \
+            --target "${TARGET}" --no-fail-fast
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked -p sanitaire-cli --bins --target "${TARGET}"
+      - name: Pack
+        run: |
+          tar -czf "sanitaire-${TARGET}.tar.gz" LICENSE -C "target/${TARGET}/release" "${PROGRAM}"
+          tar -tzvf "sanitaire-${TARGET}.tar.gz"
+      - name: Hand over the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: sanitaire-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  package:
+    name: Add the checksums and the installer
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the repository, and look up main and the tag
+      checks: read # see whether CI OK passed
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `just release-tag` checks this too, but anyone who can push here can push a tag by hand.
+      - name: Check the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: python3 .github/scripts/release.py check "$(git rev-parse HEAD)" "${TAG}"
+      - name: Collect the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Write the checksums and the installer
+        run: |
+          python3 .github/scripts/release.py package dist
+          ls -l dist
+          cat dist/SHA256SUMS
+      - name: Keep the files of the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+          compression-level: 0
+
+  try:
+    name: Try it on ${{ matrix.os }}
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm, ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the files of the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      # Only the address differs from what people run. On Windows, curl needs the path `pwd -W` gives.
+      - name: Install it
+        run: sh dist/install.sh --from "file:///$(pwd -W 2>/dev/null || pwd)/dist"
+      # `doctor` fails if the guard lets an exposed session push, and if it blocks an ordinary call.
+      - name: Guard Claude Code with it
+        run: |
+          ~/.local/bin/sanitaire guard install
+          ~/.local/bin/sanitaire guard doctor
+      - name: See the installer refuse a changed archive
+        run: |
+          rm -r ~/.local/bin
+          for archive in dist/*.tar.gz; do echo changed >> "${archive}"; done
+          if sh dist/install.sh --from "file:///$(pwd -W 2>/dev/null || pwd)/dist" || [ -e ~/.local/bin ]; then
+            echo "::error::The installer accepted an archive that is not the one it was made for."
+            exit 1
+          fi
+
+  attest:
+    name: Attest
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [package, try]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # get a signing certificate that names this workflow and tag
+      attestations: write # store the attestation with the repository
+    steps:
+      - name: Get the files of the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Say where they were built, and sign it
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  draft:
+    name: Draft the release
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the draft, which only people who can write here see
+    steps:
+      - name: Get the files of the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Create the draft
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}"; then
+            echo "::error::${TAG} has a release already. If it is an unfinished draft, delete it first."
+            exit 1
+          fi
+          options=(--draft --verify-tag --generate-notes --title "Sanitaire ${TAG#v}")
+          # Never offered as the latest version, even if somebody publishes it.
+          if [[ "${TAG}" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "${TAG}" dist/* "${options[@]}"
