@@ -215,7 +215,9 @@ jobs:
 
   attest:
     name: Attest # release.py looks for this name
-    if: startsWith(github.ref, 'refs/tags/')
+    # `needs` alone should do for `try`. But GitHub calls a job that it gave up on `abandoned`, which
+    # its documentation does not mention, and signing should not rest on that.
+    if: startsWith(github.ref, 'refs/tags/') && needs.try.result == 'success'
     needs: [package, try]
     runs-on: ubuntu-latest
     timeout-minutes: 10
