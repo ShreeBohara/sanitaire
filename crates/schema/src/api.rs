@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Binding, Checkpoint, Confidentiality, EdgeKind, Endorsement, Event, Grant, Hlc, Label,
-    LogEntry, NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity, SpecVersion, Verdict,
+    LogEntry, NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity, SpecVersion, Unproven, Verdict,
 };
 
 /// Where a kernel reads physical time for its hybrid logical clock (§2.3).
@@ -447,6 +447,25 @@ pub enum ApiRequest {
         observed: String,
         /// Whether the observation proves the credential no longer works.
         verified: bool,
+        /// Whether the observation shows it still works. Not both.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
+        /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_ms: Option<u64>,
+    },
+    /// Record that work on a revocation ended without proof (§8.3).
+    #[schemars(title = "CloseRevocationOp")]
+    CloseRevocation {
+        /// The credential; its revocation must have been requested.
+        credential: NodeId,
+        /// Why nothing more can be done.
+        outcome: Unproven,
+        /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_ms: Option<u64>,
+        /// What was and was not established, for a person.
+        detail: String,
     },
     /// Sign a checkpoint over the log so far (§10.2).
     #[schemars(title = "CheckpointOp")]

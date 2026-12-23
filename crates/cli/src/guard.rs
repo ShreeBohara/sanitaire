@@ -367,6 +367,8 @@ fn status(env: &Env, session: Option<String>, limit: usize, json: bool) -> Resul
         for (credential, verified) in &report.brokered {
             if *verified {
                 println!("  revoked by the broker: {credential} (a probe showed it dead)");
+            } else if let Some(why) = report.unproven_because(credential) {
+                println!("  NOT proven dead: {credential} ({why})");
             } else {
                 println!(
                     "  revoked by the broker: {credential} (NOT verified yet: run `sanitaire broker verify`)"
@@ -465,9 +467,11 @@ fn release(env: &Env, session: &str) -> Result<()> {
     }
     for (credential, verified) in &report.brokered {
         let state = if *verified {
-            "revoked, verified"
+            "revoked, verified".to_owned()
+        } else if let Some(why) = report.unproven_because(credential) {
+            format!("NOT proven dead: {why}")
         } else {
-            "revoked, NOT verified yet"
+            "revoked, NOT verified yet".to_owned()
         };
         println!("broker credential {credential}: {state}");
     }
@@ -547,6 +551,9 @@ fn log(env: &Env, session: &str, json: bool) -> Result<()> {
                 observed,
                 ..
             } => format!("probed {}: {observed}", credential.0),
+            EventBody::RevocationClosed {
+                credential, detail, ..
+            } => format!("closed without proof: {} ({detail})", credential.0),
             EventBody::Released { node, criteria, .. } => {
                 format!("released {} ({})", node.0, criteria.join(", "))
             }

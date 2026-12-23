@@ -6,11 +6,12 @@
 //!   broker/lock                       held while a revocation run changes grants
 //!   broker/grants/<grant>.json        one per credential issued: what, to whom, how to revoke it
 //!   broker/pending/<session>          present while a session has revocations not yet verified
-//!   broker/receipts/<session>-<seq>.json   signed receipts
+//!   broker/receipts/<session>-<seq>.json   signed receipts, one per incident
 //! ```
 //!
 //! A grant file never holds a secret in the clear. The few a backend needs to revoke or probe are
-//! sealed ([`crate::seal`]) and erased once the revocation is verified or the credential expires.
+//! sealed ([`crate::seal`]) and erased once a probe has seen the credential dead, or a day after it
+//! expired.
 
 use std::{
     fs::{self, OpenOptions},
@@ -38,6 +39,10 @@ pub struct Grant {
     pub backend: String,
     /// The backend's kind.
     pub kind: String,
+    /// The server that issued it, as configured then. `None` for a static secret, and in a grant
+    /// written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     /// Its node in the holder's contact graph: `credential://broker/<credential>/<id>`.
     pub node: String,
     /// The grant it was derived from, if any.
@@ -87,10 +92,10 @@ pub struct ProbeRecord {
 }
 
 /// A grant's revocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revocation {
-    /// When the broker first saw it requested.
+    /// When it was requested, as the holder's log has it.
     pub requested_ms: u64,
     /// Position in the request order, parents first.
     pub order: u64,
@@ -115,17 +120,39 @@ pub struct Revocation {
     /// Set when the backend cannot revoke it: the user must rotate it.
     #[serde(default)]
     pub unrevocable: bool,
-    /// Whether what settled it (the probe that saw it dead, or the note that it cannot be
-    /// revoked) is in the holder's evidence log. Until then it stays queued.
+    /// When the broker gave up on proof: it had expired, and the last probe did not see it dead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_ms: Option<u64>,
+    /// When a probe last saw it working although it should have expired. Then expiry settles
+    /// nothing, and only a probe that sees it dead does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_after_expiry_ms: Option<u64>,
+    /// Whether what settled it (the probe that saw it dead, or why there is no proof) is in the holder's evidence log. Until then it stays queued.
     #[serde(default)]
     pub logged: bool,
 }
 
 impl Revocation {
-    /// Whether it is finished: proven (or found unrevocable) and recorded in the holder's log.
+    /// Whether nothing more is to be done: a probe saw it dead, or there will be no proof.
+    #[must_use]
+    pub fn closed(&self) -> bool {
+        self.verified_ms.is_some() || self.unrevocable || self.expired_ms.is_some()
+    }
+
+    /// Whether it is closed and the holder's log says how.
     #[must_use]
     pub fn settled(&self) -> bool {
-        self.logged && (self.verified_ms.is_some() || self.unrevocable)
+        self.logged && self.closed()
+    }
+
+    /// Whether the last probe that could tell saw the credential still working.
+    #[must_use]
+    pub fn last_seen_live(&self) -> bool {
+        self.probes
+            .iter()
+            .rev()
+            .find(|probe| probe.sight != "unclear")
+            .is_some_and(|probe| probe.sight == "live")
     }
 }
 
@@ -143,15 +170,52 @@ impl Grant {
     pub fn pending(&self) -> bool {
         self.revocation
             .as_ref()
-            .is_some_and(|revocation| revocation.verified_ms.is_none() && !revocation.unrevocable)
+            .is_some_and(|revocation| !revocation.closed())
+    }
+
+    /// Whether `server` issued it, as far as the grant tells. One that does not record its issuer is
+    /// matched by the address its first probe asked: enough to revoke it there, but no proof, as
+    /// that says nothing about a namespace.
+    #[must_use]
+    pub fn issued_by(&self, server: &str) -> bool {
+        match (&self.issuer, &self.baseline) {
+            (Some(issuer), _) => issuer == server,
+            (None, Some(baseline)) => {
+                let address = server.split(' ').next().unwrap_or(server);
+                baseline
+                    .probe
+                    .split_once(' ')
+                    .and_then(|(_, url)| url.strip_prefix(address))
+                    .is_some_and(|path| path.starts_with('/'))
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// When it expires, if it does.
+    #[must_use]
+    pub fn expiry(&self) -> Option<u64> {
+        (self.expires_ms != u64::MAX).then_some(self.expires_ms)
     }
 
     /// A word for its state at `now_ms`.
     #[must_use]
     pub fn status(&self, now_ms: u64) -> &'static str {
         match &self.revocation {
+            Some(revocation)
+                if revocation
+                    .verified_ms
+                    .is_some_and(|verified_ms| verified_ms >= self.expires_ms) =>
+            {
+                "dead, but first seen dead after it expired"
+            }
             Some(revocation) if revocation.verified_ms.is_some() => "revoked (verified)",
             Some(revocation) if revocation.unrevocable => "rotate it: cannot be revoked",
+            Some(revocation) if revocation.expired_ms.is_some() => "expired, never proven dead",
+            Some(revocation) if revocation.live_after_expiry_ms.is_some() => {
+                "STILL WORKING after its expiry"
+            }
+            Some(revocation) if revocation.last_seen_live() => "STILL WORKING when last probed",
             Some(revocation) if revocation.revoked.is_some() => "revoked, not yet verified",
             Some(_) => "revocation requested",
             None if self.expires_ms <= now_ms => "expired",
@@ -159,15 +223,12 @@ impl Grant {
         }
     }
 
-    /// The zombie window: from the request to the probe that saw it dead.
+    /// The zombie window: from the request to the probe that saw it dead. `None` without such a
+    /// probe, or if the clock was set back in between, so that nothing measured it.
     #[must_use]
     pub fn zombie_ms(&self) -> Option<u64> {
         let revocation = self.revocation.as_ref()?;
-        Some(
-            revocation
-                .verified_ms?
-                .saturating_sub(revocation.requested_ms),
-        )
+        revocation.verified_ms?.checked_sub(revocation.requested_ms)
     }
 }
 
@@ -261,7 +322,7 @@ impl Store {
         };
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
+                .map(|grant| Some(without_false_proof(grant)))
                 .map_err(|error| format!("{}: {error}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", path.display())),
@@ -297,19 +358,39 @@ impl Store {
         Ok(())
     }
 
-    /// Every grant, oldest first.
+    /// Every grant that can be read, oldest first.
     #[must_use]
     pub fn grants(&self) -> Vec<Grant> {
-        let Ok(entries) = fs::read_dir(self.root.join("grants")) else {
-            return Vec::new();
+        self.read_grants().0
+    }
+
+    /// Every grant, oldest first, and why the others cannot be read.
+    #[must_use]
+    pub fn read_grants(&self) -> (Vec<Grant>, Vec<String>) {
+        let entries = match fs::read_dir(self.root.join("grants")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Vec::new(), Vec::new());
+            }
+            Err(error) => return (Vec::new(), vec![format!("the grants: {error}")]),
         };
-        let mut grants: Vec<Grant> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
-            .collect();
+        let mut grants: Vec<Grant> = Vec::new();
+        let mut errors = Vec::new();
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            // Anything else is a write that was cut short before its rename.
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            match fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(grant) => grants.push(without_false_proof(grant)),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
         grants.sort_by(|a: &Grant, b| (a.issued_ms, &a.id).cmp(&(b.issued_ms, &b.id)));
-        grants
+        (grants, errors)
     }
 
     /// A session's grants, oldest first.
@@ -376,7 +457,8 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Where a receipt over a session's log up to `seq` goes.
+    /// Where the receipt goes for the incident whose first request is entry `seq` of a session's
+    /// log.
     #[must_use]
     pub fn receipt_path(&self, session: &str, seq: u64) -> PathBuf {
         let name = self
@@ -388,6 +470,23 @@ impl Store {
             .join("receipts")
             .join(format!("{name}-{seq}.json"))
     }
+}
+
+/// Before ADR-0024 an expiry was kept as a probe that saw the credential dead. None ran, so it is
+/// read as what it was.
+fn without_false_proof(mut grant: Grant) -> Grant {
+    if let Some(revocation) = grant.revocation.as_mut()
+        && revocation
+            .probes
+            .iter()
+            .any(|probe| probe.probe.starts_with(crate::receipt::NO_PROBE))
+    {
+        revocation
+            .probes
+            .retain(|probe| !probe.probe.starts_with(crate::receipt::NO_PROBE));
+        revocation.expired_ms = revocation.verified_ms.take();
+    }
+    grant
 }
 
 /// Makes a path private to the user, where the platform has modes.

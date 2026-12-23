@@ -358,6 +358,7 @@
             "actor": "spiffe://example.org/sanitaire/fence-kernel",
             "body": {
               "backend": "unassigned",
+              "cause": "10@spiffe://example.org/sanitaire/fence-kernel",
               "credential": "credential://broker/deploy/g-f000000000000001",
               "order": 0,
               "type": "revocation_requested"
@@ -375,6 +376,7 @@
             "actor": "spiffe://example.org/sanitaire/fence-kernel",
             "body": {
               "backend": "unassigned",
+              "cause": "10@spiffe://example.org/sanitaire/fence-kernel",
               "credential": "credential://broker/deploy/g-0000000000000002",
               "derived_from": "credential://broker/deploy/g-f000000000000001",
               "order": 1,

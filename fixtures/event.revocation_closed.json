@@ -1,0 +1,17 @@
+{
+  "actor": "spiffe://example.org/sanitaire/kernel",
+  "body": {
+    "credential": "credential://npm/publish-token",
+    "detail": "a static secret: rotate it at its issuer",
+    "outcome": "cannot_revoke",
+    "type": "revocation_closed"
+  },
+  "episode": "ep-2026-11-14-clinejection-replay",
+  "hlc": {
+    "logical": 0,
+    "node": "kernel@triage-runner",
+    "wall_ms": 1794000012000
+  },
+  "id": "evt-0012",
+  "spec": "0.1"
+}

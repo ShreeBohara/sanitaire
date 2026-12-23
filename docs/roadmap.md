@@ -79,14 +79,15 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 ## Phase 4 progress
 
 - [x] Broker: credentials issued only through the holder's gate, from OpenBao (token roles, by
-  accessor, nothing kept) and GitHub Apps (installation tokens, sealed until revoked), each its own
+  accessor, nothing kept) and GitHub Apps (installation tokens, sealed until proven dead or a day after expiry), each its own
   node in the contact graph; calibrated probes; no broader grants than configured
   ([guide](/docs/authority), [ADR-0015](/docs/adr/0015-broker-credentials-below-the-model-and-prove-every-revocation))
 - [x] Cascading revocation: the fence's requests queued durably by the guard, revoked parents first
   across the whole batch with the broker's own authority, derived credentials included, and counted
   only when a probe sees each one dead; zombie windows measured
-- [x] Receipts that verify offline: chain, signature, closure, batch order, INV-1 and verified probes
-  from the log alone (`sanitaire broker receipt verify`)
+- [x] Receipts that verify offline: chain, signature, closure, batch order, INV-1, the incident's cause
+  and how each revocation ended, from the log alone (`sanitaire broker receipt verify`,
+  [ADR-0024](/docs/adr/0024-say-only-what-was-proven-about-a-revocation-and-finish-every-one))
 - [x] Revocation completeness 100% on the current backends (OpenBao, GitHub App): checked against
   mocks that revoke slowly or never, and in CI against a real OpenBao server
 - [x] MCP stdio launcher: the environment withheld, credentials issued at spawn for a session two

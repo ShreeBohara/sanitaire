@@ -8,9 +8,9 @@
 
 use sanitaire_guard::{
     Env,
-    ops::{self, Probe, SealedLog},
+    ops::{self, Closing, Probe, SealedLog},
 };
-use sanitaire_schema::{DelegationFacts, Sensitivity};
+use sanitaire_schema::{DelegationFacts, LogEntry, Sensitivity};
 use serde_json::Value;
 
 /// What a gateway's ledger id starts with; guard session ids are Claude Code session ids.
@@ -26,6 +26,16 @@ pub fn gateway_id(name: &str) -> String {
 #[must_use]
 pub fn is_gateway(id: &str) -> bool {
     id.starts_with(GATEWAY_PREFIX)
+}
+
+/// The episode that events in the log of ledger `id` carry. Events are signed for, so this ties a
+/// receipt to the session it names.
+#[must_use]
+pub fn episode(id: &str) -> String {
+    id.strip_prefix(GATEWAY_PREFIX).map_or_else(
+        || format!("claude-code/{id}"),
+        |name| format!("gateway/{name}"),
+    )
 }
 
 /// A credential the broker is about to mint for an agent (§6.4).
@@ -102,6 +112,19 @@ pub trait Ledger {
     /// Fails if a credential's revocation was never requested, or the log cannot be written.
     fn record_probes(&self, probes: &[Probe]) -> Result<(), String>;
 
+    /// Records in the evidence log that work on revocations ended without proof.
+    ///
+    /// # Errors
+    /// Fails if a credential's revocation was never requested, one said to have expired has not,
+    /// or the log cannot be written.
+    fn close_revocations(&self, closings: &[Closing]) -> Result<(), String>;
+
+    /// The evidence log as it stands.
+    ///
+    /// # Errors
+    /// Fails if the ledger is unknown or its log cannot be read.
+    fn entries(&self) -> Result<Vec<LogEntry>, String>;
+
     /// Removes credentials the broker has finished with from the queue.
     ///
     /// # Errors
@@ -113,9 +136,6 @@ pub trait Ledger {
     /// # Errors
     /// Fails if the log cannot be read or does not end where the kernel does.
     fn seal_log(&self) -> Result<SealedLog, String>;
-
-    /// Who a receipt names as patient zero when no agent in the log was fenced.
-    fn patient_zero(&self) -> String;
 }
 
 /// A Claude Code session the guard keeps, as a ledger. Each call locks the session for as long as
@@ -198,16 +218,20 @@ impl Ledger for GuardSession<'_> {
         ops::record_probes(self.env, &self.session, probes)
     }
 
+    fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
+        ops::close_revocations(self.env, &self.session, closings)
+    }
+
+    fn entries(&self) -> Result<Vec<LogEntry>, String> {
+        ops::log(self.env, &self.session)
+    }
+
     fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
         ops::dequeue_revocations(self.env, &self.session, done)
     }
 
     fn seal_log(&self) -> Result<SealedLog, String> {
         ops::seal_log(self.env, &self.session)
-    }
-
-    fn patient_zero(&self) -> String {
-        sanitaire_guard::engine::main_agent(&self.session)
     }
 }
 

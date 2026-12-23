@@ -22,6 +22,7 @@ export type EventBody =
   | ContainmentAction
   | RevocationRequested
   | RevocationProbed
+  | RevocationClosed
   | Delegated
   | DelegationRevoked
   | Released;
@@ -112,6 +113,13 @@ export type Outcome = "succeeded" | "failed" | "pending";
  */
 export type Rung = "downgrade" | "propose_only" | "egress_deny" | "credential_revoke" | "sandbox_freeze" | "kill";
 /**
+ * Why work on a revocation ended without proof (§8.3).
+ *
+ * This interface was referenced by `SchemaBundle`'s JSON-Schema
+ * via the `definition` "Unproven".
+ */
+export type Unproven = "expired" | "cannot_revoke";
+/**
  * Version of the semantics a document conforms to (§1).
  *
  * This interface was referenced by `SchemaBundle`'s JSON-Schema
@@ -139,6 +147,7 @@ export type ApiRequest =
   | DerivationClosureOp
   | RevokeOp
   | RecordProbeOp
+  | CloseRevocationOp
   | CheckpointOp
   | LogOp
   | VerifyLogOp
@@ -524,6 +533,11 @@ export interface RevocationRequested {
    */
   backend: string;
   /**
+   * The `state_changed` event whose fence requested it (§4.3). Absent when an operator or a
+   * broker asked for it, whatever the log shows just before.
+   */
+  cause?: string | null;
+  /**
    * Credential or grant being revoked.
    */
   credential: string;
@@ -546,6 +560,16 @@ export interface RevocationProbed {
    */
   credential: string;
   /**
+   * When its issuer said it expires, in milliseconds since the Unix epoch, if it does. A
+   * credential first seen dead after this may have expired rather than been revoked.
+   */
+  expires_ms?: number | null;
+  /**
+   * Whether the observation shows it still works. Neither this nor `verified` when the
+   * probe could not tell, e.g. for a network error.
+   */
+  live?: boolean;
+  /**
    * Observed result, e.g. `401`.
    */
   observed: string;
@@ -558,6 +582,26 @@ export interface RevocationProbed {
    * Whether the observation proves the credential no longer works.
    */
   verified: boolean;
+}
+/**
+ * Work on a revocation ended without a probe showing the credential dead (§8.3). It is not
+ * proof, and changes no state: containment stays incomplete.
+ */
+export interface RevocationClosed {
+  /**
+   * The credential, whose revocation was requested.
+   */
+  credential: string;
+  /**
+   * What was and was not established, for a person.
+   */
+  detail: string;
+  /**
+   * When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+   */
+  expires_ms?: number | null;
+  outcome: Unproven;
+  type: "revocation_closed";
 }
 /**
  * Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`
@@ -729,9 +773,9 @@ export interface Receipt {
    */
   incident: string;
   /**
-   * Origin of the outbreak.
+   * Origin of the outbreak. Absent when nothing was exposed: an operator asked.
    */
-  patient_zero: string;
+  patient_zero?: string | null;
   /**
    * Hash of the policy set in force.
    */
@@ -1065,6 +1109,14 @@ export interface RecordProbeOp {
    */
   credential: string;
   /**
+   * When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+   */
+  expires_ms?: number | null;
+  /**
+   * Whether the observation shows it still works. Not both.
+   */
+  live?: boolean;
+  /**
    * Observed result, e.g. `401`.
    */
   observed: string;
@@ -1077,6 +1129,25 @@ export interface RecordProbeOp {
    * Whether the observation proves the credential no longer works.
    */
   verified: boolean;
+}
+/**
+ * Record that work on a revocation ended without proof (§8.3).
+ */
+export interface CloseRevocationOp {
+  /**
+   * The credential; its revocation must have been requested.
+   */
+  credential: string;
+  /**
+   * What was and was not established, for a person.
+   */
+  detail: string;
+  /**
+   * When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+   */
+  expires_ms?: number | null;
+  op: "close_revocation";
+  outcome: Unproven;
 }
 /**
  * Sign a checkpoint over the log so far (§10.2).
