@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::{agents, shell::Command};
+
 /// Commands and functions that keep a credential for later: `docker login`, `npm config set`,
 /// `git clone https://TOKEN@…`, `gpg --import`.
 #[allow(clippy::expect_used)]
@@ -69,7 +71,8 @@ pub fn is_secret(text: &str) -> bool {
 }
 
 /// How a program that is known handles a secret: where the secret goes, the subcommands that this is
-/// true of (all of them if none are named), and what in its command line can store it in a file.
+/// true of (all of them if none are named), and what in its command line can store it in a file: an
+/// option, a word, a kind of address (`file:`), or a part of any argument or of the input.
 struct Handling {
     programs: &'static [&'static str],
     fate: Fate,
@@ -95,6 +98,12 @@ const fn handled(
 /// The programs that only print a secret or send it to a service. A program, subcommand or option
 /// belongs here only if it is certain that the secret does not end up in a file: `helm repo add`
 /// keeps a password in its settings, and `sort -o` writes a file. `sed` has its own check.
+///
+/// Some commands are missing on purpose, though they send what they are given. `npm run` writes its
+/// arguments to npm's debug log, `firebase` writes them to `firebase-debug.log`, and
+/// `supabase link` saves the password. The documentation of `yarn run`, `supabase db push`,
+/// `railway up` and `wrangler deploy --var` does not say whether they keep it. A secret that they
+/// only get from the environment does not count as stored.
 const HANDLED: &[Handling] = &[
     // They print it, or only look at it.
     handled(
@@ -205,11 +214,13 @@ const HANDLED: &[Handling] = &[
         Fate::Sent,
         &[],
         &[
-            "--trace",
-            "--libcurl",
-            "--stderr",
+            // Older versions take shortened names of options.
+            "--trac",
+            "--libc",
+            "--stde",
             "-c",
-            "--cookie-jar",
+            "--cookie-j",
+            "%output{",
             "file:",
         ],
     ),
@@ -381,6 +392,9 @@ pub enum Fate {
 impl Handling {
     /// Whether the secret goes there with this subcommand and these options.
     fn applies(&self, program: &str, args: &[String], stdin: Option<&String>) -> bool {
+        if program == "curl" && may_read_storing_option(args, stdin) {
+            return false;
+        }
         // A word after a flag may be the flag's value.
         let mut after_flag = false;
         let subcommand = args.iter().find(|word| {
@@ -399,6 +413,8 @@ impl Handling {
                     args.iter().any(|word| has_flag(program, word, flag))
                 } else if store.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
                     args.iter().any(|word| word == store)
+                } else if *store == "file:" {
+                    gets_file_address(args)
                 } else {
                     args.iter().chain(stdin).any(|word| word.contains(store))
                 }
@@ -406,12 +422,135 @@ impl Handling {
     }
 }
 
+/// The short options of `curl` that take a value.
+const CURL_VALUED: &str = "AbCdDeEFhHKmoPQrtTuUwxXyYz";
+
+/// Options of `curl` that write a file, as a configuration may have them, and what hides options:
+/// another configuration, encoded letters, or the output of a command.
+#[allow(clippy::expect_used)]
+static CURL_CONFIG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)file:/|proto-d|trac|libc|stde|cookie-j|%output\{",
+        r"|\bconf\w*\s*[=:]|--conf|\\[0-9xu]|\$\(|`",
+    ))
+    .expect("valid pattern")
+});
+
+/// What a command prints, if the script shows it: the words of `echo` and `printf`, or the
+/// here-document of `cat`.
+pub fn said(command: &Command) -> Option<String> {
+    let (program, args) = command.words.split_first()?;
+    match agents::program_name(program) {
+        "echo" | "printf" => Some(args.join("\n")),
+        "cat" if args.is_empty() => command.stdin.clone(),
+        _ => None,
+    }
+}
+
+/// Whether `curl -K` may read an option that writes a file. It does not if the script shows all
+/// that it reads, from the input `stdin` or from one `printf` in `<(…)`, and no such option is
+/// there.
+fn may_read_storing_option(args: &[String], stdin: Option<&String>) -> bool {
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let joined = if word.starts_with("--conf") {
+            word.split_once('=')
+        } else if has_flag("curl", word, "K") {
+            word.split_once('K')
+        } else {
+            continue;
+        };
+        let joined = joined.map(|(_, value)| value).filter(|v| !v.is_empty());
+        let shown = match joined.or_else(|| words.next()) {
+            Some("-") => stdin.map(String::as_str),
+            Some(file) => file.strip_prefix("<(").filter(|inner| {
+                let says = inner.starts_with("printf ") || inner.starts_with("echo ");
+                says && !inner.contains([';', '|', '&', '\n'])
+            }),
+            None => None,
+        };
+        let stores = |text: &str| {
+            let text = text.replace("\\n", "\n");
+            let mut words = text.split(|c: char| c.is_whitespace() || "\"'".contains(c));
+            CURL_CONFIG.is_match(&text) || words.any(|word| has_flag("curl", word, "cK"))
+        };
+        if shown.is_none_or(stores) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `curl` gets the address of a local file, which it can write to: `curl -T - file:///tmp/a`.
+/// A message that it sends may well mention a file, so what follows an option such as `-d` does not
+/// count. Whatever is not surely such a value does.
+fn gets_file_address(args: &[String]) -> bool {
+    const TEXT: &[&str] = &[
+        "--cookie",
+        "--data",
+        "--data-ascii",
+        "--data-binary",
+        "--data-raw",
+        "--data-urlencode",
+        "--form",
+        "--form-string",
+        "--header",
+        "--json",
+        "--proxy-user",
+        "--referer",
+        "--url-query",
+        "--user",
+        "--user-agent",
+        "--write-out",
+    ];
+    // `--url @list` reads addresses from a file.
+    let names_file = |text: &str| {
+        text.starts_with('@') || text.starts_with("--url=@") || {
+            text.to_ascii_lowercase().contains("file:")
+        }
+    };
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word.starts_with("--") {
+            let (name, joined) = word
+                .split_once('=')
+                .map_or((word, None), |(name, value)| (name, Some(value)));
+            if TEXT.contains(&name) {
+                if joined.is_none() {
+                    words.next();
+                }
+            } else if name.starts_with("--proto-d") {
+                // With `--proto-default file`, a path alone is an address, too.
+                let scheme = joined.or_else(|| words.next()).unwrap_or_default();
+                if scheme.eq_ignore_ascii_case("file") {
+                    return true;
+                }
+            } else if names_file(word) {
+                return true;
+            }
+        } else if let Some(letters) = word.strip_prefix('-') {
+            let Some(at) = letters.find(|c| CURL_VALUED.contains(c)) else {
+                continue;
+            };
+            let text = letters[at..].starts_with(|c| "AbdeFHuUw".contains(c));
+            let joined = at + 1 < letters.len();
+            let value = if joined { Some(word) } else { words.next() };
+            if !text && value.is_some_and(names_file) {
+                return true;
+            }
+        } else if names_file(word) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `word` holds the short option `flag`, on its own or among others: `-o`, `-ofile`, `-do`.
 fn has_flag(program: &str, word: &str, flag: &str) -> bool {
     // Options whose value may follow at once, as in `-Upostgres`.
     let valued = match program {
         "psql" => "cdfhpvFPRTU",
-        "curl" => "AbCdDeEFhHKmoPQrtTuUwxXyYz",
+        "curl" => CURL_VALUED,
         "sort" => "kStT",
         "docker" | "podman" => "ehlmpuw",
         _ => "",
@@ -420,7 +559,8 @@ fn has_flag(program: &str, word: &str, flag: &str) -> bool {
         !flags.starts_with('-')
             && flags
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric())
+                // `curl -#c jar` has a short option that is not a letter.
+                .take_while(|c| c.is_ascii_alphanumeric() || "#:".contains(*c))
                 .find(|c| flag.contains(*c) || valued.contains(*c))
                 .is_some_and(|c| flag.contains(c))
     })

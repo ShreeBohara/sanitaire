@@ -1597,6 +1597,9 @@ fn a_known_command_that_can_store_a_secret_is_not_trusted() {
         "curl --libcurl a.c -H \"X-Key: $PASS\" https://example.com",
         "curl -sS --trace-ascii log -H \"X-Key: $PASS\" https://example.com",
         "npm install \"git+https://u:$PASS@example.com/a/b\"",
+        "npm run deploy -- --token \"$PASS\"",
+        "firebase deploy --token \"$PASS\"",
+        "supabase link --project-ref a --password \"$PASS\"",
     ] {
         let report = scan_step(script);
         assert_eq!(
@@ -1621,6 +1624,92 @@ fn a_known_command_that_can_store_a_secret_is_not_trusted() {
     ] {
         let report = scan_step(script);
         assert_eq!(severity(&report, "SAN103"), None, "{script}");
+    }
+}
+
+#[test]
+fn curl_stores_a_secret_only_at_the_address_of_a_file() {
+    let agent = "run: claude -p hi --allowedTools \"Bash(cat:*),WebFetch\"";
+    let scan_step = |script: &str| {
+        let script = script.replace('\n', "\n  ");
+        let step = format!("env:\n  PASS: ${{{{ secrets.REGISTRY }}}}\nrun: |\n  {script}");
+        with_workflow("curl-address", &issue_steps(&[&step, agent]))
+    };
+    for script in [
+        // Text that only mentions a file.
+        "curl -X POST -d '{\"text\":\"Changed file: a.txt\"}' \"$PASS\"",
+        "curl --data-raw \"Profile: prod\" -H \"X-Key: $PASS\" https://example.com",
+        "curl -H 'X-Source: file:///a.txt' -H \"X-Key: $PASS\" https://example.com",
+        "curl -d @- \"$PASS\" <<END\nSee file:///a.txt\nEND",
+        "curl -sSd 'Changed file: a.txt' --form-string=note=file:///a.txt \"$PASS\"",
+        "curl -d'Changed file: a.txt' -u \"file:$PASS\" https://example.com",
+        "curl -d \"Changed file: a.txt in ${{ github.sha }}\" \"$PASS\"",
+        // Options from the input.
+        "curl -K - <<END\nurl = \"$PASS\"\ndata = \"Changed file: a.txt\"\nEND",
+        "printf 'header = \"X-Key: %s\"\\n' \"$PASS\" | curl -sK - https://example.com",
+        "curl -K <(printf 'header = \"X-Key: %s\"' \"$PASS\") https://example.com",
+        "cat <<END | curl -K- https://example.com\n# file:\nheader = \"X-Key: $PASS\"\nEND",
+        "printf '%s\\n' \"user = 100%:$PASS\" 'silent' | curl -K - https://example.com",
+        "echo \"user = $PASS\" | curl --conf=- https://example.com",
+        // Addresses that are not local.
+        "curl -T a.txt -H \"X-Key: $PASS\" https://example.com",
+        "curl --proto-default https -H \"X-Key: $PASS\" example.com",
+    ] {
+        let report = scan_step(script);
+        assert_eq!(severity(&report, "SAN103"), None, "{script}");
+    }
+    for script in [
+        "curl -T - file:///tmp/pass <<< \"$PASS\"",
+        "printf %s \"$PASS\" | curl -sST - --url FILE:/tmp/pass",
+        "printf %s \"$PASS\" | curl --upload-file - --url=file:///tmp/pass",
+        "printf %s \"$PASS\" | curl -T - -bfoob file:///tmp/pass",
+        "printf %s \"$PASS\" | curl -T - '{file:///tmp/pass,https://example.com}'",
+        "printf %s \"$PASS\" | curl --proto-default file -T - /tmp/pass",
+        "printf %s \"$PASS\" | curl -#T - file:///tmp/pass",
+        "printf %s \"$PASS\" | curl --upload-f - file:///tmp/pass",
+        "printf %s \"$PASS\" | curl -K settings file:///tmp/pass",
+        "printf %s \"$PASS\" | curl file:///dev/stdin -o /tmp/pass",
+        "curl -#c jar -b \"$PASS\" https://example.com",
+        "to=file:///tmp/pass\nprintf %s \"$PASS\" | curl -T - \"$to\"",
+        "to='-T - file:///tmp/${{ github.run_id }}'\nprintf %s \"$PASS\" | curl $to",
+        "to='- file:///tmp/${{ github.run_id }}'\nprintf %s \"$PASS\" | curl -T $to",
+        "to='a:b ${{ github.run_id }} -T - file:///tmp/a'\nprintf %s \"$PASS\" | curl -H $to",
+        "to='file -T - /tmp/${{ github.run_id }}'\nprintf %s \"$PASS\" | curl --proto-default $to",
+        "printf %s \"$PASS\" | curl --proto-def file -T - /tmp/pass",
+        "curl -w '%output{/tmp/pass}'\"$PASS\" https://example.com",
+        "curl --cookie-j jar -b \"$PASS\" https://example.com",
+        "xargs curl -T a <<< \"file:///tmp/$PASS\"",
+        "curl -H \"X-Key: $PASS\" --url @addresses",
+        // Options from the input.
+        "curl --conf - <<END\nupload-file = a\nurl = file:///tmp/$PASS\nEND",
+        "curl -K - <<END\nupload-file = a\nurl:file:///tmp/$PASS\nEND",
+        "curl -K - <<END\n  -T a\n  --url FILE:/tmp/$PASS\nEND",
+        "curl -K - <<END\nurl = https://example.com\nuser = \"$PASS\"\ntrace-ascii = /tmp/log\nEND",
+        "printf 'user = \"%s\"\\n-c jar' \"$PASS\" | curl -K - https://example.com",
+        "curl -K <(printf 'user = \"%s\"\\nstderr:/tmp/log' \"$PASS\") https://example.com",
+        "printf '%s = \"%s\"\\n' trace jar user \"$PASS\" | curl -K - https://example.com",
+        "cat <<END | curl -K - https://example.com\nuser = \"$PASS\"\n-sc jar\nEND",
+        "printf 'url = \"%s/%s\"' file:///tmp \"$PASS\" | curl -T a -K -",
+        "curl -K <(echo 'trace = jar'; echo \"user = $PASS\") https://example.com",
+        "curl -sK<(printf 'user = \"%s\"\ntrace = jar' \"$PASS\") https://example.com",
+        "curl --config=<(printf 'user = \"%s\"\n-cjar' \"$PASS\") https://example.com",
+        // Options that the script does not show.
+        "curl -K settings -H \"X-Key: $PASS\" https://example.com",
+        "(echo 'trace = jar'; echo \"user = $PASS\") | curl -K - https://example.com",
+        "echo \"user = $PASS\" | tr -d x | curl -K - https://example.com",
+        "curl -K <(cat settings; echo \"user = $PASS\") https://example.com",
+        "curl -K <(echo \"user = $PASS\"\ncat settings) https://example.com",
+        "curl -K - https://example.com <<END\nconfig = other\nuser = \"$PASS\"\nEND",
+        "printf 'user = \"%s\"\\n\\164race = a' \"$PASS\" | curl -K - https://example.com",
+        // A variable that holds the header.
+        "auth='X-Key: ${{ secrets.REGISTRY }}'\nall=$auth\necho \"$all\" > /tmp/pass",
+    ] {
+        let report = scan_step(script);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::High),
+            "{script}"
+        );
     }
 }
 

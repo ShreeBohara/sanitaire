@@ -938,7 +938,8 @@ impl<'a> Tracer<'a> {
                 break;
             }
             if secrets {
-                flows = self.secret_flows(command, &holders, flows);
+                let source = command.source.map(|index| &script.commands[index]);
+                flows = self.secret_flows(command, source, &holders, flows);
             }
             self.command(command, &context);
         }
@@ -946,9 +947,15 @@ impl<'a> Tracer<'a> {
     }
 
     /// Notes whether a command may leave a secret in a file. Returns whether it prints one, which
-    /// the next command of its pipe reads; `flows` says so of the command before it. `holders` are
-    /// the variables with a secret.
-    fn secret_flows(&mut self, command: &Command, holders: &BTreeSet<&str>, flows: bool) -> bool {
+    /// the next command of its pipe reads; `flows` says so of the command before it, and `source` is
+    /// the one whose output it reads. `holders` are the variables with a secret.
+    fn secret_flows(
+        &mut self,
+        command: &Command,
+        source: Option<&Command>,
+        holders: &BTreeSet<&str>,
+        flows: bool,
+    ) -> bool {
         let size = command.words.iter().chain(&command.stdin);
         self.repo
             .spend(4 * size.map(|text| text.len() + 16).sum::<usize>());
@@ -992,8 +999,17 @@ impl<'a> Tracer<'a> {
             Fate::Printed
         } else {
             let holds = |word: &String| split || has_secret(word);
-            let stdin = command.stdin.as_ref();
-            reach::fate(program, args, stdin, &command.outputs, piped, holds)
+            // `printf … | curl -K -`: the options may stand there.
+            let said = source.filter(|_| program == "curl").and_then(reach::said);
+            let stdin = command.stdin.as_ref().or(said.as_ref());
+            let mut args = args.to_vec();
+            let xargs = |word: &String| agents::program_name(word) == "xargs";
+            if program == "curl" && command.words.iter().any(xargs) {
+                // It takes arguments from there.
+                let more = stdin.iter().flat_map(|text| text.split_whitespace());
+                args.extend(more.map(ToOwned::to_owned));
+            }
+            reach::fate(program, &args, stdin, &command.outputs, piped, holds)
         };
         self.out.keeps |= fate == Fate::Kept;
         fate != Fate::Sent
