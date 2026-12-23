@@ -1608,3 +1608,40 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
     let report = with_workflow("quoted-later", &issue_steps(&[&write, "run: sh go.sh"]));
     assert!(rules(&report).contains(&"SAN101"));
 }
+
+#[test]
+fn a_github_script_that_only_writes_about_an_agent_does_not_run_it() {
+    let step = |code: &str| {
+        let code = code.replace('\n', "\n    ");
+        format!("uses: actions/github-script@v7\nwith:\n  script: |\n    {code}")
+    };
+    let comment = "await github.rest.issues.createComment({...context.repo, issue_number: 1, ";
+    for (index, body) in [
+        "body: 'Try `claude -p fix` on your machine.'})",
+        "body: `Try \\`codex exec fix\\` on your machine.`})",
+        "body: \"Or run gemini -p fix, or npx @anthropic-ai/claude-code\"})",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let code = format!("{comment}{body}");
+        let report = with_workflow(&format!("js-text-{index}"), &issue_steps(&[&step(&code)]));
+        assert_eq!(rules(&report), Vec::<&str>::new(), "{body}");
+    }
+    for (index, code) in [
+        "await exec.exec('claude', ['-p', 'hi'])",
+        "const { execSync } = require('child_process')\nexecSync('claude -p hi')",
+        "require('node:child_process').spawnSync('claude', ['-p', 'hi'])",
+        "const { $ } = await import('zx')\nawait $`claude -p hi`",
+        "const sdk = require('@anthropic-ai/claude-agent-sdk')\nsdk.query({ prompt: 'hi' })",
+        "require('fs').writeFileSync('go.sh', 'claude -p hi')",
+        "core.setOutput('command', 'claude -p hi')",
+        "return 'claude -p hi'",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let report = with_workflow(&format!("js-run-{index}"), &issue_steps(&[&step(code)]));
+        assert!(rules(&report).contains(&"SAN101"), "{code}");
+    }
+}

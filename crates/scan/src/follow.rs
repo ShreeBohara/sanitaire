@@ -153,7 +153,21 @@ pub enum Language {
     Shell(Option<Dialect>),
     /// A program in another language, searched for the commands and libraries that start agents.
     Code,
+    /// The input of `actions/github-script`, which is mostly text for comments. An agent's name in
+    /// it counts if it also starts programs, or hands text to later steps.
+    GitHubScript,
 }
+
+/// What a program in JavaScript starts others with, or hands text to later steps with.
+#[allow(clippy::expect_used)]
+static STARTS_PROGRAMS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:exec|spawn|fork|write|appendFile)\w*\s*[(\[]|\$`|\bimport\s*\(",
+        r"|\brequire\([^)]*(?:child_process|execa|shelljs|zx|sdk)|setOutput|exportVariable",
+        r#"|\breturn\s*['"`(]"#,
+    ))
+    .expect("valid pattern")
+});
 
 /// The language of a script that nothing says more about.
 const SHELL: Language = Language::Shell(Some(Dialect::Posix));
@@ -215,6 +229,12 @@ pub fn follow(
     match language {
         Language::Shell(dialect) => tracer.script(source, vars, None, dialect, 0),
         Language::Code => tracer.code(source, None, 0),
+        Language::GitHubScript => {
+            tracer.code(source, None, 0);
+            if !STARTS_PROGRAMS.is_match(source) {
+                tracer.out.agents.retain(|agent| agent.file.is_some());
+            }
+        }
     }
     // Of each agent, the use with the most shell access is the one that counts.
     let mut agents: Vec<AgentUse> = Vec::new();
@@ -1423,7 +1443,7 @@ impl<'a> Tracer<'a> {
                 self.script(&text, &vars, Some(&path), dialect, depth);
                 self.beside = before;
             }
-            Language::Code => self.code(&text, Some(&path), depth),
+            Language::Code | Language::GitHubScript => self.code(&text, Some(&path), depth),
         }
         self.keep(&text);
     }

@@ -751,10 +751,11 @@ impl Step {
         self.runs = Followed::default();
         let named = self.shell.as_deref().or(shell);
         let shell = named.unwrap_or("bash");
-        let language = if code
-            || ["python", "node", "perl", "ruby"]
-                .iter()
-                .any(|name| shell.contains(name))
+        let language = if code {
+            Language::GitHubScript
+        } else if ["python", "node", "perl", "ruby"]
+            .iter()
+            .any(|name| shell.contains(name))
         {
             Language::Code
         } else {
