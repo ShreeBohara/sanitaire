@@ -15,7 +15,7 @@ The same policies should be accepted everywhere, and refused for a reason that t
 Reading them should stay quick too: a kernel reads them whenever it starts.
 
 ## Decision
-- **Five limits,** checked in one pass over the text, before Cedar reads it:
+- **Six limits,** checked in one pass over the text, before Cedar reads it:
 
   | Limit | Value |
   | --- | --- |
@@ -23,6 +23,7 @@ Reading them should stay quick too: a kernel reads them whenever it starts.
   | Length of a name or a string | 1,024 bytes |
   | Length of an entity's id | 2,048 bytes |
   | Brackets open at once | 32 |
+  | Opening brackets and `if`s in one policy, each `{` and `if` counted twice | 64 |
   | Operators, opening brackets and `if`s in one policy | 200 |
 
   Operators count because they nest as well: `a + b + c` is `(a + b) + c`.
@@ -31,18 +32,22 @@ Reading them should stay quick too: a kernel reads them whenever it starts.
   and in the length. A text then costs no more than it would if it were written out. In a row, as in
   `a is A in x || b is B in y`, each test counts for itself, and 99 of them fit into one policy. A plain
   `is` counts the same, because the check reads the text only once and does not look ahead for the `in`.
+- **Brackets and `if`s have a limit of their own,** because they cost Cedar's parser more than operators do.
+  Of these, a `{` and an `if` cost the most, so each counts twice. A bracket counts whether it is closed
+  again or not. What stands to the left of an `is` counts once here.
 - **Names and strings are limited one by one.** Matching two of them can take time in the product of their
-  lengths, so a few long ones could cost more than the rest of the text. An id may be longer, because a
-  policy has to be able to name every agent that a kernel accepts.
+  lengths, so a few long ones could cost more than the rest of the text. An id may be longer, so that a
+  policy can name every agent that has a SPIFFE ID.
 - **The limits leave room.** We counted in 1,204 texts from Cedar's own samples and tests, and in our
   policies. At most 9 brackets are open at once, and one policy holds at most 45 operators, brackets and
   `if`s, and 3 tests with `is`. The longest name has 103 bytes, the longest string 115, the longest text
-  10,511.
+  10,511. The limit of 64 for brackets and `if`s is the tightest: one of Cedar's tests uses 55 of it. Its
+  samples use at most 20, and our policies 8.
 - **Text is split as Cedar splits it,** so strings and comments do not count. The check does not judge the
   policy itself: what is not Cedar, Cedar reports.
-- **Cedar parses and validates on a thread of its own,** with 16 MiB of stack. The costliest policy we
-  found within the limits needs 1 MiB in an optimized build, and 4 MiB in an unoptimized one. So the
-  caller's stack makes no difference.
+- **Cedar parses and validates on a thread of its own,** with 16 MiB of stack. No policy we tried within
+  the limits needs more than 1 MiB in an optimized build, or 4 MiB in an unoptimized one. So the caller's
+  stack makes no difference.
 - **Decisions stay on the caller's thread.** With our own policies, one takes about 10 µs, and starting a
   thread takes longer. The costliest decision we found within the limits took 7 ms.
 - **A refusal names the limit,** and the line, unless the whole text is too long. It does not quote the
@@ -56,16 +61,21 @@ Reading them should stay quick too: a kernel reads them whenever it starts.
   added policies. The guard has policies of its own, so it then blocks every action that needs a
   decision.
 - **A long chain has to be split.** Two `forbid` policies mean the same as one with `||`. A set can also
-  replace the chain: `resource in [a, b, c]`.
-- **Reading stays quick.** The costliest text we found within the limits is full of type errors. It took
+  replace the chain: `resource in [a, b, c]`. A policy has room for 30 calls such as
+  `x.isInRange(ip("…"))`, which hold two brackets each. The facts that a policy can test hold no addresses.
+- **Reading stays quick.** The costliest texts we found within the limits are full of errors. They took
   about 0.5 s of CPU time in an optimized build on an Apple M3 Pro. Policies without errors took up to
-  0.1 s. No text we tried needed more than 50 MiB of memory.
+  0.05 s. No text we tried needed more than 50 MiB of memory.
 - **The line counts through all added policies.** A caller that joins several files has to say which one
   is meant.
 
 ## Alternatives considered
 - **A larger stack and no limits.** It moves the point where Cedar gives up, but it does not remove it.
 - **A limit on brackets alone.** Operators in a row nest without any.
+- **One limit for brackets and operators together.** Low enough for the brackets, it would leave little
+  room for chains of operators.
+- **Count every bracket and `if` once,** and allow 40. It is simpler, but it leaves less room for `(` and
+  `[`, which policies use most.
 - **A limit on the number of `is`,** or on how deeply they nest. The first refuses a harmless row of them.
   The second says nothing about how much stands to the left of each.
 - **Evaluate on a larger stack too,** and allow more operators. `stacker`, which Cedar already uses to

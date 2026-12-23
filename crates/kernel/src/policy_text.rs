@@ -4,7 +4,8 @@
 //! Cedar works through a policy recursively, so how much of it Cedar can check depends on the stack
 //! of the thread it runs on. [`read`] makes the outcome depend on the text alone: it holds the text
 //! to fixed limits, and lets Cedar work on a stack that fits any policy within them. The limits also
-//! bound the work: what Cedar reads twice counts twice.
+//! bound the work: what Cedar reads twice counts twice, and what costs its parser the most, brackets
+//! and `if`s, has a limit of its own.
 
 use std::{panic, thread};
 
@@ -17,11 +18,15 @@ const MAX_LENGTH: usize = 32 * 1024;
 /// lengths.
 const MAX_NAME: usize = 1024;
 
-/// Longest id of an entity, in bytes: a policy can name every agent that a kernel accepts.
+/// Longest id of an entity, in bytes: a policy can name every agent that has a SPIFFE ID.
 const MAX_ID: usize = spiffe::MAX_ID_BYTES;
 
 /// Most brackets that may be open at once.
 const MAX_NESTING: usize = 32;
+
+/// Most opening brackets and `if`s in one policy, closed again or not. They cost Cedar's parser more
+/// than operators do. Of these, a `{` and an `if` cost the most, so each counts twice.
+const MAX_BRACKETS: usize = 64;
 
 /// Most operators, opening brackets and `if`s in one policy. Operators in a row nest as well:
 /// `a + b + c` is `(a + b) + c`.
@@ -62,6 +67,8 @@ struct Count {
     length: usize,
     /// The operators, opening brackets and `if`s of the current policy.
     operators: usize,
+    /// Its opening brackets and `if`s alone, each `{` and `if` counted twice.
+    brackets: usize,
 }
 
 /// Checks the limits in one pass over the tokens of `text`, which need not be valid Cedar.
@@ -101,6 +108,7 @@ fn check(text: &str) -> Result<(), KernelError> {
                 };
                 open.push((closing, count));
                 count.operators += 1;
+                count.brackets += if closing == b'}' { 2 } else { 1 };
                 operand_follows = true;
             }
             b")" | b"]" | b"}" => {
@@ -115,7 +123,12 @@ fn check(text: &str) -> Result<(), KernelError> {
                 }
                 count.operators += 1;
             }
-            b"if" | b"&&" | b"||" => {
+            b"if" => {
+                count.operators += 1;
+                count.brackets += 2;
+                operand_follows = true;
+            }
+            b"&&" | b"||" => {
                 count.operators += 1;
                 operand_follows = true;
             }
@@ -124,6 +137,7 @@ fn check(text: &str) -> Result<(), KernelError> {
             b";" => {
                 open.clear();
                 count.operators = 0;
+                count.brackets = 0;
             }
             _ => line += token.iter().filter(|byte| **byte == b'\n').count(),
         }
@@ -136,6 +150,13 @@ fn check(text: &str) -> Result<(), KernelError> {
             return Err(refused(format!(
                 "at line {line} of the added policies, a policy nests too deeply: at most \
                  {MAX_NESTING} brackets may be open at once"
+            )));
+        }
+        if count.brackets > MAX_BRACKETS {
+            return Err(refused(format!(
+                "at line {line} of the added policies, a policy holds too many brackets: at most \
+                 {MAX_BRACKETS} opening brackets and `if`s may be in one, each `{{` and `if` counted \
+                 twice; split it"
             )));
         }
         if count.operators > MAX_OPERATORS {
@@ -206,7 +227,7 @@ mod tests {
     use super::*;
     use crate::gate::{BASELINE_POLICIES, Facts, PolicyEngine};
 
-    /// Counts for two brackets, the ones open at the condition for one.
+    /// Holds two brackets, one of them a `{`. The other is closed before the condition.
     fn policy(condition: &str) -> String {
         format!("forbid (principal, action, resource) when {{ {condition} }};\n")
     }
@@ -220,6 +241,12 @@ mod tests {
     /// Holds `operators` operators and brackets.
     fn chained(operators: usize) -> String {
         policy(&format!("true{}", " && true".repeat(operators - 2)))
+    }
+
+    /// Holds brackets that count for `brackets`.
+    fn bracketed(brackets: usize) -> String {
+        let row = vec!["(true)"; brackets - 5].join(", ");
+        policy(&format!("[{row}].contains(true)"))
     }
 
     /// Tests `left` for a type and for what it belongs to.
@@ -267,6 +294,12 @@ mod tests {
             "policy error: at line 1 of the added policies, a policy nests too deeply: at most 32 \
              brackets may be open at once"
         );
+        PolicyEngine::new(&bracketed(64)).unwrap();
+        assert_eq!(
+            refusal(&bracketed(65)),
+            "policy error: at line 1 of the added policies, a policy holds too many brackets: at most \
+             64 opening brackets and `if`s may be in one, each `{` and `if` counted twice; split it"
+        );
         PolicyEngine::new(&chained(200)).unwrap();
         assert_eq!(
             refusal(&chained(201)),
@@ -293,8 +326,8 @@ mod tests {
         for operator in [
             "&&", "||", "!", "+", "-", "*", ".", " is ", "(", "[", "{", " if ",
         ] {
-            check(&operator.repeat(32)).unwrap();
-            let text = [operator, ")", "]", "}"].concat().repeat(201);
+            check(&[&"&&".repeat(199), operator].concat()).unwrap();
+            let text = [&"&&".repeat(200), operator].concat();
             let error = check(&text).unwrap_err().to_string();
             assert!(error.contains("grows too large"), "{operator}: {error}");
         }
@@ -304,6 +337,25 @@ mod tests {
         ] {
             check(&other.repeat(201)).unwrap();
         }
+    }
+
+    #[test]
+    fn brackets_and_ifs_have_a_limit_of_their_own() {
+        for (text, fit) in [
+            ("()", 64),
+            ("[]", 64),
+            ("{}", 32),
+            (" if ", 32),
+            ("([{}])", 16),
+            ("(true) && ", 64),
+        ] {
+            check(&text.repeat(fit)).unwrap();
+            let error = check(&text.repeat(fit + 1)).unwrap_err().to_string();
+            assert!(error.contains("holds too many brackets"), "{text}: {error}");
+        }
+        // Cedar's parser reads what stands to the left of an `is` only once.
+        let left = format!("[{}]", vec!["(true)"; 50].join(", "));
+        check(&policy(&format!("{left} is Sanitaire::Tool"))).unwrap();
     }
 
     #[test]
@@ -345,7 +397,8 @@ mod tests {
             "{\"is\": true, a: TEST}.a",
             "resource[ TEST].a.contains(true)",
         ] {
-            for levels in 1..=6 {
+            // Written out, more levels would hold too many brackets.
+            for levels in 1..=4 {
                 assert_eq!(
                     room(&in_each_other(levels, into, is_in)),
                     room(&in_each_other(levels, into, written_out)),
@@ -465,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_can_name_every_agent_that_a_kernel_accepts() {
+    fn a_policy_can_name_every_agent_that_has_a_spiffe_id() {
         let id = |length: usize| format!("{:a<length$}", "spiffe://example.org/");
         let forbids = |id: &str| {
             format!("forbid (principal == Sanitaire::Agent::\"{id}\", action, resource);")
@@ -486,7 +539,7 @@ mod tests {
 
     #[test]
     fn only_the_matching_bracket_closes_one() {
-        check(&"([{}])".repeat(30)).unwrap();
+        check(&"([{}])".repeat(16)).unwrap();
         for text in ["(]", "[)", "{)", "(}"] {
             check(&text.repeat(32)).unwrap();
             let error = check(&text.repeat(33)).unwrap_err().to_string();
@@ -496,7 +549,8 @@ mod tests {
 
     #[test]
     fn every_policy_counts_on_its_own() {
-        PolicyEngine::new(&[nested(32), chained(200), nested(32), chained(200)].concat()).unwrap();
+        let each = [nested(32), bracketed(64), chained(200)].concat();
+        PolicyEngine::new(&each.repeat(2)).unwrap();
         check(&"([{ && ;".repeat(201)).unwrap();
         check(BASELINE_POLICIES).unwrap();
     }
@@ -520,12 +574,14 @@ mod tests {
             format!("context.nope{}", " && true".repeat(197)),
             format!("context.nope{} == 1", " + 1".repeat(197)),
             format!(
-                "{}context.nope",
-                "if context.refined then true else ".repeat(98)
+                "{}context.nope{}",
+                "if context.refined then true else ".repeat(30),
+                " && true".repeat(137)
             ),
             format!(
-                "{}{{a: context.nope}} == {{a: true}}",
-                "if context.refined then true else ".repeat(97)
+                "{}{{a: context.nope{}}} == {{a: true}}",
+                "if context.refined then true else ".repeat(28),
+                " && true".repeat(139)
             ),
             in_each_other(5, IF, is_in).replacen("resource", "context.nope", 1),
         ] {

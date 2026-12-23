@@ -23,6 +23,12 @@ fn nested(levels: usize) -> String {
     )
 }
 
+/// A policy whose brackets count for `brackets`, each closed before the next one opens.
+fn bracketed(brackets: usize) -> String {
+    let row = vec!["(true)"; brackets - 5].join(", ");
+    format!("forbid (principal, action, resource) when {{ ![{row}].contains(true) }};")
+}
+
 /// A policy with `levels` tests for a type and a group, each to the left of the next.
 fn tests_in_each_other(levels: usize) -> String {
     let test = |left: &str| format!("{left} is Sanitaire::Tool in Sanitaire::Tool::\"x\"");
@@ -82,6 +88,11 @@ fn the_guard_blocks_what_it_must_check_while_a_policy_exceeds_a_limit() {
     for file in [".sanitaire/guard.toml", "app/.sanitaire/guard.toml"] {
         for (within, beyond, limit) in [
             (nested(32), nested(33), "a policy nests too deeply"),
+            (
+                bracketed(64),
+                bracketed(65),
+                "a policy holds too many brackets",
+            ),
             (
                 tests_in_each_other(6),
                 tests_in_each_other(7),

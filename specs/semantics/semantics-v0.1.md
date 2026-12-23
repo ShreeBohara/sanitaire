@@ -423,6 +423,7 @@ reads them quickly. A kernel MUST refuse them, before it parses them, if they ex
 | Length of a name or a string | 1,024 bytes |
 | Length of an entity's id | 2,048 bytes |
 | Brackets open at once: `(`, `[` and `{` | 32 |
+| Opening brackets and `if`s in one policy, each `{` and `if` counted twice | 64 |
 | Operators, opening brackets and `if`s in one policy | 200 |
 
 - The operators are `&&`, `||`, `!`, `+`, `-`, `*`, `.` and `is`. In a row, they nest as brackets do.
@@ -430,6 +431,8 @@ reads them quickly. A kernel MUST refuse them, before it parses them, if they ex
   Cedar reads `a is T in E` as `a is T && a in E`. Nested ones double again. The left side begins behind
   the innermost open bracket, or behind the last `&&`, `||`, `,`, `:`, `if`, `then` or `else` that stands
   directly in it. Outside of all brackets, an `is` has no left side.
+- The limit of 64 counts every opening bracket of a policy, whether it is closed again or not. What
+  stands to the left of an `is` counts once here.
 - An entity's id is a string directly behind `::`. The length of a string is that of the text between its
   quotes, as written.
 - The text is split as Cedar splits it: a `!=` holds no `!`, a `::` no `:`, and neither a string nor a

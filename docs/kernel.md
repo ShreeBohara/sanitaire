@@ -115,11 +115,13 @@ reads it:
 | Length of a name or a string | 1,024 bytes |
 | Length of an entity's id, as in `Sanitaire::Agent::"…"` | 2,048 bytes |
 | Brackets open at once: `(`, `[` and `{` | 32 |
+| Opening brackets and `if`s in one policy, each `{` and `if` counted twice | 64 |
 | Operators, opening brackets and `if`s in one policy | 200 |
 
 The operators are `&&`, `||`, `!`, `+`, `-`, `*`, `.` and `is`. What stands to the left of an `is` counts
-twice, because Cedar reads `a is T in E` as `a is T && a in E`. What strings and comments hold does not
-count as brackets or operators.
+twice in the operators and in the length, because Cedar reads `a is T in E` as `a is T && a in E`. Brackets
+and `if`s have a limit of their own as well, because they cost Cedar's parser more than operators do. What
+strings and comments hold does not count as brackets or operators.
 
 If anything exceeds a limit, the kernel accepts none of the added policies. The error names the limit, and
 the line unless the whole text is too long. A long condition can be made shorter:
