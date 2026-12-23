@@ -14,8 +14,9 @@ you. Credit is given in the advisory unless you prefer otherwise.
 
 ## What counts as a vulnerability
 
-Sanitaire is a security boundary. Beyond ordinary bugs (memory safety, injection, authentication),
-we treat any way to violate the guarantees in
+Sanitaire's guard is a filter, not a sandbox: a command that hides what it does can get past it
+([its limits](docs/guard.md#limits)). Beyond ordinary bugs (memory safety, injection,
+authentication), we treat any way to violate the guarantees in
 [`specs/semantics/semantics-v0.1.md`](specs/semantics/semantics-v0.1.md) as a vulnerability, for
 example:
 - a high-sensitivity credential reaching an exposed, infected or quarantined node (INV-1);

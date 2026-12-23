@@ -213,5 +213,5 @@ release-tag:
     git tag --sign --force "$tag" --message "Sanitaire ${tag#v}" "$commit"
     git push origin "refs/tags/$tag"
 
-# Everything CI runs, locally
+# Most of what CI runs, on this system (CONTRIBUTING.md says what it leaves out)
 ci: lint test codegen-check tla tla-witnesses lint-actions scan docs
