@@ -61,6 +61,9 @@ main() {
         "cargo install --locked --git https://github.com/ShreeBohara/sanitaire --tag v$version sanitaire-cli" ;;
     esac
 
+    # `mv` would put the program into it, and report success.
+    if [ -d "$folder/$program" ]; then stop "$folder/$program is a folder. Nothing was installed."; fi
+
     # An older installer is signed too, so it must not quietly take a newer program's place.
     case $wanted in '' | "$version") ;; *) stop "this one installs $version, not $wanted" ;; esac
     installed=$("$folder/$program" --version 2>/dev/null || :)

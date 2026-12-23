@@ -225,6 +225,14 @@ class Files(unittest.TestCase):
         self.assertIn("does not run on this system", said)
         self.assertEqual(self.installed(), [])
 
+    def test_a_folder_in_the_way_stops_it(self) -> None:
+        package(self.dist, self.version)
+        (self.folder / "home/.local/bin/sanitaire").mkdir(parents=True)
+        code, said = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn("is a folder", said)
+        self.assertEqual(self.installed(), [])
+
     def test_says_what_to_do_on_other_systems(self) -> None:
         package(self.dist, self.version)
         for system in ("Darwin x86_64", "Linux riscv64", "FreeBSD amd64"):
