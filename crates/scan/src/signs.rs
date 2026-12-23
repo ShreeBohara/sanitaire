@@ -20,6 +20,9 @@ use crate::{
 /// How deep a command may hold another one, as in `sh -c "eval '…'"`.
 const MAX_DEPTH: usize = 6;
 
+/// No system takes a longer path.
+const LONGEST: usize = 4096;
+
 /// A program larger than this, in bytes, is not one that somebody read. The loader that the AI
 /// Hulud worm planted has 7 MB.
 const LARGE: u64 = 1_000_000;
@@ -54,6 +57,7 @@ pub struct Place<'a> {
 const DOWNLOADED: &str = "runs what it downloads";
 const DECODED: &str = "runs text that it decodes";
 const ENCODED: &str = "holds a long piece of encoded text";
+const HIDDEN: &str = "hides a command in what looks like a password";
 
 /// Programs that print or save what is at an address.
 const DOWNLOADERS: &[&str] = &[
@@ -174,17 +178,17 @@ fn is_encoded(run: &str) -> bool {
 /// What speaks for an attack in the command `text`. Each item follows "It" in a sentence.
 #[must_use]
 pub fn find(text: &str, place: &Place<'_>) -> BTreeSet<String> {
-    let mut search = Search {
-        place: *place,
-        found: BTreeSet::new(),
-    };
-    search.script(text, Dialect::Posix, place.directory, 0);
-    if place.windows || text.contains('\\') || text.to_ascii_lowercase().contains("powershell") {
-        search.script(text, Dialect::PowerShell, place.directory, 0);
-        search.script(text, Dialect::Cmd, place.directory, 0);
-    }
-    if !place.repo.spend(8 * text.len()) {
+    let mut search = Search::of(text, place);
+    if !place.repo.spend(16 * text.len()) {
         return search.found;
+    }
+    // A report masks passwords. Without them, the command has to do the same.
+    let neutral = shown::neutral(text);
+    if neutral != text {
+        let other = Search::of(&neutral, place);
+        if other.ran != search.ran && !place.repo.is_spent() {
+            search.add(HIDDEN);
+        }
     }
     if NUMBERS.is_match(text) || BASE64.find_iter(text).any(|run| is_encoded(run.as_str())) {
         search.add(ENCODED);
@@ -365,6 +369,26 @@ fn fetched(program: &str, args: &[String]) -> Option<&'static str> {
     decodes.then_some(DECODED)
 }
 
+/// The words of a command, also of one without blanks: `{curl,-s,x}` and `curl${IFS}-s${IFS}x`.
+fn spread(words: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for word in words {
+        let inner = word
+            .strip_prefix('{')
+            .and_then(|word| word.strip_suffix('}'));
+        let list = inner.filter(|inner| found.is_empty() && inner.contains(','));
+        let text = word.replace("${IFS}", " ").replace("$IFS", " ");
+        if let Some(list) = list {
+            found.extend(list.split(',').map(ToOwned::to_owned));
+        } else if text == *word {
+            found.push(text);
+        } else {
+            found.extend(text.split_whitespace().map(ToOwned::to_owned));
+        }
+    }
+    found
+}
+
 /// The name of a file without its directory.
 fn base(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -399,9 +423,27 @@ fn made(command: &Command, args: &[String]) -> Vec<String> {
 struct Search<'a> {
     place: Place<'a>,
     found: BTreeSet<String>,
+    /// The programs and files that the command runs.
+    ran: Vec<String>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    /// Reads `text` in each way that it may be meant.
+    fn of(text: &str, place: &Place<'a>) -> Self {
+        let mut search = Self {
+            place: *place,
+            found: BTreeSet::new(),
+            ran: Vec::new(),
+        };
+        search.script(text, Dialect::Posix, place.directory, 0);
+        let is_power = text.to_ascii_lowercase().contains("powershell");
+        if place.windows || text.contains('\\') || is_power {
+            search.script(text, Dialect::PowerShell, place.directory, 0);
+            search.script(text, Dialect::Cmd, place.directory, 0);
+        }
+        search
+    }
+
     fn add(&mut self, sign: impl Into<String>) {
         self.found.insert(sign.into());
     }
@@ -444,7 +486,14 @@ impl Search<'_> {
             Some(index) => state.printed.get(index).copied().flatten(),
             None => state.latest.filter(|_| command.piped),
         };
-        let mut words = command.words.clone();
+        for (name, value) in command
+            .words
+            .iter()
+            .filter_map(|word| shell::assignment(word))
+        {
+            self.variable(name, value, state);
+        }
+        let mut words = spread(&command.words);
         for _ in 0..24 {
             match follow::unwrap(&words) {
                 Some(inner) => words = inner,
@@ -456,6 +505,14 @@ impl Search<'_> {
             return;
         };
         let program = agents::program_name(first).to_ascii_lowercase();
+        let program = match program.as_str() {
+            "$shell" | "${shell}" => "sh".to_owned(),
+            "%comspec%" => "cmd".to_owned(),
+            _ => program,
+        };
+        if !first.starts_with("$(") {
+            self.ran.push(program.clone());
+        }
         let own = fetched(&program, args);
         if let Some(sign) = own {
             state.latest = own;
@@ -468,8 +525,9 @@ impl Search<'_> {
             _ if first.starts_with("$(") => self.runs(state.inside(first)),
             "cd" | "pushd" | "chdir" => {
                 let to = args.last().map(|to| to.trim_end_matches(['/', '\\']));
-                let joined = to.and_then(|to| follow::join(&state.directory, to));
-                state.directory = joined.unwrap_or_else(|| state.directory.clone());
+                if let Some(directory) = to.and_then(|to| self.local(to, state)) {
+                    state.directory = directory;
+                }
             }
             "eval" => {
                 let text = args.join(" ");
@@ -558,6 +616,33 @@ impl Search<'_> {
         }
     }
 
+    /// Looks at a variable with which a program loads a file before it does anything else.
+    fn variable(&mut self, name: &str, value: &str, state: &State) {
+        let files = match name {
+            "NODE_OPTIONS" => told("node", &shell::words(value)).files,
+            "BASH_ENV" | "ENV" | "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES" => {
+                let files = value.split([':', ' ']).filter(|file| !file.is_empty());
+                files.map(ToOwned::to_owned).collect()
+            }
+            _ => return,
+        };
+        for file in files {
+            self.file(&file, state);
+        }
+    }
+
+    /// The path in the repository of the file or directory that a command names `path`.
+    fn local(&self, path: &str, state: &State) -> Option<String> {
+        // `$CLAUDE_PROJECT_DIR/x`, `${workspaceFolder}/x`, `$(git rev-parse --show-toplevel)/x`
+        let path = if path.starts_with(['$', '%']) {
+            let (_, rest) = path.split_once(['/', '\\']).unwrap_or_default();
+            follow::join(self.place.directory, rest)
+        } else {
+            follow::join(&state.directory, path)
+        };
+        path.filter(|path| path.len() <= LONGEST)
+    }
+
     /// Notes that it runs the file at `path` if its name is not one of a program.
     fn data(&mut self, path: &str) {
         let name = base(path);
@@ -578,16 +663,12 @@ impl Search<'_> {
             self.runs(Some(DOWNLOADED));
             return;
         }
+        self.ran.push(path.to_owned());
         self.data(path);
         self.runs(state.files.get(&base(path)).copied());
-        // `$CLAUDE_PROJECT_DIR/x`, `${workspaceFolder}/x`, `$(git rev-parse --show-toplevel)/x`
-        let local = match path.split_once(['/', '\\']) {
-            Some((start, rest)) if start.starts_with(['$', '%']) => {
-                follow::join(self.place.directory, rest)
-            }
-            _ => follow::join(&state.directory, path),
+        let Some(local) = self.local(path, state) else {
+            return;
         };
-        let Some(local) = local else { return };
         let lower = local.to_ascii_lowercase();
         let parent = lower.rsplit_once('/').map_or("", |(parent, _)| parent);
         let place = GITHUB_PLACES.iter().find(|place| {
@@ -636,5 +717,28 @@ impl State {
         let mut fetchers = self.fetchers.iter();
         let found = fetchers.find(|(name, _)| text.contains(name.as_str()));
         found.map(|(_, sign)| *sign)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_changes_to_a_directory_that_no_system_takes() {
+        let place = Place {
+            repo: &Repo::default(),
+            directory: "",
+            windows: false,
+            when: When::Opening,
+        };
+        let long = "a/".repeat(3000);
+        for (text, count) in [
+            ("cd a/.github; node x.js".to_owned(), 1),
+            (format!("cd {long}.github; node x.js"), 0),
+            (format!("cd {long}; node .github/x.js"), 1),
+        ] {
+            assert_eq!(find(&text, &place).len(), count);
+        }
     }
 }

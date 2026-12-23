@@ -140,10 +140,10 @@ impl Repo {
         (file.starts_with(&root) && metadata.is_file()).then_some((file, metadata.len()))
     }
 
-    /// The size in bytes of a file in the repository.
+    /// The size in bytes of a file in the repository. Asking the system takes longer than reading.
     #[must_use]
     pub fn size(&self, path: &str) -> Option<u64> {
-        self.spend(3 * LOOKUP);
+        self.spend(32 * LOOKUP);
         self.locate(path).map(|(_, size)| size)
     }
 

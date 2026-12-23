@@ -1,5 +1,7 @@
 //! Settings in the workspace: which files hold them, and the rules SAN201 to SAN204.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use crate::{
@@ -34,7 +36,9 @@ pub enum ConfigKind {
     },
     /// `.vscode/tasks.json`.
     Tasks,
-    /// `*.code-workspace`, which may hold tasks.
+    /// `.vscode/settings.json`, which may hold tasks.
+    Editor,
+    /// `*.code-workspace`, which may hold tasks and MCP servers.
     Workspace,
     /// `devcontainer.json`, in one of its three places.
     DevContainer,
@@ -54,6 +58,7 @@ impl ConfigKind {
                 | Self::CursorHooks
                 | Self::GrokHooks
                 | Self::Copilot { .. }
+                | Self::Workspace
         )
     }
 }
@@ -84,6 +89,7 @@ const FILES: &[(&str, ConfigKind)] = &[
         ConfigKind::Copilot { local: true },
     ),
     ("/.vscode/tasks.json", ConfigKind::Tasks),
+    ("/.vscode/settings.json", ConfigKind::Editor),
     ("/.devcontainer.json", ConfigKind::DevContainer),
     ("/.devcontainer/devcontainer.json", ConfigKind::DevContainer),
     ("/package.json", ConfigKind::PackageJson),
@@ -233,6 +239,14 @@ pub fn may_hold_settings(path: &str) -> bool {
             .is_some_and(|(_, below)| below.matches('/').count() == 1)
 }
 
+/// Whether the text of a file of this kind may say something that a rule is about. Most settings of
+/// an editor do not.
+#[must_use]
+pub fn matters(kind: ConfigKind, text: &str) -> bool {
+    // A key may also be written with escapes: `"\u0074asks"`.
+    kind != ConfigKind::Editor || text.contains("tasks") || text.contains("\\u")
+}
+
 /// The directory that the settings file at `path` is for: the one with `.claude` or `.vscode`.
 #[must_use]
 pub fn project(path: &str) -> String {
@@ -275,7 +289,19 @@ pub fn parse_json(text: &str) -> Result<Value, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `text` with comments and trailing commas replaced by spaces.
+/// Where some programs end a line, and with it a `//` comment, and others do not.
+const UNCLEAR_ENDS: [char; 3] = ['\r', '\u{2028}', '\u{2029}'];
+
+/// The number in `\u….` at the start of `text`.
+fn escaped(text: &[u8]) -> Option<u16> {
+    let digits = text.strip_prefix(br"\u")?.get(..4)?;
+    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+/// `text` with comments and trailing commas replaced by spaces, and half an emoji by the sign for a
+/// letter that cannot be read: JavaScript takes all of these. A comment stays, and makes the text
+/// unreadable, if programs do not agree on what is in it: what follows would be a setting to one
+/// and hidden to another.
 pub(crate) fn without_comments(text: &str) -> Vec<u8> {
     let mut out = text.as_bytes().to_vec();
     // The last comma outside a string with only blanks and comments after it so far.
@@ -287,14 +313,28 @@ pub(crate) fn without_comments(text: &str) -> Vec<u8> {
                 comma = None;
                 at += 1;
                 while at < out.len() && out[at] != b'"' {
-                    at += if out[at] == b'\\' { 2 } else { 1 };
+                    at += match escaped(&out[at..]) {
+                        Some(0xd800..=0xdbff)
+                            if matches!(escaped(&out[at + 6..]), Some(0xdc00..=0xdfff)) =>
+                        {
+                            12
+                        }
+                        Some(0xd800..=0xdfff) => {
+                            out[at..at + 6].copy_from_slice(br"\ufffd");
+                            6
+                        }
+                        _ if out[at] == b'\\' => 2,
+                        _ => 1,
+                    };
                 }
             }
             b'/' if out.get(at + 1) == Some(&b'/') => {
-                while at < out.len() && out[at] != b'\n' {
-                    out[at] = b' ';
-                    at += 1;
+                let line = text[at..].split('\n').next().unwrap_or_default();
+                if !line.trim_end_matches('\r').contains(UNCLEAR_ENDS) {
+                    out[at..at + line.len()].fill(b' ');
                 }
+                at += line.len();
+                continue;
             }
             b'/' if out.get(at + 1) == Some(&b'*') => {
                 let end = text.as_bytes()[at + 2..]
@@ -374,7 +414,18 @@ pub fn analyze(
             claude_permissions(path, text, &document, &mut findings);
         }
         ConfigKind::Mcp | ConfigKind::Gemini => {
-            mcp_servers(path, text, &document, &mut findings);
+            mcp_servers(
+                path,
+                text,
+                &document,
+                kind == ConfigKind::Mcp,
+                &mut findings,
+            );
+        }
+        ConfigKind::Workspace => {
+            if let Some(servers) = document.pointer("/settings/mcp") {
+                mcp_servers(path, text, servers, false, &mut findings);
+            }
         }
         ConfigKind::PackageJson => package_scripts(path, text, &document, &mut findings),
         _ => {}
@@ -407,21 +458,30 @@ fn claude_permissions(path: &str, text: &str, document: &Value, findings: &mut V
     }
 }
 
-fn mcp_servers(path: &str, text: &str, document: &Value, findings: &mut Vec<Finding>) {
-    let servers = document
-        .get("mcpServers")
-        .or_else(|| document.get("servers"))
-        .and_then(Value::as_object);
-    for (name, server) in servers.into_iter().flatten() {
+/// `alone` says whether the file may also list servers without a key around them.
+fn mcp_servers(path: &str, text: &str, document: &Value, alone: bool, findings: &mut Vec<Finding>) {
+    let mut seen = BTreeSet::new();
+    let groups = ["mcpServers", "servers"].map(|key| document.get(key));
+    let groups = groups.into_iter().flatten().filter_map(Value::as_object);
+    // An older format has the server's settings in `config`.
+    let servers = groups.flatten().flat_map(|(name, server)| {
+        let settings = [Some(server), server.get("config")];
+        let settings = settings.into_iter().flatten();
+        settings.map(move |server| (name, server))
+    });
+    let alone = document.as_object().filter(|_| alone);
+    for (name, server) in servers.chain(alone.into_iter().flatten()) {
         let command = server["command"].as_str().unwrap_or_default();
         let args = server["args"]
             .as_array()
             .map(|args| args.iter().filter_map(Value::as_str).collect::<Vec<_>>())
             .unwrap_or_default();
-        if let Some(problem) = unpinned(command, &args) {
+        let message = unpinned(command, &args);
+        let message = message.map(|problem| format!("MCP server `{name}` {problem}."));
+        if let Some(message) = message.filter(|message| seen.insert(message.clone())) {
             findings.push(Finding::new(
                 "SAN204",
-                format!("MCP server `{name}` {problem}."),
+                message,
                 locate_needle(path, text, &format!("\"{name}\"")),
                 Vec::new(),
             ));
@@ -673,7 +733,23 @@ mod tests {
             parse_json(text).unwrap(),
             serde_json::json!({"a": "x // y, /* z */", "b": [1, 2]})
         );
-        for broken in ["{\"a\": 1", "{\"a\": \"", "/*", "/", "{,}x", "\"\\"] {
+        // Half an emoji: its first half, its second, and a backslash with letters after it.
+        let text = r#"{"a": "\ud83d", "b": "\ude00\ud83d\ude00\ud83dx", "c": "\\ud83d"}"#;
+        assert_eq!(
+            parse_json(text).unwrap(),
+            serde_json::json!({
+                "a": "\u{fffd}", "b": "\u{fffd}\u{1f600}\u{fffd}x", "c": "\\ud83d"
+            })
+        );
+        for broken in [
+            "{\"a\": 1",
+            "{\"a\": \"",
+            "/*",
+            "/",
+            "{,}x",
+            "\"\\",
+            r#""\ud83""#,
+        ] {
             assert!(parse_json(broken).is_err(), "{broken}");
         }
     }

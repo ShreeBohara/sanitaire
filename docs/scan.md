@@ -169,10 +169,10 @@ repositories of stolen accounts. SAN205 reports these commands:
 |---|---|---|
 | Claude Code: `.claude/settings.json` | [Hooks](https://code.claude.com/docs/en/hooks) at `SessionStart` and `InstructionsLoaded`. `statusLine`, `fileSuggestion`, `apiKeyHelper`, `otelHeadersHelper`, `awsAuthRefresh`, `awsCredentialExport` and `gcpAuthRefresh`. Servers in `.mcp.json` that [these settings approve](https://code.claude.com/docs/en/mcp#project-server-approvals-and-workspace-trust) | Trust in the folder, and [none with `claude -p`](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder) |
 | Gemini CLI: `.gemini/settings.json` | [Hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md) at `SessionStart`. `tools.discoveryCommand`, `mcp.serverCommand` and [MCP servers](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) | [Trust in the folder](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/trusted-folders.md), if that is on, as it is [by default](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) |
-| Cursor, now named Grok Build: `.cursor/hooks.json` | [Hooks](https://docs.grok.com/build/agents-window/hooks) at `sessionStart` and `workspaceOpen` | [None by default](https://docs.grok.com/build/agents-window/agent/security) |
+| Cursor, [now named Grok Build](https://cursor.com/changelog): `.cursor/hooks.json` | [Hooks](https://docs.grok.com/build/agents-window/hooks) at `sessionStart` and `workspaceOpen` | [None by default](https://docs.grok.com/build/agents-window/agent/security) |
 | Grok Build in the terminal: `.grok/hooks/*.json` | [Hooks](https://docs.grok.com/build/features/hooks) at `SessionStart` | Trust in the folder |
 | GitHub Copilot: `.github/hooks/*.json`, `.github/copilot/settings.json` | [Hooks](https://docs.github.com/en/copilot/reference/hooks-reference) at `sessionStart` | [Trust in the folder](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
-| VS Code: `.vscode/tasks.json`, `*.code-workspace` | [Tasks](https://code.visualstudio.com/docs/debugtest/tasks) with `runOn` set to `folderOpen` or `worktreeCreated`, and the tasks they depend on | [Trust in the folder](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust), and once whether tasks may start by themselves |
+| VS Code: `.vscode/tasks.json`, `.vscode/settings.json`, `*.code-workspace` | [Tasks](https://code.visualstudio.com/docs/debugtest/tasks) with `runOn` set to `folderOpen` or `worktreeCreated`, and the tasks they depend on | [Trust in the folder](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust), and once whether tasks may start by themselves |
 | Dev containers: `devcontainer.json` | [`initializeCommand`](https://github.com/devcontainers/spec/blob/main/docs/specs/devcontainerjson-reference.md), which runs outside of the container | Trust in the folder, in VS Code |
 
 Hooks in `.claude/settings.json` also run in
@@ -190,13 +190,15 @@ command:
 - runs a program larger than 1 MB, unless a package manager made it;
 - holds a long piece of encoded text, invisible characters, or enough blanks to push the rest out of
   sight;
+- hides a command in what looks like a password;
 - opens a shell for another machine;
 - is a VS Code task that shows up neither in the list of tasks nor on the screen.
 
 Other commands are reported only with such a sign:
 - hooks at other moments of a session. A note counts them;
-- MCP servers in `.mcp.json`, `.github/mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json` and
-  `.roo/mcp.json`, unless Claude Code's settings approve them. Claude Code asks about each server.
+- MCP servers in `.mcp.json`, `.github/mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`,
+  `.roo/mcp.json` and `*.code-workspace`, unless Claude Code's settings approve them. Claude Code
+  asks about each server.
   [VS Code](https://code.visualstudio.com/docs/agents/concepts/trust-and-safety),
   [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
   and [Grok Build in the terminal](https://docs.grok.com/build/features/mcp-servers) ask only for trust
@@ -219,13 +221,21 @@ These settings can start a program too, but the scanner does not read them. A no
   IDEs.
 
 We tried this on 1,012 settings files from public repositories, picked because they hold hooks,
-tasks, containers and the like. It found 1,017 commands at medium and 3 at high. Those 3 are attacks:
+tasks, containers and the like. It found 1,018 commands at medium and 3 at high. Those 3 are attacks:
 they run JavaScript in a file named as a font.
 
-A finding shows the command letter by letter, on one line, with these exceptions. What looks like a
-credential is masked, and so is what a helper such as `apiKeyHelper` prints. Invisible characters are
-spelled out. A command over 1,000 characters is shown without its middle. The start of the command's
-SHA-256 then follows it.
+A finding shows the command letter by letter, on one line. A folder, variables or a shell of its own
+that the settings give it are shown as part of it: `cd web && export PORT=80 && node server.js`.
+There are these exceptions:
+- What looks like a credential is masked: by its form, or by the name of its variable, option or
+  header, as in `API_KEY=…`. So is what a helper such as `apiKeyHelper` prints. A password with
+  blanks in it may be masked only in part. A command that puts in the value, as in
+  `API_KEY=$(pass show key)`, is shown.
+- Invisible characters are spelled out.
+- A command over 1,000 characters is shown without its middle.
+
+The start of the command's SHA-256 then follows it. If only a password is masked, there is none,
+because a short password could be guessed from it.
 
 ## Files that could not be analyzed
 
@@ -350,13 +360,14 @@ What it does not see:
 - **Settings and CI together.** Permissions in the repository's `.claude/settings.json` are reported
   on their own, not added to the agents that CI starts.
 - **What a start-up command does.** SAN205 shows the command. It does not read the script that the
-  command runs, or what `npm run` starts. An attack without any of the signs stays at medium.
+  command runs, or what `npm run` starts. An attack without any of the signs stays at medium. What VS
+  Code puts in for `${input:…}` and `${command:…}` is not followed.
 - **Other settings that run a program:**
   - the settings that only get a note, and hooks of Codex, which
     [asks about each](https://learn.chatgpt.com/docs/hooks);
   - hooks that call an address or a model instead of a command, and hooks of skills, subagents and
     plugins;
-  - variables that a settings file sets for other programs, such as `NODE_OPTIONS`;
+  - variables that `env` in Claude Code's settings sets for every program, such as `NODE_OPTIONS`;
   - extensions of VS Code, and
     [paths of programs](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust) in
     `.vscode/settings.json`;

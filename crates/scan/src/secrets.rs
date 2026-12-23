@@ -4,7 +4,7 @@
 //! that coding agents read, and that infostealers now harvest. They are deliberately narrow; a
 //! general secret scanner such as gitleaks belongs in pre-commit and CI as well.
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 use regex::{Captures, Regex};
 
@@ -52,7 +52,7 @@ static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
         ),
         (
             PASSWORD,
-            r#"(?i)(?P<flag>\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ]|\B-password[= ])\\?['"]?(?P<value>[^\s'"$]{6,})"#,
+            r#"(?i)(?P<flag>\bPGPASSWORD=|\bMYSQL_PWD=|--password[= ]|\B-password[= ])\\?['"]?(?P<value>[^\s'"$`]{6,})"#,
             named,
         ),
         // A short option is a password only after a program that reads it so: `-parallel`,
@@ -320,6 +320,12 @@ const PASSWORD_PROGRAMS: &[&str] = &[
 /// literals (`${VAR}`, `$VAR`, `${{ secrets.X }}`, `env:` lookups) never match.
 #[must_use]
 pub fn find(text: &str) -> Vec<Secret> {
+    let found = matches(text).into_iter();
+    found.map(|(secret, _)| secret).collect()
+}
+
+/// The same, with the place of each: without the name of the option before a password.
+fn matches(text: &str) -> Vec<(Secret, Range<usize>)> {
     if !may_hold_secret(text) {
         return Vec::new();
     }
@@ -334,21 +340,33 @@ pub fn find(text: &str) -> Vec<Secret> {
                     let all = hit.get(0)?;
                     let start = hit.name("flag").map_or(all.start(), |flag| flag.start());
                     // Never show any of a password, only what stands before it.
-                    let shown = hit.name("value").map_or(all.end(), |value| value.start());
-                    Some(Secret {
+                    let value = hit.name("value");
+                    let shown = value.map_or(all.end(), |value| value.start());
+                    let secret = Secret {
                         kind: detector.kind,
                         redacted: redact(
                             text[start..shown].trim_end_matches(['"', '\'', '\\', ' ']),
                         ),
                         offset: start,
                         length: all.end() - start,
-                    })
+                    };
+                    Some((secret, value.unwrap_or(all).range()))
                 })
         })
         .collect::<Vec<_>>();
-    found.sort_by_key(|secret| secret.offset);
-    found.dedup_by_key(|secret| secret.offset);
+    found.sort_by_key(|(secret, _)| secret.offset);
+    found.dedup_by_key(|(secret, _)| secret.offset);
     found
+}
+
+/// The parts of `text` that [`mask`] hides.
+pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
+    let users = URL_USERINFO.captures_iter(text).filter_map(|hit| {
+        let user = hit.name("scheme")?.end()..hit.get(0)?.end() - 1;
+        Some(user)
+    });
+    let found = matches(text).into_iter().map(|(_, value)| value);
+    users.chain(found).collect()
 }
 
 /// `text` with credentials masked, safe to print: the userinfo of any URL (`scheme://user:pass@`)

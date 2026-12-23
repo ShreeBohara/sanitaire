@@ -25,6 +25,7 @@ pub mod config;
 pub mod follow;
 pub mod gate;
 pub mod json;
+mod launch;
 pub mod reach;
 pub mod report;
 pub mod sarif;
@@ -34,6 +35,7 @@ mod shown;
 pub mod signs;
 pub mod startup;
 pub mod suppress;
+mod tasks;
 pub mod text;
 pub mod versions;
 pub mod workflow;
@@ -525,14 +527,23 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
             config::kind_of(&name).map(|kind| (path.clone(), name, kind))
         })
         .collect::<Vec<_>>();
-    // Claude Code's settings say which servers of an `.mcp.json` start without a question.
-    settings.sort_by_key(|(_, _, kind)| !matches!(kind, ConfigKind::ClaudeSettings { .. }));
+    // Claude Code's settings say which servers of an `.mcp.json` start without a question, and an
+    // editor's settings belong to the `tasks.json` beside them.
+    settings.sort_by_cached_key(|(_, name, kind)| match kind {
+        ConfigKind::ClaudeSettings { .. } => (0, String::new(), 0),
+        ConfigKind::Editor => (1, config::project(name), 0),
+        ConfigKind::Tasks => (1, config::project(name), 1),
+        _ => (2, String::new(), 0),
+    });
     // With a limit of its own: workflows cannot use up the work that is left for settings.
     let repo = Repo::new(root, Vec::new());
     let mut startup = Startup::new(&repo);
     for (path, name, kind) in settings {
-        collected.files_scanned += 1;
         let (text, problem) = read(root, &path);
+        if problem.is_none() && !config::matters(kind, &text) {
+            continue;
+        }
+        collected.files_scanned += 1;
         let is_tracked = || tracked.contains(&name);
         let (found, error) = config::analyze(&name, &text, kind, is_tracked);
         collected.findings.extend(found);
@@ -540,6 +551,9 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
         if let Some(message) = problem.or(error).or(unread) {
             walk.fail(name, message);
         }
+    }
+    for (name, message) in startup.finish() {
+        walk.fail(name, message);
     }
     collected.findings.extend(startup.findings);
     collected.notes.extend(startup.notes);

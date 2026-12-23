@@ -11,10 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     config::{self, ConfigKind},
     follow::Repo,
-    json::{Json, Lines, Value},
-    report::{Finding, Note, Severity},
+    json::{Json, Lines},
+    launch::{Launch, launches, plain, servers, words},
+    report::{Finding, Location, Note, Severity},
     shown::{self, name},
     signs::{self, Place, When},
+    tasks::{Tasks, names, runs_itself},
 };
 
 /// What these products ask before anything here runs.
@@ -43,27 +45,6 @@ const CONTAINER_COMMANDS: &[(&str, When)] = &[
     ("postAttachCommand", When::InContainer),
 ];
 
-/// A command, for all systems or for one.
-#[derive(Debug, PartialEq, Eq)]
-struct Launch {
-    system: Option<&'static str>,
-    windows: bool,
-    /// Whether it prints a credential.
-    is_helper: bool,
-    text: String,
-}
-
-impl Launch {
-    fn everywhere(text: String) -> Self {
-        Self {
-            system: None,
-            windows: false,
-            is_helper: false,
-            text,
-        }
-    }
-}
-
 /// The MCP servers in an `.mcp.json` that Claude Code's settings beside it approve.
 #[derive(Debug, Default)]
 struct Approvals {
@@ -74,91 +55,52 @@ struct Approvals {
     rejected: BTreeSet<String>,
 }
 
+/// The place of the first byte of `.vscode/settings.json`, whose tasks VS Code puts together with
+/// those of the `tasks.json` beside it.
+const EDITOR: usize = usize::MAX / 2;
+
+/// The tasks in a `.vscode/settings.json`.
+struct Editor {
+    path: String,
+    lines: Lines,
+    /// The directory that they are for.
+    directory: String,
+    tasks: Json,
+}
+
 /// A settings file.
 struct File<'f> {
     path: &'f str,
     lines: Lines,
+    /// The settings of the editor that belong to it.
+    editor: Option<(String, Lines)>,
     /// The directory that the settings are for.
     directory: String,
     /// The messages about it so far. The same command for the same event is reported once.
     seen: BTreeSet<String>,
 }
 
+impl File<'_> {
+    fn locate(&self, at: usize) -> Location {
+        match &self.editor {
+            Some((path, lines)) if at >= EDITOR => lines.locate(path, at - EDITOR),
+            _ => self.lines.locate(self.path, at),
+        }
+    }
+}
+
 /// The search for commands in all settings of a repository.
 pub struct Startup<'r> {
     repo: &'r Repo,
     approvals: BTreeMap<String, Approvals>,
+    /// The last one, until it is clear whether there is a `tasks.json` beside it.
+    editor: Option<Editor>,
+    /// The files that were not read after all, and why.
+    unread: Vec<(String, String)>,
     /// The commands that run by themselves.
     pub findings: Vec<Finding>,
     /// What runs later.
     pub notes: Vec<Note>,
-}
-
-/// The text of a string. VS Code also takes `{"value": …, "quoting": …}` and lists of parts.
-fn plain(value: &Json) -> String {
-    match &value.value {
-        Value::Text(text) => text.clone(),
-        Value::List(items) => items.iter().map(plain).collect::<Vec<_>>().join(" "),
-        Value::Object(_) => value.get("value").map(plain).unwrap_or_default(),
-        Value::True | Value::Other => String::new(),
-    }
-}
-
-/// Words as one line that a shell reads as the same words.
-fn line(words: &[Json]) -> String {
-    let quoted = words.iter().map(|word| {
-        let word = plain(word);
-        let safe = |c: char| c.is_alphanumeric() || "-_./=:@%+,~${}".contains(c);
-        if !word.is_empty() && word.chars().all(safe) {
-            word
-        } else {
-            format!("'{}'", word.replace('\'', r"'\''"))
-        }
-    });
-    quoted.collect::<Vec<_>>().join(" ")
-}
-
-/// The command of a hook, task or server, with its arguments, for each system that has its own.
-fn launches(entry: &Json) -> Vec<Launch> {
-    const KEYS: &[(&str, Option<&str>)] = &[
-        ("command", None),
-        ("exec", None),
-        ("bash", None),
-        ("linux", Some("Linux")),
-        ("osx", Some("macOS")),
-        ("windows", Some("Windows")),
-        ("powershell", Some("Windows")),
-    ];
-    let shell = entry.text_of("shell").unwrap_or_default();
-    let mut found: Vec<Launch> = Vec::new();
-    for (key, system) in KEYS {
-        let Some(own) = entry.get(key) else { continue };
-        // In VS Code, a system has an object that replaces some of the task's fields.
-        let is_object = system.is_some() && !own.entries().is_empty();
-        let part = |name| {
-            let replaced = own.get(name).filter(|_| is_object);
-            replaced.or_else(|| entry.get(name))
-        };
-        let command = if is_object {
-            part("command")
-        } else {
-            Some(own)
-        };
-        let args = part("args").map(Json::items).unwrap_or_default();
-        let mut text = command.map(plain).unwrap_or_default();
-        if !args.is_empty() {
-            text = format!("{text} {}", line(args));
-        }
-        if !text.trim().is_empty() && !found.iter().any(|launch| launch.text == text) {
-            found.push(Launch {
-                system: *system,
-                windows: *system == Some("Windows") || shell.eq_ignore_ascii_case("powershell"),
-                is_helper: false,
-                text,
-            });
-        }
-    }
-    found
 }
 
 /// A hook of any agent, with its event and matcher.
@@ -221,76 +163,6 @@ fn list(items: impl IntoIterator<Item = String>) -> String {
     }
 }
 
-/// The name of a task, by which others depend on it.
-fn label(task: &Json) -> String {
-    let own = task.text_of("label").or_else(|| task.text_of("taskName"));
-    let kind = task.text_of("type").unwrap_or("task");
-    match (own, task.text_of("script")) {
-        (Some(own), _) => own.to_owned(),
-        (None, Some(script)) => format!("{kind}: {script}"),
-        (None, None) => kind.to_owned(),
-    }
-}
-
-/// What a task without a command runs, if VS Code or an extension has the command.
-fn known_task(task: &Json) -> Option<String> {
-    const OTHER: &[&str] = &[
-        "type",
-        "label",
-        "group",
-        "detail",
-        "dependsOn",
-        "dependsOrder",
-        "runOptions",
-        "presentation",
-        "problemMatcher",
-    ];
-    let kind = task.text_of("type")?;
-    match kind {
-        "shell" | "process" => None,
-        "npm" => {
-            let script = task.text_of("script").unwrap_or_default();
-            Some(format!("npm run {script}"))
-        }
-        _ => {
-            let details = task.entries().iter();
-            let details = details.filter(|(key, _)| !OTHER.contains(&key.as_str()));
-            let details = details.map(|(_, value)| plain(value));
-            let details = details.filter(|text| !text.is_empty()).collect::<Vec<_>>();
-            Some(format!("{kind}: {}", details.join(" ")))
-        }
-    }
-}
-
-/// The names in `dependsOn`: a name, a task by its type, or a list of these.
-fn names(wanted: &Json) -> Vec<String> {
-    match &wanted.value {
-        Value::Text(text) => vec![text.clone()],
-        Value::List(items) => items.iter().flat_map(names).collect(),
-        Value::Object(_) => vec![label(wanted)],
-        Value::True | Value::Other => Vec::new(),
-    }
-}
-
-/// When VS Code runs a task by itself, if it does. It asks about trust in the folder, and once for
-/// all folders whether tasks may start by themselves.
-fn runs_itself(task: &Json) -> Option<&'static str> {
-    let options = task.get("runOptions");
-    let on = options.and_then(|options| options.text_of("runOn"));
-    match on?.to_ascii_lowercase().as_str() {
-        "folderopen" => Some("when the folder is opened"),
-        "worktreecreated" => Some("when a Git worktree is created"),
-        _ => None,
-    }
-}
-
-/// Whether nobody sees a task: neither in the list of tasks nor, while it runs, on the screen.
-fn is_hidden(task: &Json) -> bool {
-    let presentation = task.get("presentation");
-    let reveal = presentation.and_then(|presentation| presentation.text_of("reveal"));
-    task.is_true("hide") && reveal.is_some_and(|reveal| reveal.eq_ignore_ascii_case("never"))
-}
-
 impl<'r> Startup<'r> {
     /// Starts a search in the files of `repo`.
     #[must_use]
@@ -298,6 +170,8 @@ impl<'r> Startup<'r> {
         Self {
             repo,
             approvals: BTreeMap::new(),
+            editor: None,
+            unread: Vec::new(),
             findings: Vec::new(),
             notes: Vec::new(),
         }
@@ -305,7 +179,8 @@ impl<'r> Startup<'r> {
 
     /// Searches one file. `tracked` says whether it is under version control: personal settings
     /// that are not come from the person who opens the repository. Claude Code's settings have to
-    /// come before the `.mcp.json` beside them. Returns why the file could not be read, if so.
+    /// come before the `.mcp.json` beside them, and an editor's right before the `tasks.json`; at
+    /// the end, call [`finish`](Self::finish). Returns why the file could not be read, if so.
     pub fn analyze(
         &mut self,
         path: &str,
@@ -323,41 +198,101 @@ impl<'r> Startup<'r> {
         let file = &mut File {
             path,
             lines: Lines::new(text),
+            editor: None,
             directory: config::project(path),
             seen: BTreeSet::new(),
         };
-        if kind == ConfigKind::CursorRule {
-            self.rule(file, text);
-        } else {
-            let settings = match Json::parse(text) {
-                Ok(settings) => settings,
-                Err(message) => return Some(message),
-            };
-            match kind {
-                ConfigKind::ClaudeSettings { .. } => self.claude(file, &settings),
-                ConfigKind::Gemini => self.gemini(file, &settings),
-                ConfigKind::CursorHooks => {
-                    let asked = "by default without a question";
-                    self.hooks(file, &settings, "Cursor", asked);
-                }
-                ConfigKind::GrokHooks => self.hooks(file, &settings, "Grok Build", TRUSTED),
-                ConfigKind::Copilot { .. } => {
-                    self.hooks(file, &settings, "GitHub Copilot", TRUSTED);
-                }
-                ConfigKind::Mcp => self.mcp(file, &settings),
-                ConfigKind::Tasks => self.tasks(file, &settings),
-                ConfigKind::Workspace => {
-                    if let Some(tasks) = settings.get("tasks") {
-                        self.tasks(file, tasks);
-                    }
-                }
-                ConfigKind::DevContainer => self.container(file, &settings),
-                ConfigKind::CursorRule | ConfigKind::PackageJson => {}
-            }
+        let editor = self.editor.as_ref();
+        let belongs = editor.is_some_and(|editor| editor.directory == file.directory);
+        if kind != ConfigKind::Tasks || !belongs {
+            self.editor();
         }
+        let found = if kind == ConfigKind::CursorRule {
+            self.rule(file, text);
+            Ok(())
+        } else {
+            self.settings(file, text, kind)
+        };
+        found.err().or_else(|| self.spent())
+    }
+
+    /// Searches what is left when all files were here. Returns the files that could not be read
+    /// after all, and why.
+    pub fn finish(&mut self) -> Vec<(String, String)> {
+        self.editor();
+        std::mem::take(&mut self.unread)
+    }
+
+    /// Searches the editor's settings that turned out to have no `tasks.json` beside them.
+    fn editor(&mut self) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let path = editor.path.clone();
+        let file = &mut File {
+            path: "",
+            lines: Lines::new(""),
+            editor: Some((editor.path, editor.lines)),
+            directory: editor.directory,
+            seen: BTreeSet::new(),
+        };
+        self.tasks(file, &editor.tasks);
+        self.unread
+            .extend(self.spent().map(|problem| (path, problem)));
+    }
+
+    fn spent(&self) -> Option<String> {
         self.repo.is_spent().then(|| {
             "reading the commands in all settings takes more work than one scan does".to_owned()
         })
+    }
+
+    fn settings(
+        &mut self,
+        file: &mut File<'_>,
+        text: &str,
+        kind: ConfigKind,
+    ) -> Result<(), String> {
+        let first = if kind == ConfigKind::Editor {
+            EDITOR
+        } else {
+            0
+        };
+        let settings = Json::parse_from(text, first)?;
+        match kind {
+            ConfigKind::ClaudeSettings { .. } => self.claude(file, &settings),
+            ConfigKind::Gemini => self.gemini(file, &settings),
+            ConfigKind::CursorHooks => {
+                let asked = "by default without a question";
+                self.hooks(file, &settings, "Cursor", asked);
+            }
+            ConfigKind::GrokHooks => self.hooks(file, &settings, "Grok Build", TRUSTED),
+            ConfigKind::Copilot { .. } => {
+                self.hooks(file, &settings, "GitHub Copilot", TRUSTED);
+            }
+            ConfigKind::Mcp => self.mcp(file, &settings),
+            ConfigKind::Tasks => {
+                let mut settings = settings.expanded(None)?;
+                if let Some(editor) = self.editor.take() {
+                    settings = editor.tasks.merged(&settings);
+                    file.editor = Some((editor.path, editor.lines));
+                }
+                self.tasks(file, &settings);
+            }
+            ConfigKind::Editor => {
+                let settings = settings.expanded(Some("tasks"))?;
+                self.editor = settings.get("tasks").map(|tasks| Editor {
+                    path: file.path.to_owned(),
+                    lines: file.lines.clone(),
+                    directory: file.directory.clone(),
+                    tasks: tasks.clone(),
+                });
+            }
+            ConfigKind::Workspace => self.workspace(file, &settings)?,
+            ConfigKind::DevContainer => self.container(file, &settings),
+            ConfigKind::CursorRule | ConfigKind::PackageJson => {}
+        }
+        Ok(())
     }
 
     /// Reports a command that runs by itself, or that shows signs of an attack. `what` says who
@@ -374,7 +309,7 @@ impl<'r> Startup<'r> {
         let mut signs = known.map(ToOwned::to_owned).into_iter().collect();
         for launch in launches {
             // It is read in several ways.
-            if !self.repo.spend(256 + what.len() + 64 * launch.text.len()) {
+            if !self.repo.spend(256 + what.len() + 64 * launch.line.len()) {
                 return;
             }
             let place = Place {
@@ -383,7 +318,7 @@ impl<'r> Startup<'r> {
                 windows: launch.windows,
                 when,
             };
-            BTreeSet::append(&mut signs, &mut signs::find(&launch.text, &place));
+            BTreeSet::append(&mut signs, &mut signs::find(&launch.line, &place));
         }
         if launches.is_empty() || (when != When::Opening && signs.is_empty()) {
             return;
@@ -397,13 +332,13 @@ impl<'r> Startup<'r> {
         let verdict = verdict.collect::<String>();
         let commands = launches.iter().map(|launch| {
             let system = launch.system.map(|system| format!("on {system} "));
-            let command = shown::command(&launch.text, launch.is_helper);
+            let command = shown::command(&launch.line, launch.is_helper);
             format!("{}{command}", system.unwrap_or_default())
         });
         let commands = commands.collect::<Vec<_>>().join(", ");
         let message = format!("{what}{verdict}: {commands}.");
         if file.seen.insert(message.clone()) {
-            let location = file.lines.locate(file.path, at);
+            let location = file.locate(at);
             let finding = Finding::new("SAN205", message, location, Vec::new());
             self.findings.push(finding.with_severity(severity));
         }
@@ -435,7 +370,7 @@ impl<'r> Startup<'r> {
         let events = events.chain((more > 0).then(|| format!("{more} more events")));
         let at = settings.get("hooks").map_or(0, |hooks| hooks.at);
         self.notes.push(Note {
-            location: file.lines.locate(file.path, at),
+            location: file.locate(at),
             message: format!(
                 "{product} runs {hooks} from this file later in a session, without a question, at \
                  {}. {them} only searched for signs of an attack",
@@ -499,21 +434,31 @@ impl<'r> Startup<'r> {
     }
 
     /// The MCP servers in a file that several agents may read. Claude Code asks about each, unless
-    /// its settings approve it. Others only ask for trust in the folder, which gets a note.
+    /// its settings approve it. Others only ask for trust in the folder, which gets a note. They
+    /// differ in the key that the servers have, and VS Code also takes an `.mcp.json` without one.
     fn mcp(&mut self, file: &mut File<'_>, settings: &Json) {
-        let servers = settings
-            .get("mcpServers")
-            .or_else(|| settings.get("servers"));
-        let at = servers.map_or(0, |servers| servers.at);
         let is_claudes = file.path.to_ascii_lowercase().ends_with(".mcp.json");
-        let mut others = 0;
-        for (server, entry) in servers.into_iter().flat_map(Json::entries) {
+        let mut others = BTreeSet::new();
+        let mut first = None;
+        let groups = [
+            (settings.get("mcpServers"), is_claudes),
+            (settings.get("servers"), false),
+        ];
+        let wrapped = groups.into_iter().flat_map(|(group, is_claudes)| {
+            let group = group.into_iter();
+            group.flat_map(move |group| {
+                servers(group).map(move |(own, entry)| (group.at, own, entry, is_claudes))
+            })
+        });
+        let alone = settings.entries().iter();
+        let alone = alone.map(|(own, entry)| (settings.at, own, entry, false));
+        for (at, own, entry, is_claudes) in wrapped.chain(alone) {
             let approvals = self.approvals.get(&file.directory);
             let approved = approvals.filter(|approvals| {
-                let approves = approvals.all || approvals.names.contains(server);
-                is_claudes && approves && !approvals.rejected.contains(server)
+                let approves = approvals.all || approvals.names.contains(own);
+                is_claudes && approves && !approvals.rejected.contains(own)
             });
-            let server = name(server);
+            let server = name(own);
             let (what, when) = match approved {
                 Some(approvals) => (
                     format!(
@@ -528,10 +473,12 @@ impl<'r> Startup<'r> {
                     When::Later,
                 ),
             };
-            let has_command = self.server(file, entry, &what, when);
-            others += usize::from(has_command && when == When::Later);
+            if self.server(file, entry, &what, when) && when == When::Later {
+                others.insert(own);
+                first = first.or(Some(at));
+            }
         }
-        let (servers, them, their) = match others {
+        let (servers, them, their) = match others.len() {
             0 => return,
             1 => ("MCP server".to_owned(), "it", "Its command was"),
             count => (
@@ -541,7 +488,7 @@ impl<'r> Startup<'r> {
             ),
         };
         self.notes.push(Note {
-            location: file.lines.locate(file.path, at),
+            location: file.locate(first.unwrap_or_default()),
             message: format!(
                 "Some agents start the {servers} in this file without asking about {them}. {their} \
                  only searched for signs of an attack"
@@ -565,20 +512,36 @@ impl<'r> Startup<'r> {
         !launches.is_empty() || helper.is_some()
     }
 
+    /// A workspace file: tasks, and settings that may hold more tasks and MCP servers.
+    fn workspace(&mut self, file: &mut File<'_>, settings: &Json) -> Result<(), String> {
+        let inner = settings.get("settings");
+        let below = inner.map(|inner| inner.expanded(Some("tasks")));
+        let below = below.transpose()?;
+        let below = below.as_ref().and_then(|below| below.get("tasks"));
+        let own = settings.get("tasks").map(|own| own.expanded(None));
+        let tasks = match (below, own.transpose()?) {
+            (Some(below), Some(own)) => Some(below.merged(&own)),
+            (below, own) => own.or_else(|| below.cloned()),
+        };
+        if let Some(tasks) = tasks {
+            self.tasks(file, &tasks);
+        }
+        if let Some(servers) = inner.and_then(|inner| inner.get("mcp")) {
+            self.mcp(file, servers);
+        }
+        Ok(())
+    }
+
     /// The tasks that VS Code runs when a folder is opened, and those that these depend on.
     fn tasks(&mut self, file: &mut File<'_>, settings: &Json) {
-        let systems = ["windows", "osx", "linux"].map(|system| settings.get(system));
-        let groups = std::iter::once(Some(settings)).chain(systems).flatten();
-        let tasks = groups
-            .filter_map(|group| group.get("tasks"))
-            .flat_map(Json::items)
-            .collect::<Vec<_>>();
-        let by_name = tasks
-            .iter()
-            .map(|task| (label(task), *task))
-            .collect::<BTreeMap<_, _>>();
+        let tasks = Tasks::new(settings, self.repo);
+        // Several may have the same name. Each is looked at when the first one depends on it.
+        let mut by_name: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for task in &tasks.all {
+            by_name.entry(tasks.label(task)).or_default().push(*task);
+        }
         let mut started = BTreeSet::new();
-        for first in &tasks {
+        for first in &tasks.all {
             let Some(moment) = runs_itself(first) else {
                 continue;
             };
@@ -590,23 +553,18 @@ impl<'r> Startup<'r> {
                 if !started.insert(task.at) {
                     continue;
                 }
-                let own = name(&label(task));
+                let own = name(&tasks.label(task));
                 let what = format!("VS Code runs the task `{own}` {moment}, {ALLOWED}{because}");
-                let mut launches = launches(task);
-                if launches.is_empty() {
-                    launches = match known_task(task) {
-                        Some(text) => vec![Launch::everywhere(text)],
-                        // Older files have one command for all tasks.
-                        None => self::launches(settings),
-                    };
-                }
-                let hidden = is_hidden(task)
-                    .then_some("shows up neither in the list of tasks nor on the screen");
+                let launches = tasks.launches(task);
+                let is_hidden = tasks.is_hidden(task);
+                let hidden =
+                    is_hidden.then_some("shows up neither in the list of tasks nor on the screen");
                 self.report(file, task.at, &what, When::Opening, &launches, hidden);
                 let because = format!(", for the task `{own}`");
                 for wanted in task.get("dependsOn").into_iter().flat_map(names) {
-                    if let Some(next) = by_name.get(&wanted) {
-                        open.push((next, because.clone()));
+                    if let Some(next) = by_name.get_mut(&wanted) {
+                        let next = std::mem::take(next).into_iter();
+                        open.extend(next.map(|task| (task, because.clone())));
                         continue;
                     }
                     let what = format!(
@@ -635,7 +593,7 @@ impl<'r> Startup<'r> {
             for command in several.chain(one) {
                 let text = match command.items() {
                     [] => plain(command),
-                    words => line(words),
+                    items => words(items),
                 };
                 if !text.is_empty() {
                     let launch = [Launch::everywhere(text)];
