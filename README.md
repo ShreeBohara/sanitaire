@@ -43,8 +43,7 @@ Once a session has read a web page, an issue or an MCP tool's result:
 - It refuses to let the session read credentials it recognizes, such as `.env` or
   `~/.aws/credentials`. After such an attempt it blocks the risky calls too, until you clear or
   release the session.
-- `/clear` gives you a clean session again. Files that the exposed session wrote stay marked, and
-  reading one exposes the new session.
+- `/clear` gives you a clean session again.
 
 Some destructive commands, such as `terraform destroy` or force-pushing `main`, need your approval in
 every session.
@@ -96,7 +95,7 @@ The methods and their limits are in the [evaluation](docs/eval.md) and [replay](
 |---|---|
 | [`crates/guard`](crates/guard), [`crates/tui`](crates/tui) | `sanitaire guard` and `sanitaire tui`: the Claude Code hooks described above, and a live view of your sessions ([guide](docs/guard.md)) |
 | [`crates/broker`](crates/broker) | `sanitaire broker`: issues credentials to clean sessions, revokes them and writes the receipts ([guide](docs/authority.md)) |
-| [`crates/mcp`](crates/mcp) | `sanitaire mcp run`: starts an MCP server with only basic environment variables and the credentials issued for the session ([guide](docs/authority.md#mcp-servers)) |
+| [`crates/mcp`](crates/mcp) | `sanitaire mcp run`: starts an MCP server with a minimal environment and the credentials issued for the session ([guide](docs/authority.md#mcp-servers)) |
 | [`crates/gateway`](crates/gateway) | `sanitaire gateway`: decides on each MCP call over HTTP by what the calling agent has read; agents prove who they are with SPIFFE ([guide](docs/gateway.md)) |
 | [`crates/agentgateway`](crates/agentgateway), [`python/contextforge`](python/contextforge) | Plugins that make agentgateway and ContextForge ask that gateway about each MCP call; the second hasn't run inside a real ContextForge yet ([guide](docs/plugins.md)) |
 | [`crates/scan`](crates/scan) | `sanitaire scan`: finds known attack paths for AI agents in CI workflows and agent configurations ([guide](docs/scan.md)) |
@@ -109,13 +108,10 @@ The methods and their limits are in the [evaluation](docs/eval.md) and [replay](
 
 ## Development
 
-You need Rust (via rustup), [uv](https://docs.astral.sh/uv/), Node 22.12+ with pnpm,
-[just](https://just.systems) and Java 11+. `just setup` installs the dependencies, and `just` lists
-every command. `just ci` runs most of what CI runs, and also needs `actionlint` and `zizmor`.
-
-[`STATUS.md`](STATUS.md) says where the project stands, and [`CONTRIBUTING.md`](CONTRIBUTING.md) and
-[`AGENTS.md`](AGENTS.md) say how to work here. Please report security problems
-[privately](SECURITY.md).
+[`CONTRIBUTING.md`](CONTRIBUTING.md) lists the tools you need and the ground rules,
+[`AGENTS.md`](AGENTS.md) says how to work here, and [`STATUS.md`](STATUS.md) says where the project
+stands. `just setup` installs the dependencies, and `just ci` runs most of what CI runs. Please report
+security problems [privately](SECURITY.md).
 
 ## Origin and related work
 
