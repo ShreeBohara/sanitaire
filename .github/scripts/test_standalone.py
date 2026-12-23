@@ -50,6 +50,38 @@ Dynamic section at offset 0x5a3b30 contains 24 entries:
 LISTINGS[WINDOWS] = LISTINGS[WINDOWS].replace("\n", "\r\n")
 STATIC = re.sub(r".+NEEDED.+\n", "", LISTINGS[LINUX])
 
+# What `dumpbin` really said about Python on GitHub's Windows machine, on 2026-12-23. Python needs
+# the C runtime as DLLs. Our program would too, without `+crt-static` in release.yml.
+RECORDED = """\
+Microsoft (R) COFF/PE Dumper Version 14.29.30159.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+Dump of file C:\\hostedtoolcache\\windows\\Python\\3.12.10\\x64\\python3.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    python312.dll
+    VCRUNTIME140.dll
+    api-ms-win-crt-runtime-l1-1-0.dll
+    api-ms-win-crt-math-l1-1-0.dll
+    api-ms-win-crt-stdio-l1-1-0.dll
+    api-ms-win-crt-locale-l1-1-0.dll
+    api-ms-win-crt-heap-l1-1-0.dll
+    KERNEL32.dll
+
+  Summary
+
+        1000 .data
+        1000 .pdata
+        1000 .rdata
+        1000 .reloc
+       14000 .rsrc
+        1000 .text
+""".replace("\n", "\r\n")
+
 
 class Standalone(unittest.TestCase):
     def run_it(self, target: str, ours: str, python: str) -> str:
@@ -94,6 +126,11 @@ class Standalone(unittest.TestCase):
                 with self.subTest(name):
                     said = self.refusal(target, LISTINGS[target].replace("OTHER", name))
                     self.assertTrue(said.endswith(f": {name}"), said)
+
+    def test_refuses_a_real_program_that_needs_the_c_runtime(self) -> None:
+        said = self.refusal(WINDOWS, RECORDED)
+        windows = r"(, api-ms-win-crt-\w+-l1-1-0\.dll){5}"
+        self.assertRegex(said, rf": python312\.dll, VCRUNTIME140\.dll{windows}$")
 
     def test_stops_if_it_finds_nothing_anywhere(self) -> None:
         for target in TARGETS:
