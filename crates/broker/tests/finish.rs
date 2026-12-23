@@ -1009,3 +1009,67 @@ fn cost_with_200_old_sessions() {
     issue_to(&fixture, LATER, "shop-push");
     time("200 old sessions, holding a credential itself", LATER);
 }
+
+/// What a clean session no longer uses can wait; what an exposed one held cannot, neither in the call
+/// that exposes it nor later.
+#[test]
+fn a_clean_session_spends_a_second_at_most_on_its_own_old_credential() {
+    for case in ["clean", "exposing", "exposed"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        if case == "clean" {
+            let node = grant(&fixture, &id)["node"].as_str().unwrap().to_owned();
+            let asked = "sanitaire-broker (replaced)";
+            ops::revoke_credentials(&fixture.env, SESSION, &[node], asked).unwrap();
+        } else if case == "exposed" {
+            fixture.read_web_with(SESSION, &NoRevoker);
+        }
+        github_goes_silent(&fixture);
+        let started = Instant::now();
+        if case == "exposing" {
+            fixture.read_web(SESSION);
+        } else {
+            call(&fixture, SESSION);
+        }
+        let took = started.elapsed();
+        assert!(took > Duration::from_millis(800), "{case}: {took:?}");
+        let full = took > Duration::from_millis(2500);
+        assert_eq!(full, case != "clean", "{case}: {took:?}");
+    }
+}
+
+/// Nothing can be added to that session's log any more, so the broker's record has the last word.
+#[test]
+fn a_revocation_ends_without_the_session_beside_its_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    let dir = fixture.env.store().session_dir(SESSION);
+    let (state, hidden) = (dir.join("session.json"), dir.join("hidden"));
+    std::fs::rename(&state, &hidden).unwrap();
+    fixture.github.state.lock().unwrap().ignore_revoke = true;
+    let broker = broker(&fixture);
+    let _ = broker.cascade_all(Duration::from_millis(500));
+    assert_eq!(broker.still_open().0.len(), 1, "it still works");
+
+    github_forgets(&fixture);
+    let reports = broker.cascade_all(Duration::from_secs(3));
+    assert!(verified(&fixture, &id), "{reports:?}");
+    assert!(
+        reports.iter().all(|report| report.errors.is_empty()),
+        "{reports:?}"
+    );
+    let (open, errors) = broker.still_open();
+    assert!(open.is_empty() && errors.is_empty(), "{open:?} {errors:?}");
+    assert!(broker.cascade_all(Duration::from_secs(1)).is_empty());
+    assert_eq!(broker.store().pending().0, [], "no hook looks again");
+
+    // It was only moved: the proof still gets into the log, and a receipt is written.
+    std::fs::rename(&hidden, &state).unwrap();
+    assert_eq!(broker.still_open().0.len(), 1);
+    let reports = broker.cascade_all(Duration::from_secs(1));
+    assert_eq!(reports[0].receipts.len(), 1, "{reports:?}");
+    assert!(broker.still_open().0.is_empty());
+}
