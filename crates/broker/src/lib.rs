@@ -1083,8 +1083,9 @@ impl Broker {
                         .map(|one| (one.credential, one.requested_ms))
                         .collect()
                 });
+                // One in the log from later than now is from before the clock was set back, too.
                 let at = logged.get(&grant.node);
-                at.is_some_and(|at| at.saturating_sub(first) < SAME_TIME_MS)
+                at.is_some_and(|&at| at > now || at.saturating_sub(first) < SAME_TIME_MS)
             };
             if same {
                 self.store.forget_request(&id);

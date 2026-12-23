@@ -27,6 +27,7 @@ use sanitaire_guard::{
     engine::now_ms,
     ops::{self, Closing, Probe, SealedLog},
 };
+use sanitaire_kernel::evidence;
 use sanitaire_schema::{DelegationFacts, LogEntry};
 use serde_json::{Value, json};
 use support::{Fixture, call_until, within_three_tries};
@@ -1433,6 +1434,35 @@ fn a_first_request_from_before_the_clock_was_set_back_gives_no_duration() {
     let standing = broker.standing(SESSION).unwrap();
     assert_eq!(standing.len(), 1);
     assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    assert_eq!(standing[0].window_ms, None, "{:?}", standing[0]);
+}
+
+/// Nor does one that the log took before the clock was set back, if the broker has not seen it yet.
+#[test]
+fn a_request_in_the_log_from_before_the_clock_was_set_back_gives_no_duration() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let broker = broker(&fixture);
+    let node = broker.store().grant(&id).unwrap().unwrap().node;
+    ops::revoke_credentials(&fixture.env, SESSION, &[node], "a fence").unwrap();
+    // Ten minutes ahead.
+    let mut log = ops::log(&fixture.env, SESSION).unwrap();
+    let last = log.last_mut().unwrap();
+    last.event.hlc.wall_ms += 600_000;
+    last.entry_hash = evidence::entry_hash(&last.prev_hash, &last.event).unwrap();
+    let lines: Vec<String> = log
+        .iter()
+        .map(|entry| serde_json::to_string(entry).unwrap() + "\n")
+        .collect();
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::write(dir.join("log.jsonl"), lines.concat()).unwrap();
+    let asked = std::slice::from_ref(&id);
+    broker.revoke(asked, Duration::from_secs(5)).unwrap();
+    let known = broker.store().grant(&id).unwrap().unwrap();
+    assert!(known.verified(), "{known:?}");
+    assert_eq!(known.zombie_ms(), None, "`broker status` says so too");
+    let standing = broker.standing(SESSION).unwrap();
     assert_eq!(standing[0].window_ms, None, "{:?}", standing[0]);
 }
 
