@@ -336,7 +336,8 @@ The launcher starts the real server as its child and relays MCP between them:
   what the server still holds, issues credentials for the session now running, and restarts the
   server with them, replaying the MCP handshake. A credential an operator revoked while the session
   stayed clean is not reissued. If that happens while it is being replaced, its replacement is
-  revoked too.
+  revoked too. If the server was given several credentials, the others are also revoked, as its calls
+  are refused from then on.
 - **It renews credentials before they expire.** Renewing is issuing: the session's gate is asked
   again, and the server is restarted with the new credential. This happens when a call arrives with
   less than five minutes left, or a quarter of the credential's life, and no other call is running.

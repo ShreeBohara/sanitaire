@@ -194,7 +194,8 @@ Never committed; ask the owner before any new download or paid API call.
     waited for, and an answer the launcher cannot parse still answers its call.
   - Then smaller fixes: `broker revoke`, and a launcher that leaves, also revoke a credential whose
     session's log cannot take the request. The broker's own record has it then, and there is no
-    receipt. A clean session's hooks spend the whole budget on what a fence or a person asked for.
+    receipt. A clean session's hooks spend the whole budget on what a fence or a person asked for. No
+    error shows a value of `broker.toml`, and `broker doctor` escapes what a server answers.
   - Left as it is: with a credential server that needs more than about half a second per answer, the
     launcher gives up, and so do hooks on a replaced credential or on what another session left open.
     `broker verify` waits longer.

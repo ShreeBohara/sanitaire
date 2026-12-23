@@ -95,12 +95,16 @@ against that rule, we found places where it does not hold:
   A fence before the restart is done revokes both, and a call is not let through on the old one.
 - **An operator's revocation is final, also during a renewal.** The kernel requests each credential
   once, and the log keeps that first request. So the launcher asks the log who came first, and the
-  broker's record of a request the log could not take. If an
-  operator revoked the credential being replaced, its replacement is revoked too, and calls are
-  refused. If a fence did, and the session was released since, the server gets fresh credentials. While
-  the log cannot be read, calls are refused.
+  broker's record of a request the log could not take. If an operator revoked the credential being
+  replaced, its replacement is revoked too, and calls are refused. If a fence did, and the session was
+  released since, the server gets fresh credentials. While the log cannot be read, calls are refused.
+- **A server loses all its credentials with one.** If an operator revokes one of two credentials a
+  server was given, the launcher revokes the other as well. Its calls are refused from then on, so
+  nothing uses that one any more.
 - **No request is left without an answer.** If the server dies or does not start again, each call in
-  flight is told that it may have completed, and each one held back that no server saw it.
+  flight is told that it may have completed, and each one held back that no server saw it. One that
+  was held back and then passed on to a server that had just died is told that it may have completed,
+  though no server saw it: the launcher cannot tell, and this is the careful answer.
 - **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
   server's name, version and capabilities with the first handshake, and says so on standard error,
   which Claude Code keeps in the server's log, if they differ.

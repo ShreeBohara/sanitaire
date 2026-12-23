@@ -557,6 +557,32 @@ fn verify_finds_a_request_without_the_sessions_record() {
     assert!(!output.contains("no revocation is open"), "{output}");
 }
 
+/// Nobody can revoke it, whether a fence asked for that before the file went or a person after.
+#[test]
+fn verify_says_that_a_static_secret_works_without_the_sessions_record() {
+    for asked_before in [true, false] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let path = issue(&fixture, "manifest");
+        if asked_before {
+            fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+        }
+        let dir = fixture.env.store().session_dir(SESSION);
+        std::fs::remove_file(dir.join("session.json")).unwrap();
+        if !asked_before {
+            let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let broker = Broker::open(&fixture.env).unwrap().unwrap();
+            let _ = broker.revoke(&[id], std::time::Duration::from_secs(1));
+        }
+        let (success, output) = run(&fixture, FOR_SESSION);
+        assert!(!success, "{output}");
+        assert!(output.contains("rotate it: cannot be revoked"), "{output}");
+        let (success, output) = run(&fixture, FOR_ALL);
+        assert!(success, "{output}");
+        assert!(output.contains("1 closed without proof"), "{output}");
+    }
+}
+
 /// The broker's own record says then what became of them. A session nobody knows is still an error.
 #[test]
 fn verify_goes_by_the_brokers_record_without_the_sessions() {

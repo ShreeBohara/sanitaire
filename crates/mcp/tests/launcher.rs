@@ -28,6 +28,10 @@ const SESSION: &str = "3b8e0c2f-6a41-4d97-b5e3-9c1f7a2d4e68";
 const NEXT: &str = "9d2a7f14-0b3c-4e85-a6d9-2f8c1b5e7a03";
 
 fn launcher(fixture: &Fixture, claimed: &str) -> Launcher {
+    launcher_with(fixture, claimed, &["shop-push=GITHUB_TOKEN"])
+}
+
+fn launcher_with(fixture: &Fixture, claimed: &str, credentials: &[&str]) -> Launcher {
     let parent = vec![
         ("PATH".to_owned(), "/usr/bin".to_owned()),
         ("SECRET_FROM_PARENT".to_owned(), "do-not-pass".to_owned()),
@@ -36,7 +40,10 @@ fn launcher(fixture: &Fixture, claimed: &str) -> Launcher {
         fixture.env.clone(),
         Broker::open(&fixture.env).unwrap(),
         "github".to_owned(),
-        vec![CredentialArg::parse("shop-push=GITHUB_TOKEN").unwrap()],
+        credentials
+            .iter()
+            .map(|credential| CredentialArg::parse(credential).unwrap())
+            .collect(),
         env::build(parent, &[]).vars,
         Attribution {
             claimed: Some(claimed.to_owned()),
@@ -932,5 +939,26 @@ fn a_launcher_that_leaves_revokes_its_credentials_without_the_sessions_record() 
     let dir = fixture.env.store().session_dir(SESSION);
     std::fs::remove_file(dir.join("session.json")).unwrap();
     policy.finish();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// Its calls are refused from then on, so nothing uses the other one any more.
+#[test]
+fn an_operator_who_revokes_one_credential_of_a_server_ends_its_others() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let both = ["shop-push=GITHUB_TOKEN", "reports=BAO_TOKEN"];
+    let mut policy = launcher_with(&fixture, SESSION, &both);
+    policy.first_environment();
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_eq!(fixture.bao.live_tokens(), 1);
+    let one = grants(&fixture)
+        .into_iter()
+        .find(|grant| grant.credential == "reports");
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let asked = [one.unwrap().id];
+    broker.revoke(&asked, Duration::from_secs(3)).unwrap();
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_stopped(&policy.check(&json!({}), false));
     assert_eq!(fixture.github.live_tokens(), 0);
 }
