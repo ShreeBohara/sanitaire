@@ -6,12 +6,21 @@
 //! every probe in its evidence log. The broker's own state (grants, receipts) is filed under the
 //! ledger's [`Ledger::id`].
 
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
 use sanitaire_guard::{
     Env,
     ops::{self, Closing, Probe, SealedLog},
+    store::{Locked, lock_dir},
 };
 use sanitaire_schema::{DelegationFacts, LogEntry, Sensitivity};
 use serde_json::Value;
+
+/// How long to wait for a session's lock even past a deadline: its own hooks take it for a moment.
+const LEAST_WAIT: Duration = Duration::from_millis(50);
 
 /// What a gateway's ledger id starts with; guard session ids are Claude Code session ids.
 pub const GATEWAY_PREFIX: &str = "gateway:";
@@ -139,12 +148,14 @@ pub trait Ledger {
 }
 
 /// A Claude Code session the guard keeps, as a ledger. Each call locks the session for as long as
-/// it needs it; an issue keeps it locked from the gate's answer until the grant is recorded, so
-/// the holder cannot become exposed in between.
+/// it needs it. An issue does not keep it locked while the credential is minted, or a slow server
+/// would hold up every hook of the session: see [`Issuing::record`].
 #[derive(Debug, Clone)]
 pub struct GuardSession<'a> {
     env: &'a Env,
     session: String,
+    /// Until when to wait for the session's lock, if not for as long as its own hooks do.
+    deadline: Option<Instant>,
 }
 
 impl<'a> GuardSession<'a> {
@@ -154,27 +165,78 @@ impl<'a> GuardSession<'a> {
         Self {
             env,
             session: session.to_owned(),
+            deadline: None,
         }
+    }
+
+    /// Waits for the session's lock only until `deadline`: what another session's hook can spare.
+    #[must_use]
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Whether another process holds the session's lock right now.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        let lock = self.env.store().session_dir(&self.session).join("lock");
+        fs::File::open(lock)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    fn lock(&self) -> Result<Locked, String> {
+        let store = self.env.store();
+        match self.deadline {
+            None => store.lock(&self.session),
+            Some(deadline) => lock_dir(
+                store.session_dir(&self.session),
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(LEAST_WAIT),
+            ),
+        }
+    }
+
+    /// Fails if a deadline is set and the session's lock is not free by then. What follows takes
+    /// the lock itself, and nothing holds it for long.
+    fn free(&self) -> Result<(), String> {
+        self.deadline.map_or(Ok(()), |_| self.lock().map(drop))
     }
 }
 
+/// An issue the session's gate has allowed and nothing has recorded yet. Recording asks the gate
+/// again, and refuses if the answer has changed (the holder became exposed in between), so the
+/// broker revokes what it minted before anyone has it.
 struct GuardIssuing<'a> {
     env: &'a Env,
-    issuing: ops::Issuing,
+    issue: ops::Issue,
+    holder: String,
+    delegation: Option<DelegationFacts>,
 }
 
 impl Issuing for GuardIssuing<'_> {
     fn holder(&self) -> &str {
-        self.issuing.holder()
+        &self.holder
     }
 
     fn delegation(&self) -> Option<&DelegationFacts> {
-        self.issuing.delegation()
+        self.delegation.as_ref()
     }
 
     fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
-        let this = *self;
-        this.issuing.record(this.env, journal)
+        // The session stays locked from this answer until the grant is recorded.
+        let issuing = ops::begin_issue(self.env, &self.issue)?;
+        // On whose behalf it was minted must still hold. Opening a session whose delegation is about
+        // to expire renews it, so its times and ids may differ.
+        let behalf = |facts: Option<&DelegationFacts>| {
+            facts.map(|facts| (facts.principal.clone(), facts.act.clone()))
+        };
+        if issuing.holder() != self.holder
+            || behalf(issuing.delegation()) != behalf(self.delegation.as_ref())
+        {
+            return Err("the holder's delegation changed while it was minted".to_owned());
+        }
+        issuing.record(self.env, journal)
     }
 }
 
@@ -184,21 +246,21 @@ impl Ledger for GuardSession<'_> {
     }
 
     fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
-        let issuing = ops::begin_issue(
-            self.env,
-            &ops::Issue {
-                session: self.session.clone(),
-                holder: issue.holder.clone(),
-                root: issue.root.clone(),
-                grant: issue.grant.clone(),
-                parent: issue.parent.clone(),
-                sensitivity: issue.sensitivity,
-                delegation: issue.delegation.clone(),
-            },
-        )?;
+        let issue = ops::Issue {
+            session: self.session.clone(),
+            holder: issue.holder.clone(),
+            root: issue.root.clone(),
+            grant: issue.grant.clone(),
+            parent: issue.parent.clone(),
+            sensitivity: issue.sensitivity,
+            delegation: issue.delegation.clone(),
+        };
+        let allowed = ops::begin_issue(self.env, &issue)?;
         Ok(Box::new(GuardIssuing {
             env: self.env,
-            issuing,
+            holder: allowed.holder().to_owned(),
+            delegation: allowed.delegation().cloned(),
+            issue,
         }))
     }
 
@@ -211,26 +273,41 @@ impl Ledger for GuardSession<'_> {
     }
 
     fn queued_revocations(&self) -> Result<Vec<String>, String> {
-        ops::queued_revocations(self.env, &self.session)
+        if !self.env.store().has_queued_revocations(&self.session) {
+            return Ok(Vec::new());
+        }
+        Ok(self.lock()?.queued_revocations())
     }
 
     fn record_probes(&self, probes: &[Probe]) -> Result<(), String> {
+        if probes.is_empty() {
+            return Ok(());
+        }
+        self.free()?;
         ops::record_probes(self.env, &self.session, probes)
     }
 
     fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
+        if closings.is_empty() {
+            return Ok(());
+        }
+        self.free()?;
         ops::close_revocations(self.env, &self.session, closings)
     }
 
     fn entries(&self) -> Result<Vec<LogEntry>, String> {
-        ops::log(self.env, &self.session)
+        self.lock()?.read_log()
     }
 
     fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
-        ops::dequeue_revocations(self.env, &self.session, done)
+        if done.is_empty() || !self.env.store().has_queued_revocations(&self.session) {
+            return Ok(());
+        }
+        self.lock()?.dequeue_revocations(done)
     }
 
     fn seal_log(&self) -> Result<SealedLog, String> {
+        self.free()?;
         ops::seal_log(self.env, &self.session)
     }
 }

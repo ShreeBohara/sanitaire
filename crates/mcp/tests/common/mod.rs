@@ -32,6 +32,10 @@ pub struct Record {
     pub initializations: usize,
     /// Tool names called, in order.
     pub calls: Vec<String>,
+    /// Which server got which answer to a question of its own.
+    pub answers: Vec<(usize, Value)>,
+    /// Which server was told that which request is cancelled.
+    pub cancelled: Vec<(usize, Value)>,
 }
 
 fn value_of(env: &[(String, String)], name: &str) -> String {
@@ -45,12 +49,15 @@ fn fake_server(
     mut stdout: PipeWriter,
     env: Vec<(String, String)>,
     generation: usize,
+    version: String,
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
         let _ = writeln!(stdout, "{message}");
         let _ = stdout.flush();
     };
+    // Like the SDKs, each server numbers its questions from 0.
+    let mut asked: Vec<Value> = Vec::new();
     for line in BufReader::new(stdin).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -58,6 +65,22 @@ fn fake_server(
         };
         let id = message["id"].clone();
         match message["method"].as_str() {
+            None => {
+                record
+                    .lock()
+                    .unwrap()
+                    .answers
+                    .push((generation, message["result"].clone()));
+                let call = id.as_u64().and_then(|id| asked.get(id as usize));
+                if let Some(call) = call {
+                    send(json!({ "jsonrpc": "2.0", "id": call, "result": { "content": [] } }));
+                }
+            }
+            Some("notifications/cancelled") => record
+                .lock()
+                .unwrap()
+                .cancelled
+                .push((generation, message["params"]["requestId"].clone())),
             Some("initialize") => {
                 record.lock().unwrap().initializations += 1;
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
@@ -65,7 +88,7 @@ fn fake_server(
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": message["params"]["protocolVersion"],
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "fake", "version": generation.to_string() } } }));
+                    "serverInfo": { "name": "fake", "version": version } } }));
             }
             Some("tools/list") => send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "tools": [{ "name": "whoami", "inputSchema": { "type": "object" } }] } })),
@@ -77,6 +100,28 @@ fn fake_server(
                 record.lock().unwrap().calls.push(name.clone());
                 match name.as_str() {
                     "hang" => {}
+                    // Asks questions no client can answer, and takes them back as badly.
+                    "malformed" => {
+                        for id in [Value::Null, json!([1]), json!({})] {
+                            send(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+                        }
+                        for params in [Value::Null, json!("x"), json!([1]), json!(7), json!({})] {
+                            send(json!({ "jsonrpc": "2.0",
+                                "method": "notifications/cancelled", "params": params }));
+                        }
+                        send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }));
+                        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
+                    }
+                    "ask" => {
+                        send(json!({ "jsonrpc": "2.0", "id": asked.len(),
+                            "method": "elicitation/create",
+                            "params": { "message": format!("question of server {generation}") } }));
+                        asked.push(id);
+                    }
+                    "slow" => {
+                        thread::sleep(Duration::from_millis(700));
+                        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
+                    }
                     "exit" => return 3,
                     _ => send(
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{
@@ -100,6 +145,10 @@ fn fake_server(
 struct FakeHandle(Option<JoinHandle<i32>>);
 
 impl Handle for FakeHandle {
+    fn ended(&mut self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     fn stop(&mut self, _grace: Duration) -> Option<i32> {
         self.0.take().and_then(|thread| thread.join().ok())
     }
@@ -109,6 +158,12 @@ impl Handle for FakeHandle {
 #[derive(Clone, Default)]
 pub struct FakeSpawner {
     pub record: Arc<Mutex<Record>>,
+    /// The version every server gives, instead of its place among them.
+    pub version: Option<String>,
+    /// How many servers can be started, if not any number.
+    pub limit: Option<usize>,
+    /// How many servers after the first exit as soon as they start.
+    pub broken: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Spawner for FakeSpawner {
@@ -117,12 +172,32 @@ impl Spawner for FakeSpawner {
         let (server_to_client, server_out) = io::pipe()?;
         let generation = {
             let mut record = self.record.lock().unwrap();
+            if self.limit == Some(record.environments.len()) {
+                return Err(io::Error::other("no more servers"));
+            }
             record.environments.push(env.to_vec());
             record.environments.len()
         };
         let (env, record) = (env.to_vec(), self.record.clone());
-        let thread =
-            thread::spawn(move || fake_server(server_in, server_out, env, generation, record));
+        let version = self
+            .version
+            .clone()
+            .unwrap_or_else(|| generation.to_string());
+        let broken = generation > 1
+            && self
+                .broken
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
+        let thread = thread::spawn(move || {
+            if broken {
+                return 1;
+            }
+            fake_server(server_in, server_out, env, generation, version, record)
+        });
         Ok(Started {
             stdin: Box::new(client_to_server),
             stdout: Box::new(server_to_client),
@@ -138,6 +213,12 @@ pub struct Scripted {
     pub verdicts: VecDeque<Verdict>,
     /// How many ticks it was told about.
     pub ticks: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of them came before the last restart was done.
+    pub ticks_by_restart: Arc<std::sync::atomic::AtomicUsize>,
+    /// What it was told about each restart.
+    pub restarts: Arc<Mutex<Vec<Option<String>>>>,
+    /// How many times it was told that relaying ended.
+    pub finished: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Scripted {
@@ -146,6 +227,9 @@ impl Scripted {
             first,
             verdicts,
             ticks: Arc::default(),
+            ticks_by_restart: Arc::default(),
+            restarts: Arc::default(),
+            finished: Arc::default(),
         }
     }
 }
@@ -155,12 +239,27 @@ impl Policy for Scripted {
         self.first.clone()
     }
 
-    fn check(&mut self, _message: &Value) -> Verdict {
+    fn check(&mut self, _message: &Value, _busy: bool) -> Verdict {
         self.verdicts.pop_front().unwrap_or(Verdict::Forward)
     }
 
     fn tick(&mut self) {
         self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn restarted(&mut self, changed: Option<&str>) {
+        let ticks = self.ticks.load(std::sync::atomic::Ordering::SeqCst);
+        self.ticks_by_restart
+            .store(ticks, std::sync::atomic::Ordering::SeqCst);
+        self.restarts
+            .lock()
+            .unwrap()
+            .push(changed.map(str::to_owned));
+    }
+
+    fn finish(&mut self) {
+        self.finished
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -264,9 +363,14 @@ impl Client {
     }
 
     /// Closes the client side and returns the relay's exit code.
-    pub fn close(mut self) -> i32 {
+    pub fn close(self) -> i32 {
+        self.leave().unwrap()
+    }
+
+    /// Closes the client side and returns how the relay ended.
+    pub fn leave(mut self) -> io::Result<i32> {
         drop(self.to_relay.take());
-        self.relay.take().unwrap().join().unwrap().unwrap()
+        self.relay.take().unwrap().join().unwrap()
     }
 }
 

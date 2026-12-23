@@ -872,6 +872,35 @@ fn a_probe_is_no_proof_if_the_apps_own_request_is_refused_too() {
     );
 }
 
+/// Something in between lets the broker's own request through and answers the probe itself, with the
+/// status a dead token gets. The words are not the server's, so it proves nothing.
+#[test]
+fn an_answer_is_no_proof_unless_it_is_in_the_servers_own_words() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (github, _) = issue(&fixture, "shop-push");
+    let (bao, _) = issue(&fixture, "reports");
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        state.ignore_revoke = true;
+        state.probe_status = Some(401);
+    }
+    fixture.bao.state.lock().unwrap().probe_answer =
+        Some((400, json!({ "errors": ["bad request"] })));
+    fixture.read_web(SESSION);
+    assert_eq!(fixture.github.live_tokens(), 1, "it still works");
+    for id in [github, bao] {
+        assert_open(&fixture, &id);
+        let node = &grant(&fixture, &id)["node"];
+        assert!(
+            events(&fixture, "revocation_probed")
+                .iter()
+                .any(|probe| &probe["credential"] == node),
+            "a probe of {node} ran"
+        );
+    }
+}
+
 #[test]
 fn an_openbao_answer_is_no_proof_if_the_brokers_own_token_is_refused_too() {
     let fixture = Fixture::new();
@@ -898,10 +927,8 @@ fn a_credential_is_refused_if_no_probe_of_it_could_ever_count() {
             delegation: None,
         })
         .unwrap_err();
-    assert!(
-        error.contains("404 Not Found") && error.contains("it was revoked again"),
-        "{error}"
-    );
+    // Without the text: CodeQL takes it for a secret written to a log.
+    assert!(error.contains("404 Not Found") && error.contains("it was revoked again"));
     assert_eq!(fixture.github.live_tokens(), 0);
 }
 

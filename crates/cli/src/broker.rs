@@ -1,12 +1,13 @@
 //! `sanitaire broker`: issue credentials through the gate, revoke them with proof, and check
 //! receipts offline.
 
-use std::{path::PathBuf, time::Duration};
+use std::{borrow::Cow, fmt::Write as _, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use sanitaire_broker::{Broker, CONFIG_FILE, IssueRequest, receipt};
-use sanitaire_guard::Env;
+use sanitaire_guard::{Env, engine::now_ms};
+use sanitaire_scan::text::escape;
 
 use crate::guard::ago;
 
@@ -129,11 +130,21 @@ fn require_person(action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prints a line that may quote a backend, a log or someone else's receipt, with characters that
+/// could move the cursor or reorder text escaped.
+macro_rules! say {
+    ($($part:tt)*) => {
+        println!("{}", escape(&format!($($part)*)))
+    };
+}
+
 fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
     let broker = open(env)?;
-    let grants: Vec<_> = broker
-        .store()
-        .grants()
+    let (grants, unreadable) = broker.store().read_grants();
+    for file in &unreadable {
+        eprintln!("cannot be read: {}", escape(file));
+    }
+    let grants: Vec<_> = grants
         .into_iter()
         .filter(|grant| session.is_none_or(|session| grant.session == session))
         .collect();
@@ -145,12 +156,13 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
                 object.remove("sealed");
             }
         }
-        println!("{}", serde_json::to_string_pretty(&values)?);
-        return Ok(());
+        print_json(&serde_json::to_string_pretty(&values)?)?;
+        return listed_all(&unreadable);
     }
     if grants.is_empty() {
-        println!("the broker has issued no credentials");
-        return Ok(());
+        // Not that it issued none: a record can be lost, or be one of those named above.
+        let whose = session.map_or_else(String::new, |session| format!(" for session {session}"));
+        say!("the broker has no readable record of a credential{whose}");
     }
     for grant in &grants {
         println!(
@@ -163,6 +175,9 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         println!("    held by {} (session {})", grant.holder, grant.session);
         if let Some(parent) = &grant.parent {
             println!("    derived from {parent}");
+        }
+        if let Some(why) = &grant.failed {
+            say!("    never handed out: {why}");
         }
         if grant.verified() {
             println!("    a probe showed it dead{}", after(grant.zombie_ms()));
@@ -180,6 +195,17 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         {
             println!("    last error: {error}");
         }
+    }
+    listed_all(&unreadable)
+}
+
+/// Fails if a list of grants leaves some out.
+fn listed_all(unreadable: &[String]) -> Result<()> {
+    if !unreadable.is_empty() {
+        bail!(
+            "{} record(s) of credentials cannot be read",
+            unreadable.len()
+        );
     }
     Ok(())
 }
@@ -240,12 +266,20 @@ fn exchange(env: &Env, session: &str) -> Result<()> {
     }
 }
 
-/// Prints a line that may quote a backend, a log or someone else's receipt, with characters that
-/// could move the cursor or reorder text escaped.
-macro_rules! say {
-    ($($part:tt)*) => {
-        println!("{}", sanitaire_scan::text::escape(&format!($($part)*)))
-    };
+/// Prints pretty JSON in which the characters [`say!`] escapes are escaped too. JSON allows most of them
+/// raw in a string. The value is the same to whoever parses it.
+fn print_json(json: &str) -> Result<()> {
+    let mut out = String::new();
+    for c in json.chars() {
+        // A line end here is the layout's: one in a string is escaped already.
+        if c != '\n' && matches!(escape(c.encode_utf8(&mut [0; 4])), Cow::Owned(_)) {
+            write!(out, "\\u{:04x}", u32::from(c))?;
+        } else {
+            out.push(c);
+        }
+    }
+    println!("{out}");
+    Ok(())
 }
 
 /// ` 1.2 s after the request`, or that the clock did not measure it.
@@ -352,19 +386,43 @@ fn describe(revoked: &receipt::Revoked) -> String {
     format!("{}{derived}: {how}{seen_live}", revoked.credential)
 }
 
-/// Prints what a session's log says is not proven, and returns how many revocations that is.
+/// Prints what is not proven by a session's log, or by the broker's records of what the log does not
+/// show, and returns how many revocations that is. Those still open are the run's to report.
 fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
-    let unproven: Vec<_> = broker
-        .standing(session)
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
+    let logged = broker.standing(session).map_err(anyhow::Error::msg)?;
+    let mut unproven: Vec<String> = logged
+        .iter()
         .filter(|revoked| revoked.outcome != receipt::Outcome::ProvenDead)
+        .map(describe)
         .collect();
+    let now = now_ms();
+    // `finish` names those that cannot be read.
+    for grant in broker.store().session_grants(session).0 {
+        if grant
+            .revocation
+            .as_ref()
+            .is_some_and(|revocation| revocation.closed() && revocation.verified_ms.is_none())
+            && !logged
+                .iter()
+                .any(|revoked| revoked.credential == grant.node)
+        {
+            unproven.push(format!(
+                "{}: {}, says the broker's record. The log {} shows it",
+                grant.node,
+                grant.status(now),
+                if grant.failed.is_some() {
+                    "never"
+                } else {
+                    "no longer"
+                }
+            ));
+        }
+    }
     if !unproven.is_empty() {
         say!("not proven dead in session {session}:");
     }
-    for revoked in &unproven {
-        say!("  {}", describe(revoked));
+    for line in &unproven {
+        say!("  {line}");
     }
     Ok(unproven.len())
 }
@@ -373,21 +431,38 @@ fn revoke(env: &Env, grants: &[String]) -> Result<()> {
     require_person("revoking a credential")?;
     let broker = open(env)?;
     let budget = Duration::from_millis(broker.config().budget_ms().max(10_000));
-    let reports = broker.revoke(grants, budget).map_err(anyhow::Error::msg)?;
+    let reports = broker.revoke(grants, budget).map_err(anyhow::Error::msg);
+    if reports.is_err() {
+        print_unreadable(&broker.store().read_grants().1);
+    }
+    let reports = reports?;
     for report in &reports {
         print_report(report);
     }
     finish(&broker, &reports)
 }
 
+/// Prints which grants' files cannot be read, and what to do about it.
+fn print_unreadable(files: &[String]) {
+    for file in files {
+        say!("cannot be read: {file}");
+    }
+    if !files.is_empty() {
+        say!("{}.", sanitaire_broker::UNREADABLE_HELP);
+    }
+}
+
 /// Fails unless the logs of the reported sessions show every revocation in them proven dead,
 /// whoever did the work, nothing is left to do, and nothing went wrong. A log that was deleted or
-/// cut back no longer shows what is still pending.
+/// cut back no longer shows what is still pending or was closed without proof, so the broker's
+/// records count too, and one that cannot be read may be of any session.
 fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Result<()> {
     let mut unproven = 0;
     for report in reports {
         unproven += print_unproven(broker, &report.session)?;
     }
+    let unreadable = broker.store().read_grants().1;
+    print_unreadable(&unreadable);
     if unproven > 0 {
         bail!("{unproven} credential(s) not proven dead");
     }
@@ -395,7 +470,7 @@ fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Resul
     if pending > 0 {
         bail!("{pending} revocation(s) still open, though the log does not show it");
     }
-    if reports.iter().any(|report| !report.errors.is_empty()) {
+    if !unreadable.is_empty() || reports.iter().any(|report| !report.errors.is_empty()) {
         bail!("something went wrong; see the errors above");
     }
     Ok(())
@@ -424,12 +499,12 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     for (session, credential) in &open {
         say!("still open: {credential} (session {session})");
     }
-    for error in &unreadable {
+    let (grants, damaged) = broker.store().read_grants();
+    print_unreadable(&damaged);
+    for error in unreadable.iter().filter(|error| !damaged.contains(error)) {
         say!("cannot be read: {error}");
     }
-    let unproven = broker
-        .store()
-        .grants()
+    let unproven = grants
         .iter()
         .filter_map(|grant| grant.revocation.as_ref())
         .filter(|revocation| revocation.settled() && revocation.verified_ms.is_none())
@@ -448,12 +523,16 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
 }
 
 fn verify_receipt(file: &PathBuf, key: &str, json: bool) -> Result<()> {
-    let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    let bundle =
-        receipt::read(&text).map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
+    // The error quotes the receipt, which may be hostile, and so may its name.
+    let refused = |error: String| {
+        let error = format!("{}: {error}", file.display());
+        anyhow::anyhow!("{}", escape(&error))
+    };
+    let text = std::fs::read(file).map_err(|error| refused(error.to_string()))?;
+    let bundle = receipt::read(&text).map_err(|error| refused(error.to_string()))?;
     let verification = receipt::verify(&bundle, Some(key));
     if json {
-        println!("{}", serde_json::to_string_pretty(&verification)?);
+        print_json(&serde_json::to_string_pretty(&verification)?)?;
     } else {
         print_verification(&bundle, &verification);
     }
@@ -532,7 +611,11 @@ fn doctor(env: &Env) -> Result<()> {
             }
         }
     }
-    let pending = broker.store().pending_sessions();
+    let (pending, unreadable) = broker.store().pending();
+    for file in unreadable.into_iter().chain(broker.store().read_grants().1) {
+        failed = true;
+        say!("  FAIL  cannot read {file}");
+    }
     if !pending.is_empty() {
         println!(
             "  {} session(s) have revocations not verified yet: run `sanitaire broker verify`",
@@ -540,7 +623,7 @@ fn doctor(env: &Env) -> Result<()> {
         );
     }
     if failed {
-        bail!("some backends do not work");
+        bail!("something does not work; see FAIL above");
     }
     Ok(())
 }

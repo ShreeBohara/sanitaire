@@ -89,12 +89,13 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] Receipts that verify offline: chain, signature, closure, batch order, INV-1, the incident's cause
   and how each revocation ended, from the log alone (`sanitaire broker receipt verify`,
   [ADR-0024](/docs/adr/0024-say-only-what-was-proven-about-a-revocation-and-finish-every-one))
-- [x] Revocation completeness 100% on the current backends (OpenBao, GitHub App): checked against
-  mocks that revoke slowly or never, and in CI against a real OpenBao server
+- [x] Every revocation is finished or reported open on the current backends: tested against OpenBao and
+  GitHub App mocks that revoke slowly, never or do not answer, and in CI against a real OpenBao server.
+  A request the queue lost or an ended session left is finished by a later session's hooks
 - [x] MCP stdio launcher: the environment withheld, credentials issued at spawn for a session two
-  sources agree on, every call gated, fresh credentials through invisible restarts; tested end to
-  end in Claude Code 2.1.283 ([guide](/docs/authority#mcp-servers),
-  [ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials))
+  sources agree on, every call gated, fresh credentials through restarts, once the session is clean or
+  before they expire; tested end to end in Claude Code 2.1.283 before renewal was added
+  ([guide](/docs/authority#mcp-servers), [ADR-0016](/docs/adr/0016-launch-mcp-servers-with-a-withheld-environment-and-session-bound-credentials))
 - [ ] A git credential helper behind the launcher
 - [ ] AWS STS (per-session deny, and a probe the session's policy allows) and 1Password backends
 - [x] Delegation tokens on every delegation edge: Biscuit chains whose hops kernels co-sign with

@@ -30,7 +30,7 @@ impl Backend for Env {
         None
     }
 
-    fn control(&self) -> Result<(), String> {
+    fn control(&self, _deadline: Option<std::time::Instant>) -> Result<(), String> {
         Err("a static secret has no server to ask".to_owned())
     }
 

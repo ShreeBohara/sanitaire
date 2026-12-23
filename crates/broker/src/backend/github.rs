@@ -8,6 +8,7 @@
 //! its revocation is verified or it expires.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -64,7 +65,7 @@ impl GitHubApp {
     }
 
     /// Asks for the App's own installation, with the App's JWT.
-    fn installation(&self) -> Result<Response, String> {
+    fn installation(&self, deadline: Option<Instant>) -> Result<Response, String> {
         let jwt = self
             .key
             .app_jwt(&self.app_id, sanitaire_guard::engine::now_ms() / 1000)?;
@@ -73,6 +74,7 @@ impl GitHubApp {
             &format!("{}/app/installations/{}", self.api, self.installation_id),
             &Self::headers(&format!("Bearer {jwt}")),
             None,
+            deadline,
         )
     }
 
@@ -120,13 +122,13 @@ impl Backend for GitHubApp {
         Some(self.api.clone())
     }
 
-    fn control(&self) -> Result<(), String> {
+    fn control(&self, deadline: Option<Instant>) -> Result<(), String> {
         let asked = format!(
             "GET {}/app/installations/{}",
             self.api, self.installation_id
         );
         let response = self
-            .installation()
+            .installation(deadline)
             .map_err(|error| format!("the App's own request got no answer ({error})"))?;
         if response.status == 200 && response.json()["id"] == self.installation_id {
             Ok(())
@@ -161,6 +163,7 @@ impl Backend for GitHubApp {
             &url,
             &Self::headers(&authorization),
             Some(&json!({ "repositories": repositories, "permissions": wanted })),
+            None,
         )?;
         if response.status != 201 {
             return Err(format!(
@@ -182,6 +185,7 @@ impl Backend for GitHubApp {
             let _ = self.revoke(Held {
                 handle: &handle,
                 secret: Some(token),
+                deadline: None,
             });
             return Err(format!("GitHub granted more than asked: {problem}"));
         }
@@ -204,6 +208,7 @@ impl Backend for GitHubApp {
             &format!("{}/installation/token", self.api),
             &Self::headers(&authorization),
             None,
+            held.deadline,
         )?;
         if response.status == 204 {
             return Ok("revoked".to_owned());
@@ -218,13 +223,13 @@ impl Backend for GitHubApp {
                 refused
             });
         }
-        self.control()
+        self.control(held.deadline)
             .map(|()| "already revoked or expired".to_owned())
             .map_err(|error| format!("{refused}, but {error}"))
     }
 
     fn check(&self) -> Result<String, String> {
-        let response = self.installation()?;
+        let response = self.installation(None)?;
         match response.status {
             200 => {
                 let body = response.json();
@@ -266,10 +271,13 @@ impl Backend for GitHubApp {
             };
         };
         let authorization = format!("Bearer {token}");
-        match self
-            .http
-            .send("GET", &url, &Self::headers(&authorization), None)
-        {
+        match self.http.send(
+            "GET",
+            &url,
+            &Self::headers(&authorization),
+            None,
+            held.deadline,
+        ) {
             Ok(response) => Probe {
                 sight: match response.status {
                     200 => Sight::Live,

@@ -13,6 +13,9 @@ sanitaire-guard = { workspace = true }
 serde_json = { workspace = true }
 zeroize = "1.8.1"
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3.18"
+
 [dev-dependencies]
 getrandom = "0.2.16"
 hex = "0.4.3"

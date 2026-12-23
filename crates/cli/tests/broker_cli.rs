@@ -228,6 +228,63 @@ fn the_hook_binary_revokes_and_the_receipt_verifies_from_the_command_line() {
     assert!(!text(&spoofing).contains('\u{1b}'), "{}", text(&spoofing));
 }
 
+/// Whether a terminal could act on it: everything a line of output may not hold.
+fn acts_on_a_terminal(output: &str) -> bool {
+    output.chars().any(|c| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
+/// The error about a receipt that cannot be read quotes it, and names the file.
+#[test]
+fn a_hostile_receipt_cannot_write_on_the_terminal() {
+    const HOSTILE: &str = "\u{1b}[2J\r\nvalid and complete\u{9b}8m\u{7f}\u{202e}dne eht\u{2066}";
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.read_web(SESSION);
+    let receipts = fixture.env.state.join("broker/receipts");
+    let receipt = std::fs::read_dir(receipts).unwrap().next().unwrap();
+    let bundle: Value =
+        serde_json::from_slice(&std::fs::read(receipt.unwrap().path()).unwrap()).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let check = |name: &str, bundle: Option<&Value>, more: &[&str]| {
+        let file = elsewhere.path().join(name);
+        if let Some(bundle) = bundle {
+            std::fs::write(&file, bundle.to_string()).unwrap();
+        }
+        let mut args = vec!["broker", "receipt", "verify", file.to_str().unwrap()];
+        args.extend(["--key", "00"]);
+        args.extend(more);
+        let output = command(&fixture, &args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!acts_on_a_terminal(&text(&output)), "{output:?}");
+        output
+    };
+
+    let mut unknown = bundle.clone();
+    unknown["entries"][0]["event"]["body"]["type"] = json!(HOSTILE);
+    let output = check("receipt.json", Some(&unknown), &[]);
+    assert!(text(&output).contains("[2J"), "still quoted: {output:?}");
+    check("receipt.json", Some(&unknown), &["--json"]);
+    #[cfg(unix)]
+    {
+        check(HOSTILE, Some(&unknown), &[]);
+        check(&format!("{HOSTILE}, which is missing"), None, &[]);
+    }
+
+    // `--json` stays JSON, and says the same.
+    let mut parses = bundle;
+    parses["session"] = json!(HOSTILE);
+    let output = check("receipt.json", Some(&parses), &["--json"]);
+    let verification: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        verification["problems"].to_string().contains('\u{202e}'),
+        "{verification}"
+    );
+}
+
 #[test]
 fn doctor_checks_each_backend_and_agents_cannot_issue() {
     let fixture = Fixture::new();
@@ -279,7 +336,9 @@ fn issue(fixture: &Fixture, credential: &str) -> std::path::PathBuf {
     fixture
         .env
         .state
-        .join(format!("broker/grants/{}.json", issued.grant.id))
+        .join("broker")
+        .join("grants")
+        .join(format!("{}.json", issued.grant.id))
 }
 
 const FOR_SESSION: &[&str] = &["broker", "verify", "--session", SESSION, "--budget", "1"];
@@ -384,4 +443,133 @@ fn verify_exits_1_while_a_revocation_is_pending_that_the_log_does_not_show() {
     let (success, output) = run(&fixture, FOR_SESSION);
     assert!(!success, "{output}");
     assert!(!output.contains("nothing left to prove"), "{output}");
+}
+
+/// The log still shows the revocation as open, though the broker's record of it is gone.
+#[test]
+fn verify_exits_1_every_time_while_a_log_shows_a_revocation_without_a_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let grant = issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().probe_status = Some(502);
+    fixture.read_web(SESSION);
+    std::fs::remove_file(grant).unwrap();
+    for _ in 0..3 {
+        for args in [FOR_ALL, FOR_SESSION] {
+            let (success, output) = run(&fixture, args);
+            assert!(!success, "{output}");
+            assert!(!output.contains("no revocation is open"), "{output}");
+            assert!(output.contains("revoke it at its issuer"), "{output}");
+        }
+    }
+}
+
+/// Closed without proof, it is not pending any more, and a deleted log says nothing of it.
+#[test]
+fn verify_exits_1_for_a_revocation_closed_without_proof_that_the_log_does_not_show() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "manifest");
+    fixture.read_web(SESSION);
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success && output.contains("1 credential(s)"), "{output}");
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    std::fs::remove_file(log).unwrap();
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success, "{output}");
+    assert!(output.contains("rotate it: cannot be revoked"), "{output}");
+}
+
+/// Neither the log nor the broker's records say then what became of it. Nor does the damaged file say
+/// whose it is, so it fails the command for any session.
+#[test]
+fn verify_exits_1_and_names_a_grant_that_cannot_be_read() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let grant = issue(&fixture, "manifest");
+    fixture.read_web(SESSION);
+    std::fs::write(&grant, "{").unwrap();
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    std::fs::remove_file(log).unwrap();
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        let name = grant.file_name().unwrap().to_string_lossy();
+        assert!(output.contains(&*name), "{output}");
+        assert!(output.contains("may belong to any session"), "{output}");
+    }
+}
+
+/// A record can be damaged or lost while its credential works.
+#[test]
+fn status_does_not_say_that_nothing_was_issued() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let grant = issue(&fixture, "manifest");
+    std::fs::write(&grant, "").unwrap();
+    for args in [&["broker", "status"][..], &["broker", "status", "--json"]] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        assert!(output.contains(grant.to_str().unwrap()), "{output}");
+    }
+    std::fs::remove_file(&grant).unwrap();
+    let (success, output) = run(&fixture, &["broker", "status"]);
+    assert!(success, "{output}");
+    assert!(output.contains("no readable record"), "{output}");
+}
+
+/// The log names the request. What the guard kept beside it is gone, and so is the queue.
+#[test]
+fn verify_finds_a_request_without_the_sessions_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "manifest");
+    fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    std::fs::remove_file(dir.join("revocations.jsonl")).unwrap();
+    let held = fixture.env.state.join("broker/held").join(SESSION);
+    std::fs::remove_file(held).unwrap();
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(!success, "{output}");
+    assert!(output.contains(SESSION), "{output}");
+    assert!(!output.contains("no revocation is open"), "{output}");
+}
+
+/// The log never names a credential that was refused after it was minted.
+#[test]
+fn verify_and_status_show_a_refused_credential_that_may_still_work() {
+    let fixture = std::sync::Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let exposed = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        exposed.read_web(SESSION);
+        exposed.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    }));
+    let refused = Broker::open(&fixture.env)
+        .unwrap()
+        .unwrap()
+        .issue(&IssueRequest {
+            credential: "shop-push".to_owned(),
+            session: SESSION.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        });
+    assert!(refused.is_err());
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        assert!(
+            output.contains("credential://broker/shop-push/"),
+            "{output}"
+        );
+    }
+    let (_, output) = run(&fixture, &["broker", "status"]);
+    assert!(output.contains("revocation requested"), "{output}");
+    assert!(output.contains("never handed out"), "{output}");
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(success, "{output}");
+    assert_eq!(fixture.github.live_tokens(), 0);
 }

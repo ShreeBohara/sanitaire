@@ -5,10 +5,14 @@
 
 mod common;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use common::{Client, FakeSpawner, Scripted, is_error, text};
-use sanitaire_mcp::proxy::Verdict;
+use sanitaire_mcp::proxy::{Policy, Verdict};
 use serde_json::json;
 
 fn env(token: &str) -> Vec<(String, String)> {
@@ -104,7 +108,7 @@ fn a_restart_replays_the_handshake_so_the_client_sees_one_server() {
 }
 
 #[test]
-fn calls_in_flight_at_a_restart_get_an_error_to_retry() {
+fn calls_in_flight_at_a_restart_are_told_they_may_have_completed() {
     let spawner = FakeSpawner::default();
     let mut client = Client::start(
         Scripted::new(
@@ -123,8 +127,106 @@ fn calls_in_flight_at_a_restart_get_an_error_to_retry() {
         .find(|message| message["id"] == json!(hanging))
         .expect("the hanging call was answered");
     assert_eq!(abandoned["error"]["code"], -32603);
+    let told = abandoned["error"]["message"].as_str().unwrap();
+    assert!(
+        told.contains("may or may not have completed") && told.contains("check before repeating"),
+        "a call that may have had its effect is not to be repeated blindly: {told}"
+    );
     assert!(text(seen.last().unwrap()).contains("generation=2"));
     client.close();
+}
+
+#[test]
+fn a_waiting_call_goes_on_once_the_calls_before_it_are_answered() {
+    let mut client = Client::start(
+        Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Forward, Verdict::Wait(Duration::from_secs(60))]),
+        ),
+        FakeSpawner::default(),
+    );
+    client.handshake();
+    let slow = client.request("tools/call", json!({ "name": "slow", "arguments": {} }));
+    let waiting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let started = Instant::now();
+    let seen = client.until(waiting);
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(seen[0]["id"], json!(slow));
+    client.close();
+}
+
+#[test]
+fn a_wait_ends_and_the_policy_still_hears_the_time_during_it() {
+    let policy = Scripted::new(
+        env("ghs_one"),
+        VecDeque::from([Verdict::Forward, Verdict::Wait(Duration::from_millis(4500))]),
+    );
+    let ticks = policy.ticks.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    client.request("tools/call", json!({ "name": "hang", "arguments": {} }));
+    assert!(!is_error(&client.call("whoami")));
+    assert!(ticks.load(Ordering::SeqCst) >= 2);
+    client.close();
+}
+
+#[test]
+fn a_restarted_server_that_describes_itself_differently_is_reported() {
+    for (version, expected) in [
+        (
+            None,
+            Some("its version was \"1\" and is now \"2\"".to_owned()),
+        ),
+        (Some("1.4.0".to_owned()), None),
+    ] {
+        let policy = Scripted::new(
+            env("ghs_one"),
+            VecDeque::from([Verdict::Restart(env("ghs_two"))]),
+        );
+        let restarts = policy.restarts.clone();
+        let spawner = FakeSpawner {
+            version,
+            ..FakeSpawner::default()
+        };
+        let mut client = Client::start(policy, spawner);
+        client.handshake();
+        client.call("whoami");
+        client.close();
+        assert_eq!(*restarts.lock().unwrap(), [expected]);
+    }
+}
+
+/// What the server held is revoked in `finish`, so every way out has to pass through it.
+#[test]
+fn the_policy_hears_of_the_end_however_it_comes() {
+    // The server exits.
+    let policy = Scripted::new(env("ghs_one"), VecDeque::new());
+    let finished = policy.finished.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    client.request("tools/call", json!({ "name": "exit", "arguments": {} }));
+    assert_eq!(
+        client.relay.take().unwrap().join().unwrap().unwrap(),
+        3,
+        "with the server's code"
+    );
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+
+    // It cannot be restarted.
+    let policy = Scripted::new(
+        env("ghs_one"),
+        VecDeque::from([Verdict::Restart(env("ghs_two"))]),
+    );
+    let finished = policy.finished.clone();
+    let spawner = FakeSpawner {
+        limit: Some(1),
+        ..FakeSpawner::default()
+    };
+    let mut client = Client::start(policy, spawner);
+    client.handshake();
+    client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    assert!(client.relay.take().unwrap().join().unwrap().is_err());
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -213,4 +315,313 @@ fn a_busy_relay_still_tells_the_policy_the_time() {
         ticks.load(std::sync::atomic::Ordering::SeqCst)
     );
     client.close();
+}
+
+// ----- Questions the server asks -----------------------------------------------------------------
+
+/// Calls the tool that asks the user; returns the call's id and the question's.
+fn ask(client: &mut Client, server: usize) -> (u64, serde_json::Value) {
+    let call = client.request("tools/call", json!({ "name": "ask", "arguments": {} }));
+    loop {
+        let message = client.recv();
+        if message["method"] == "elicitation/create" {
+            let text = format!("question of server {server}");
+            assert_eq!(message["params"]["message"], text);
+            return (call, message["id"].clone());
+        }
+    }
+}
+
+fn answer(client: &mut Client, question: &serde_json::Value, action: &str) {
+    client.send(&json!({ "jsonrpc": "2.0", "id": question, "result": { "action": action } }));
+}
+
+#[test]
+fn an_answer_reaches_the_server_that_asked_while_a_call_waits() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let wait = Verdict::Wait(Duration::from_secs(20));
+    let verdicts = VecDeque::from([Verdict::Forward, wait, Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let (asking, question) = ask(&mut client, 1);
+    let started = Instant::now();
+    let waiting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(200));
+    answer(&mut client, &question, "accept");
+    let seen = client.until(waiting);
+    assert!(started.elapsed() < Duration::from_secs(5), "{seen:?}");
+    let done = seen.iter().find(|message| message["id"] == json!(asking));
+    assert!(done.unwrap()["result"].is_object(), "{seen:?}");
+    assert!(text(seen.last().unwrap()).starts_with("generation=2"));
+    let accepted = json!({ "action": "accept" });
+    assert_eq!(record.lock().unwrap().answers, [(1, accepted)]);
+    client.close();
+}
+
+#[test]
+fn an_answer_meant_for_the_old_server_never_reaches_the_new_one() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let verdicts = VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let (_, old) = ask(&mut client, 1);
+    // The restart waits for the call that asks, then cuts it off, and takes its question back.
+    let restarting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let seen = client.until(restarting);
+    let taken_back = seen
+        .iter()
+        .find(|m| m["method"] == "notifications/cancelled");
+    assert_eq!(taken_back.unwrap()["params"]["requestId"], old, "{seen:?}");
+    let (call, new) = ask(&mut client, 2);
+    answer(&mut client, &old, "accept");
+    answer(&mut client, &new, "decline");
+    client.until(call);
+    let declined = json!({ "action": "decline" });
+    assert_eq!(record.lock().unwrap().answers, [(2, declined)]);
+    client.close();
+}
+
+#[test]
+fn a_cancellation_reaches_only_the_server_that_has_the_request() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let wait = Verdict::Wait(Duration::from_secs(20));
+    let verdicts = VecDeque::from([Verdict::Forward, wait, Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let hanging = client.request("tools/call", json!({ "name": "hang", "arguments": {} }));
+    let started = Instant::now();
+    let waiting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(200));
+    let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": hanging } });
+    client.send(&cancel);
+    client.until(waiting);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no answer is due"
+    );
+    // The new server never had it.
+    client.send(&cancel);
+    client.call("whoami");
+    assert_eq!(record.lock().unwrap().cancelled, [(1, json!(hanging))]);
+    client.close();
+}
+
+fn cancel(client: &mut Client, request: u64) {
+    client.send(
+        &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": request, "reason": "the user pressed Esc" } }),
+    );
+}
+
+/// Whichever is cancelled, the call the relay is asking the policy about or one behind it.
+#[test]
+fn a_call_cancelled_while_it_is_held_back_never_runs() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let wait = Verdict::Wait(Duration::from_secs(20));
+    let verdicts = VecDeque::from([Verdict::Forward, wait]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let (asking, question) = ask(&mut client, 1);
+    let first = client.request("tools/call", json!({ "name": "first", "arguments": {} }));
+    let second = client.request("tools/call", json!({ "name": "second", "arguments": {} }));
+    cancel(&mut client, first);
+    cancel(&mut client, second);
+    // Only now can the call end that the first one waits for.
+    answer(&mut client, &question, "accept");
+    let last = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let seen = client.until(last);
+    assert!(
+        seen.iter().any(|message| message["id"] == asking),
+        "{seen:?}"
+    );
+    for cancelled in [first, second] {
+        assert!(seen.iter().all(|m| m["id"] != cancelled), "{seen:?}");
+    }
+    let record = record.lock().unwrap();
+    assert_eq!(record.calls, ["ask", "whoami"]);
+    assert!(record.cancelled.is_empty(), "no server had them");
+    drop(record);
+    client.close();
+}
+
+/// Takes its time over each call, as the launcher does while it renews.
+struct Slow(Verdict);
+
+impl Policy for Slow {
+    fn first_environment(&mut self) -> Vec<(String, String)> {
+        env("ghs_one")
+    }
+
+    fn check(&mut self, _message: &serde_json::Value, _busy: bool) -> Verdict {
+        std::thread::sleep(Duration::from_millis(500));
+        std::mem::replace(&mut self.0, Verdict::Forward)
+    }
+}
+
+#[test]
+fn a_call_cancelled_while_the_policy_is_asked_never_runs() {
+    for first in [Verdict::Forward, Verdict::Restart(env("ghs_two"))] {
+        let spawner = FakeSpawner::default();
+        let record = spawner.record.clone();
+        let mut client = Client::start(Slow(first), spawner);
+        client.handshake();
+        let held = client.request("tools/call", json!({ "name": "held", "arguments": {} }));
+        cancel(&mut client, held);
+        let last = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+        let seen = client.until(last);
+        assert!(seen.iter().all(|m| m["id"] != held), "{seen:?}");
+        assert_eq!(record.lock().unwrap().calls, ["whoami"]);
+        client.close();
+    }
+}
+
+#[test]
+fn what_a_client_sent_before_it_left_is_still_relayed() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(Slow(Verdict::Forward), spawner);
+    client.handshake();
+    client.request("tools/call", json!({ "name": "one", "arguments": {} }));
+    client.request("tools/call", json!({ "name": "two", "arguments": {} }));
+    client.close();
+    assert_eq!(record.lock().unwrap().calls, ["one", "two"]);
+}
+
+/// A server that could make the relay panic would keep its credential: nothing would revoke it.
+#[test]
+fn malformed_questions_of_a_server_are_dropped_and_the_relay_goes_on() {
+    let policy = Scripted::new(env("ghs_one"), VecDeque::new());
+    let finished = policy.finished.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    let call = client.request(
+        "tools/call",
+        json!({ "name": "malformed", "arguments": {} }),
+    );
+    assert_eq!(client.until(call).len(), 1, "only the answer to the call");
+    client.close();
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+}
+
+// ----- A server that does not start again --------------------------------------------------------
+
+#[test]
+fn a_server_that_does_not_start_again_at_once_gets_a_second_try() {
+    let spawner = FakeSpawner::default();
+    spawner.broken.store(1, Ordering::SeqCst);
+    let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let response = client.call("whoami");
+    assert_eq!(text(&response), "generation=3 token=ghs_two leaked=none");
+    client.close();
+}
+
+#[test]
+fn a_server_that_never_starts_again_ends_the_relay_with_the_reason() {
+    let spawner = FakeSpawner::default();
+    spawner.broken.store(2, Ordering::SeqCst);
+    let record = spawner.record.clone();
+    let policy = Scripted::new(
+        env("ghs_one"),
+        VecDeque::from([Verdict::Restart(env("ghs_two"))]),
+    );
+    let finished = policy.finished.clone();
+    let mut client = Client::start(policy, spawner);
+    client.handshake();
+    let told = client.call("whoami")["error"]["message"].to_string();
+    let error = client.relay.take().unwrap().join().unwrap().unwrap_err();
+    for said in [told, error.to_string()] {
+        assert!(said.contains("did not start again, tried twice"), "{said}");
+    }
+    assert_eq!(record.lock().unwrap().environments.len(), 3);
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "credentials are revoked"
+    );
+}
+
+/// A server in a shell. It runs `first` when it starts and `last` when its input closes, and answers
+/// every request with its token.
+#[cfg(unix)]
+fn shell_server(first: &str, last: &str) -> sanitaire_mcp::proxy::CommandSpawner {
+    let script = format!(
+        r#"{first}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+  [ -n "$id" ] && printf '{{"jsonrpc":"2.0","id":%s,"result":{{"token":"%s"}}}}\n' "$id" "$GITHUB_TOKEN"
+done
+{last}
+"#
+    );
+    sanitaire_mcp::proxy::CommandSpawner::new(&["sh", "-c", &script].map(Into::into)).unwrap()
+}
+
+/// A policy that restarts the server at the first call.
+#[cfg(unix)]
+fn restarting() -> Scripted {
+    let with_path = |token| {
+        let mut env = env(token);
+        env.push(("PATH".to_owned(), "/usr/bin:/bin".to_owned()));
+        env
+    };
+    let verdicts = VecDeque::from([Verdict::Restart(with_path("ghs_two"))]);
+    Scripted::new(with_path("ghs_one"), verdicts)
+}
+
+/// As one does that holds a port or a lock file, and gives it back when its input closes.
+#[cfg(unix)]
+#[test]
+fn a_restart_lets_the_old_server_clean_up_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("lock");
+    let lock = lock.to_str().unwrap();
+    let spawner = shell_server(
+        &format!("[ -e '{lock}' ] && exit 1; : > '{lock}'"),
+        &format!("sleep 0.5; rm '{lock}'"),
+    );
+    let mut client = Client::start(restarting(), spawner);
+    client.handshake();
+    let response = client.call("whoami");
+    assert_eq!(response["result"]["token"], "ghs_two", "{response}");
+    client.close();
+}
+
+/// The policy revokes the credentials of a session exposed meanwhile, so it must hear the time.
+#[cfg(unix)]
+#[test]
+fn the_policy_hears_the_time_during_a_slow_restart() {
+    // The old server ends after 2.9 s and the new one answers 1.5 s later: two ticks are due by then,
+    // one in each wait.
+    let slow_start = r#"[ "$GITHUB_TOKEN" = ghs_two ] && sleep 1.5"#;
+    let slow_end = r#"[ "$GITHUB_TOKEN" = ghs_one ] && sleep 2.9"#;
+    let policy = restarting();
+    let ticks = policy.ticks_by_restart.clone();
+    let mut client = Client::start(policy, shell_server(slow_start, slow_end));
+    client.handshake();
+    assert_eq!(client.call("whoami")["result"]["token"], "ghs_two");
+    assert!(ticks.load(Ordering::SeqCst) >= 2);
+    client.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_client_that_leaves_during_a_restart_is_not_waited_for() {
+    let policy = restarting();
+    let finished = policy.finished.clone();
+    let silent = r#"[ "$GITHUB_TOKEN" = ghs_two ] && exec sleep 30"#;
+    let mut client = Client::start(policy, shell_server(silent, ""));
+    client.handshake();
+    client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(700));
+    let started = Instant::now();
+    let _ = client.leave();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
 }

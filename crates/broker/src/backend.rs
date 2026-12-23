@@ -5,7 +5,7 @@ pub mod env;
 pub mod github;
 pub mod openbao;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -66,6 +66,8 @@ pub struct Held<'a> {
     pub handle: &'a Value,
     /// Its secret, when the backend needs it and the broker kept it.
     pub secret: Option<&'a str>,
+    /// When a request about it must have ended, if the caller cannot wait longer.
+    pub deadline: Option<Instant>,
 }
 
 /// What a probe saw.
@@ -115,7 +117,7 @@ pub trait Backend {
     ///
     /// # Errors
     /// Fails with what came back instead.
-    fn control(&self) -> Result<(), String>;
+    fn control(&self, deadline: Option<Instant>) -> Result<(), String>;
 
     /// Mints a credential.
     ///
@@ -159,9 +161,10 @@ pub fn expiry_ms(now_ms: u64, secs: u64) -> u64 {
 /// [`Backend::control`].
 #[must_use]
 pub fn confirmed_probe(backend: &dyn Backend, held: Held<'_>) -> Probe {
+    let deadline = held.deadline;
     let mut probe = backend.probe(held);
     if probe.sight == Sight::Dead
-        && let Err(error) = backend.control()
+        && let Err(error) = backend.control(deadline)
     {
         probe.sight = Sight::Unclear;
         probe.observed = format!("{}, but {error}", probe.observed);
