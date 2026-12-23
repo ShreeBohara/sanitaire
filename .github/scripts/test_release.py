@@ -135,8 +135,10 @@ class Files(unittest.TestCase):
         return done.returncode, done.stdout + done.stderr
 
     def installed(self) -> list[str]:
+        """Everything in the home folder, except for the two folders that the program lies in."""
         home = self.folder / "home"
-        return [str(file.relative_to(home)) for file in home.rglob("*") if file.is_file()]
+        found = [str(path.relative_to(home)) for path in home.rglob("*")]
+        return [path for path in found if path not in (".local", ".local/bin")]
 
     def test_installs_the_right_archive_on_each_system(self) -> None:
         systems = {
@@ -178,6 +180,48 @@ class Files(unittest.TestCase):
         self.assertEqual(self.installed(), [".local/bin/sanitaire"])
         program = self.folder / "home/.local/bin/sanitaire"
         self.assertNotIn("changed", program.read_text())
+
+    def test_replaces_the_program_in_one_step(self) -> None:
+        """Whoever starts it during an update has to find a complete one, old or new."""
+        self.release("0.1.0")
+        self.assertEqual(self.install()[0], 0)
+        self.release("0.2.0")
+        seen = self.folder / "seen"
+        (self.folder / "commands/mv").write_text(
+            "#!/bin/sh\n"
+            f'exec 3>>"{seen}"\n'
+            'ls -i "$2" >&3; "$2" --version >&3; "$3" --version >&3\n'
+            'command -p mv "$@"\n'
+            'ls -i "$3" >&3; "$3" --version >&3\n'
+        )
+        code, said = self.install()
+        self.assertEqual(code, 0, said)
+        ready, new, old, placed, after = seen.read_text().splitlines()
+        self.assertEqual((old, new, after), ("sanitaire 0.1.0", "sanitaire 0.2.0", new))
+        # The same file under two names: a rename, which is one step. A copy would be another file,
+        # and `mv` makes one if the new program does not lie next to the old one, on the same disk.
+        self.assertEqual(ready.split()[0], placed.split()[0])
+        self.assertEqual(Path(ready.split()[1]).parents[1], self.folder / "home/.local/bin")
+        self.assertEqual(self.installed(), [".local/bin/sanitaire"])
+
+    def test_two_installers_at_once_do_not_mix_their_programs(self) -> None:
+        self.release("0.1.0")
+        other = f"sh '{self.dist}/install.sh' --from '{self.dist.as_uri()}'"
+        started, other_said = self.folder / "started", self.folder / "other-said"
+        self.dist = self.folder / "0.2.0"
+        self.dist.mkdir()
+        # The first installer tries its new program, and that is when the other one runs.
+        script = f"[ -e '{started}' ] || {{ : >'{started}'; {other} >'{other_said}' 2>&1; }}"
+        for target in TARGETS:
+            self.pack(target, f'{script}\necho "sanitaire 0.2.0"')
+        package(self.dist, "0.2.0")
+        code, said = self.install()
+        self.assertEqual(code, 0, said)
+        self.assertIn("Installed sanitaire 0.1.0", other_said.read_text())
+        self.assertIn("Installed sanitaire 0.2.0", said)
+        program = self.folder / "home/.local/bin/sanitaire"
+        self.assertIn('"sanitaire 0.2.0"', program.read_text())
+        self.assertEqual(self.installed(), [".local/bin/sanitaire"])
 
     def test_replaces_a_newer_version_only_if_told_which(self) -> None:
         program = self.folder / "home/.local/bin/sanitaire"
@@ -231,7 +275,7 @@ class Files(unittest.TestCase):
         code, said = self.install()
         self.assertEqual(code, 1)
         self.assertIn("is a folder", said)
-        self.assertEqual(self.installed(), [])
+        self.assertEqual(self.installed(), [".local/bin/sanitaire"])
 
     def test_says_what_to_do_on_other_systems(self) -> None:
         package(self.dist, self.version)

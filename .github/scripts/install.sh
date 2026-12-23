@@ -76,7 +76,7 @@ main() {
 
     archive=sanitaire-$target.tar.gz
     temporary=$(mktemp -d)
-    trap 'rm -rf "$temporary" "$folder/.new-$program"' EXIT
+    trap 'rm -rf "$temporary"' EXIT
     trap 'exit 1' HUP INT TERM
     # No --retry: with it, curl 8.14.1 on macOS returns 0 even if every try failed.
     curl -fsSL -o "$temporary/$archive" "$address/$archive" ||
@@ -94,15 +94,19 @@ main() {
         stop "$archive is not the file this installer was made for. Its SHA-256 is $sum. Nothing was installed."
     fi
 
-    # The old program is replaced only by one that runs here.
+    # The new program is made ready next to the old one, in a folder that no other installer uses.
+    # Then one step replaces it, so whoever starts it meanwhile, such as Claude Code, always finds a
+    # complete one. Windows cannot do that in one step while the program is in use.
     tar -xzf "$temporary/$archive" -C "$temporary" "$program"
     mkdir -p "$folder"
-    cp "$temporary/$program" "$folder/.new-$program"
-    chmod 755 "$folder/.new-$program"
-    if [ "$("$folder/.new-$program" --version)" != "sanitaire $version" ]; then
+    new=$(mktemp -d "$folder/.sanitaire-XXXXXX")
+    trap 'rm -rf "$temporary" "$new"' EXIT
+    cp "$temporary/$program" "$new/$program"
+    chmod 755 "$new/$program"
+    if [ "$("$new/$program" --version)" != "sanitaire $version" ]; then
         stop "the program does not run on this system. Nothing was installed."
     fi
-    mv -f "$folder/.new-$program" "$folder/$program" ||
+    mv -f "$new/$program" "$folder/$program" ||
         stop "could not replace $folder/$program. Close what is using it, and try again."
 
     echo "Installed sanitaire $version as $folder/$program."
