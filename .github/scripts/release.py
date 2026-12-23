@@ -44,8 +44,10 @@ def set_version(new: str) -> None:
     replace(ROOT / "Cargo.toml", rf'^(version = |sanitaire-[a-z-]+ = .* version = )"{old}"', new)
     for fixture in sorted((ROOT / "crates/scan/tests/fixtures").glob("*.expected.json")):
         replace(fixture, rf'^(  "version": )"{old}"', new)
+    # The fuzz targets have a lock file of their own, which Dependabot leaves behind. This brings it
+    # up to date as well, so it may need crates that this machine does not have yet.
     for manifest in ("Cargo.toml", "fuzz/Cargo.toml"):
-        update = ["cargo", "update", "--workspace", "--offline", "--manifest-path", manifest]
+        update = ["cargo", "update", "--workspace", "--manifest-path", manifest]
         subprocess.run(update, cwd=ROOT, check=True)  # noqa: S603 - fixed arguments
 
 
