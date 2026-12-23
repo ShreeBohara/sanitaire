@@ -348,7 +348,8 @@ Limits:
   server's name, version and capabilities with what the first one said, and reports a difference on
   standard error, which Claude Code keeps in the server's log.
 - **Killed before it can put a revocation on record, the launcher leaves credentials nobody asked to
-  revoke.** They work until they expire.
+  revoke.** They work until they expire. When Claude Code was stopped during a renewal at a slow
+  server, the old credential was revoked and the one being issued was left, with no word about it.
 - **Calls are refused; tools are not hidden.** In our probe, Claude Code did not read the tool list
   again after `notifications/tools/list_changed`.
 - **Run `sanitaire` directly as the server's command.** The launcher confirms the session through
