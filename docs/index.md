@@ -19,6 +19,7 @@ Node bindings now implement them.
 
 | Read | For |
 |---|---|
+| [Install](install.md) | The program for your system, and how to check who built it |
 | [Semantics v0.1](/docs/specs/semantics/semantics-v0.1) | The precise model: SEIQR compartments, labels, gates, cascade, revocation, recovery |
 | [TLA+ model](/docs/specs/tla) | The cascade-and-revocation protocol, model-checked with TLC |
 | [The kernel](/docs/kernel) | How decisions are made, what is guaranteed, how it is verified, how fast it is; typed declassification and values a principal binds |

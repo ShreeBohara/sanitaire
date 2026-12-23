@@ -26,6 +26,8 @@ example:
 
 ## Supply chain
 
-From the first release we will sign artifacts with Sigstore, attach SLSA provenance, and publish to
-PyPI, npm and crates.io through OIDC trusted publishing, so no long-lived publish tokens exist. CI
-pins every action to a commit SHA and runs with least-privilege tokens.
+From the first release, every file gets a GitHub build attestation: SLSA provenance, signed through
+Sigstore, that says which workflow and commit built it. [Install](docs/install.md) shows how to
+check it. That release has programs only. Packages will go to PyPI, npm and crates.io later, through
+OIDC trusted publishing, so no long-lived publish tokens exist. CI pins every action to a commit SHA
+and runs with least-privilege tokens.
