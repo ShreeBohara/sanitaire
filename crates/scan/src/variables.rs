@@ -67,9 +67,14 @@ pub(crate) fn forms_of(json: &Json) -> (Vec<Json>, Vec<String>) {
 fn defaults(text: &str) -> Vec<String> {
     let found = DEFAULT.captures_iter(text).filter_map(|hit| {
         let first = hit.name("first")?.as_str();
-        first.trim().contains(' ').then(|| first.to_owned())
+        is_command(first).then(|| first.to_owned())
     });
     found.collect()
+}
+
+/// Whether a value may be a whole command, and not only a name or a path.
+pub(crate) fn is_command(value: &str) -> bool {
+    value.trim().contains([' ', '\t', '\n', '|', ';', '&'])
 }
 
 /// The values, as far as they are in the repository.

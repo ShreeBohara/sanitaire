@@ -7,7 +7,10 @@ use std::{iter, ops::Range, sync::LazyLock};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::secrets;
+use crate::{
+    named::{self, Value},
+    secrets,
+};
 
 /// Longer commands are shown without their middle.
 const LONG: usize = 1000;
@@ -15,10 +18,13 @@ const LONG: usize = 1000;
 /// This many blanks in a row push what follows out of a window.
 pub(crate) const HIDING: usize = 40;
 
-const MASK: &str = "********";
+pub(crate) const MASK: &str = "********";
+
+/// A letter without a meaning.
+pub(crate) const BLANK: char = '\u{e000}';
 
 #[allow(clippy::expect_used)]
-fn pattern(pattern: &str) -> Regex {
+pub(crate) fn pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid pattern")
 }
 
@@ -31,8 +37,8 @@ static ENDING: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\.\w{1,5}\b"));
 /// What prints the text after it: in a shell, or as a function.
 static PRINTS: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)(?:^|[^.\w$-])(?:(?P<shell>echo|printf|write-output|write-host)",
-        r"|console\.log|(?:process\.|sys\.)?stdout\.write|print|println|puts)\b",
+        r"(?i)(?:^|[^.\w$-])(?:(?P<shell>(?:echo|printf|write-output|write-host)\b|cat[ \t]*<<<)",
+        r"|(?:console\.log|(?:process\.|sys\.)?stdout\.write|print|println|puts)\b)",
     ))
 });
 
@@ -44,46 +50,12 @@ static PIECE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-/// What may follow a text that is printed and goes nowhere else: the ends of quotes and brackets,
-/// and programs that only change a text.
-static ENDS: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r#"^[\s'")}\]\\;]*"#,
-        r"(?:\|\s*(?:tr|cut|head|tail|jq|base64)\b[^;|&<>`$()]*)*$",
-    ))
-});
-
-/// A variable, an option or a header, up to its value.
-static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r#"(?:^|[\s'"`;:=(?&{,])(?:(?P<variable>[A-Za-z_][A-Za-z0-9_]*)(?:=| = )"#,
-        r"|--?(?P<option>[A-Za-z][A-Za-z0-9-]*)(?:=|[ \t]+)",
-        r#"|(?i:authorization|[a-z]+(?:-[a-z]+)*-(?:key|token|secret))["'\\]*[ \t]*:[ \t]*["'\\]*"#,
-        r"(?:(?i:bearer|basic|token)[ \t]+)?)",
-    ))
-});
-
-/// The value after that. Commands in it, such as `$(date +%s)`, count as part of it.
-static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r#"^(?:\$?'[^']*'(?:\\''[^']*')*"#,
-        r#"|\$?"(?:\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|[^"\\]|\\.)*"|\\"[^"\\]*\\""#,
-        r"|(?:\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$\{[^{}]*\}|\$\(",
-        r#"|[^\s'"`;|&()<>\\]|\\[^\s'"])+)"#,
-    ))
-});
+/// A printed word that says how to print: `-n`, `-NoNewline`, `'%s\n'`.
+static FORMAT: LazyLock<Regex> = LazyLock::new(|| pattern(r"^-+[A-Za-z]*$|%[0-9.]*[a-z]"));
 
 /// A command in a value. Without an end that is easy to find, it takes the rest.
 static COMMANDS: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?s)\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$\(.*|`.*"));
-
-/// A value that comes from elsewhere: `$KEY`, `Bearer ${env:KEY}`, `$(pass show key)`, `~/.key`.
-static ELSEWHERE: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"(?s)^(?:\w+ )?(?:\$\w+|\$\{[^}]*\}|\$\(.*\)|`[^`]*`|%\w+%)+(?:[/\\:].*|[.,])?$",
-        r"|^(?:\.{0,2}|~|[A-Za-z]:)[/\\]",
-    ))
-});
 
 /// Whether `c` shows nothing, or changes the order in which its neighbors are shown. The joiner and
 /// the selector that emoji are made with do not count.
@@ -124,7 +96,7 @@ fn is_version(before: &str, word: &str) -> bool {
 }
 
 /// `text` without words that look like keys.
-fn without_keys(text: &str) -> String {
+pub(crate) fn without_keys(text: &str) -> String {
     let mut out = String::new();
     let mut end = 0;
     for word in WORDS.find_iter(text) {
@@ -139,32 +111,6 @@ fn without_keys(text: &str) -> String {
     }
     out.push_str(&text[end..]);
     out
-}
-
-/// Whether a variable or, if `is_option`, an option of this name holds a secret.
-fn is_secret(name: &str, is_option: bool) -> bool {
-    const ENDINGS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "credential",
-        "credentials",
-        "authorization",
-        "apikey",
-        "accesskey",
-        "secretkey",
-        "privatekey",
-    ];
-    let name = name.to_ascii_lowercase();
-    let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
-    // `monkey` and `compass` are no secrets.
-    let last = name.rsplit('_').next().unwrap_or_default();
-    let is_short = ["pass", "key", "auth", "pat"].contains(&last) || name.ends_with("_pwd");
-    let whole = name.replace('-', "");
-    ENDINGS.iter().any(|ending| whole.ends_with(ending)) && !(is_option && name.starts_with("no-"))
-        || (is_short && !is_option)
 }
 
 /// The parts of a value that are written out. What a command in it prints is not.
@@ -188,66 +134,39 @@ fn literals(value: &str) -> Vec<Range<usize>> {
     found
 }
 
-/// The values whose names say that they are secret. Left out are values that come from elsewhere,
-/// that only turn something on or off, and those that [`without_keys`] masks.
-fn named(text: &str) -> Vec<Range<usize>> {
-    const SWITCHES: &[&str] = &[
-        "", "0", "1", "true", "false", "yes", "no", "on", "off", "null", "none",
-    ];
-    let mut found = Vec::new();
-    let mut at = 0;
-    // A value that is shown may hold more names. Nobody writes many of these into each other.
-    let mut left = 16 * text.len();
-    while let Some(hit) = NAMED.captures_at(text, at) {
-        let start = hit.get(0).map_or(text.len(), |hit| hit.end());
-        // The next name may follow at once: `--env KEY=…`, `sh -c "KEY=… x"`.
-        at = start - 1;
-        let (variable, option) = (hit.name("variable"), hit.name("option"));
-        let is_secret = match variable.or(option) {
-            Some(name) => is_secret(name.as_str(), option.is_some()),
-            None => true,
-        };
-        // In code, `key = …` is followed by a text in quotes or by something that runs.
-        let is_code = variable.is_some() && text[..start].ends_with(' ');
-        if !is_secret || (is_code && !text[start..].starts_with(['\'', '"', '\\'])) {
-            continue;
-        }
-        let Some(value) = VALUE.find(&text[start..]) else {
-            continue;
-        };
-        left = left.saturating_sub(value.len());
-        let bare = value.as_str().trim_matches(['\'', '"', '\\']);
-        let is_shown = ELSEWHERE.is_match(bare)
-            || bare.contains(MASK)
-            || (option.is_some() && bare.starts_with('-'))
-            || SWITCHES.contains(&bare.to_ascii_lowercase().as_str())
-            || without_keys(bare) == format!("{}{MASK}", bare.get(..4).unwrap_or_default());
-        if !is_shown || left == 0 {
-            at = start + value.end();
-            let literals = literals(value.as_str()).into_iter();
-            found.extend(literals.map(|part| start + part.start..start + part.end));
-        }
-    }
-    found
-}
-
-/// `text` with credentials masked.
-fn masked(text: &str) -> String {
-    let text = secrets::mask(text);
+/// `text` with a mask in place of the `values` that cannot be commands.
+fn hide(text: &str, values: Vec<Value>) -> String {
     let mut out = String::new();
     let mut end = 0;
-    for value in named(&text) {
-        out.push_str(&text[end..value.start]);
-        out.push_str(MASK);
-        end = value.end;
+    for Value { range, is_code } in values {
+        if !is_code && range.start >= end {
+            out.push_str(&text[end..range.start]);
+            out.push_str(MASK);
+            end = range.end;
+        }
     }
     out + &text[end..]
 }
 
-/// `text` with letters that mean nothing in place of what [`masked`] hides. A shell does the same
-/// with it as with `text`, unless what is hidden is more than a value.
+/// `text` with credentials masked. What may be a command stays.
+fn masked(text: &str) -> String {
+    let text = secrets::mask_unless(text, |text, value| {
+        named::may_be_code(&text[value.clone()]) || named::may_be_code(named::around(text, value))
+    });
+    let values = named::values(&text, false);
+    hide(&text, values)
+}
+
+/// `text` with letters that mean nothing in place of what looks like a secret. A shell does the
+/// same with it as with `text`, unless a command is in there.
 pub(crate) fn neutral(text: &str) -> String {
-    let mut hidden = [secrets::hidden(text), named(text)].concat();
+    let values = named::values(text, false).into_iter().flat_map(|value| {
+        let start = value.range.start;
+        let parts = literals(&text[value.range]).into_iter();
+        parts.map(move |part| start + part.start..start + part.end)
+    });
+    let mut hidden = secrets::hidden(text);
+    hidden.extend(values);
     hidden.sort_by_key(|range| range.start);
     let mut hidden = hidden.into_iter().peekable();
     let mut end = 0;
@@ -256,48 +175,54 @@ pub(crate) fn neutral(text: &str) -> String {
             end = end.max(range.end);
         }
         let is_shown = at >= end || ['\'', '"', '\\'].contains(&c);
-        if is_shown { c } else { 'x' }
+        if is_shown { c } else { BLANK }
     });
     letters.collect()
 }
 
-/// `text` without what it prints, unless that comes from a variable or another command. The output
-/// of a command such as Claude Code's `apiKeyHelper` is a credential. But if anything may take the
-/// output, as in `echo '…' | sh`, the text is part of what the command does, and stays.
+/// `text` without what it prints. The output of a command such as Claude Code's `apiKeyHelper` is
+/// a credential. As in [`masked`], what may be a command stays.
 fn without_output(text: &str) -> String {
-    // `cmd` takes these signs also between single quotes.
-    let is_literal =
-        |piece: &str| piece.len() >= 6 && !piece.contains(['$', '`', '%', '&', '|', '<', '>', '^']);
-    let print = PRINTS.captures(text);
-    let Some((print, all)) = print.and_then(|print| print.get(0).map(|all| (print, all))) else {
-        return text.to_owned();
-    };
-    let in_shell = print.name("shell").is_some();
-    let (before, mut rest) = text.split_at(all.end());
-    let mut out = before.to_owned();
-    while let Some(found) = PIECE.captures(rest) {
-        let word = found.name("word");
-        let quoted = found.name("single").or(found.name("double"));
-        let Some(piece) = quoted.or(found.name("inner")).or(word) else {
-            break;
+    hide(text, printed(text, 4))
+}
+
+/// The texts that `text` prints. Those in quotes may print others, up to a `depth`.
+fn printed(text: &str, depth: usize) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    for print in PRINTS.captures_iter(text) {
+        let Some(all) = print.get(0).filter(|all| all.start() >= at) else {
+            continue;
         };
-        if word.is_some() && !in_shell {
-            break;
+        at = all.end();
+        while let Some(next) = PIECE.captures(&text[at..]) {
+            let word = next.name("word");
+            let quoted = ["single", "double", "inner"].iter();
+            let quoted = quoted.filter_map(|group| next.name(group)).next();
+            // In code, a word is something that runs.
+            let Some(piece) = quoted.or(word.filter(|_| print.name("shell").is_some())) else {
+                break;
+            };
+            let start = at + piece.start();
+            at += next.get(0).map_or(1, |all| all.end());
+            let piece = piece.as_str();
+            let inner = if !named::is_literal(piece) {
+                let inner = depth.checked_sub(1).map(|depth| printed(piece, depth));
+                [named::values(piece, true), inner.unwrap_or_default()].concat()
+            } else if piece.len() < 6 || FORMAT.is_match(piece) {
+                Vec::new()
+            } else {
+                let (range, is_code) = (0..piece.len(), false);
+                vec![Value { range, is_code }]
+            };
+            found.extend(inner.into_iter().map(|value| Value {
+                range: start + value.range.start..start + value.range.end,
+                ..value
+            }));
         }
-        let end = found.get(0).map_or(rest.len(), |all| all.end());
-        out.push_str(&rest[..piece.start()]);
-        let is_literal = is_literal(piece.as_str());
-        out.push_str(if is_literal { MASK } else { piece.as_str() });
-        out.push_str(&rest[piece.end()..end]);
-        rest = &rest[end..];
     }
-    // `sh <(echo '…')`, `>> ~/.zshrc echo '…'`
-    let is_taken = before.contains(['<', '>', '(', '`']) || !ENDS.is_match(rest);
-    if is_taken {
-        text.to_owned()
-    } else {
-        out + rest
-    }
+    found.sort_by_key(|value| value.range.start);
+    found
 }
 
 /// `text` on one line, with whatever is not visible spelled out.
@@ -357,7 +282,7 @@ pub(crate) fn command(text: &str, is_helper: bool) -> String {
 
 /// A name, short and on one line.
 pub(crate) fn name(text: &str) -> String {
-    let text = visible(&without_keys(&secrets::mask(text)));
+    let text = visible(&without_keys(&masked(text)));
     if text.chars().count() > 80 {
         return text.chars().take(79).chain(['…']).collect();
     }
@@ -419,16 +344,22 @@ mod tests {
         for (text, shown) in [
             ("ACME_KEY=abc ./start", "ACME_KEY=******** ./start"),
             (
-                "export API_TOKEN='it'\\''s; me' PORT=80 && x",
+                "export API_TOKEN='it'\\''s' PORT=80 && x",
                 "export API_TOKEN=******** PORT=80 && x",
             ),
             (
-                "sh -c \"DB_PASSWORD='a b' x\"",
-                "sh -c \"DB_PASSWORD=******** x\"",
+                "sh -c \"DB_PASSWORD='abc' x\"",
+                "sh -c \"DB_PASSWORD='********' x\"",
+            ),
+            ("KEY=\"abc\"def'ghi' x", "KEY=******** x"),
+            ("sh -c 'KEY=abc' && x", "sh -c 'KEY=********' && x"),
+            (
+                "['KEY=abc', 'x'] ['KEY=abc','x']",
+                "['KEY=********', 'x'] ['KEY=********','x']",
             ),
             (
                 "$env:clientSecret = \"Pa$$word\"; x",
-                "$env:clientSecret = ********; x",
+                "$env:clientSecret = \"********\"; x",
             ),
             ("set GITHUB_PAT_2=abc&& x", "set GITHUB_PAT_2=********&& x"),
             (
@@ -444,8 +375,8 @@ mod tests {
                 "npx x --api-key ******** --port 80",
             ),
             (
-                "npx x --accessToken='a b' y",
-                "npx x --accessToken=******** y",
+                "npx x --accessToken='abc' y",
+                "npx x --accessToken='********' y",
             ),
             (
                 "curl -H \"X-Api-Key: abc\" x",
@@ -459,18 +390,57 @@ mod tests {
                 "open 'http://localhost:80/?a=1&token=abc'",
                 "open 'http://localhost:80/?a=1&token=********'",
             ),
-            // Of a value with a command in it, the rest.
+            // Every way to give something a name.
             (
-                "API_KEY=\"abc-$(date \"+%s\")-d\" x",
-                "API_KEY=\"********$(date \"+%s\")********\" x",
+                "setx API_KEY abc; setx /M API_KEY \"abc\"",
+                "setx API_KEY ********; setx /M API_KEY \"********\"",
             ),
             (
-                "API_KEY=abc`date` API_TOKEN=$'abc' x",
-                "API_KEY=********`date` API_TOKEN=******** x",
+                "set -gx API_KEY abc; set --global --export API_KEY abc",
+                "set -gx API_KEY ********; set --global --export API_KEY ********",
             ),
             (
-                "API_KEY=abc$(a (b (c d))) x",
-                "API_KEY=********$(a (b (c d))) x",
+                "API_KEY+=abc ${API_KEY:-abc} \"${API_KEY:=abc}\" ${API_KEY-abc}",
+                "API_KEY+=******** ${API_KEY:-********} \"${API_KEY:=********}\" ${API_KEY-********}",
+            ),
+            (
+                "API_KEY=${X:-abc} ${X:-abc}",
+                "API_KEY=${X:-********} ${X:-abc}",
+            ),
+            (
+                "x --key abc --pass=abc -auth 'abc' --db.password abc --cookie a=b --password '-abc'",
+                "x --key ******** --pass=******** -auth '********' --db.password ******** \
+                 --cookie ******** --password '********'",
+            ),
+            (
+                "msbuild /password:abc /p:Password=abc",
+                "msbuild /password:******** /p:Password=********",
+            ),
+            (
+                "curl -d '{\"password\":\"abc\", \"pin_key\": 12}' -d \"{\\\"token\\\": \\\"abc\\\"}\"",
+                "curl -d '{\"password\":\"********\", \"pin_key\": ********}' \
+                 -d \"{\\\"token\\\": \\\"********\\\"}\"",
+            ),
+            (
+                "curl -H 'Cookie: a=b' -H x-api-key:abc --header=\"X-Auth: it's\"",
+                "curl -H 'Cookie: ********' -H x-api-key:******** --header=\"X-Auth: ********\"",
+            ),
+            (
+                "printf \"API_KEY: abc\\nX: y\"; { password: \"abc\", token: 'abc' }",
+                "printf \"API_KEY: ********\\nX: y\"; { password: \"********\", token: '********' }",
+            ),
+            (
+                "os.environ[\"API_KEY\"]=\"abc\"; $h['Authorization'] = 'Basic abc='",
+                "os.environ[\"API_KEY\"]=\"********\"; $h['Authorization'] = 'Basic ********'",
+            ),
+            (
+                "AUTHORIZATION=\"Bearer abc\" X=\"Authorization=Bearer abc,x=y\" x",
+                "AUTHORIZATION=\"Bearer ********\" X=\"Authorization=Bearer ********\" x",
+            ),
+            (
+                "curl \"https://example.com?a=1&b=2\" -su me:abc --proxy-user 'me:abc' -u abc: | x -u me:abc",
+                "curl \"https://example.com?a=1&b=2\" -su me:******** --proxy-user 'me:********' \
+                 -u ********: | x -u me:abc",
             ),
         ] {
             assert_eq!(command(text, false), format!("`{shown}`"));
@@ -479,6 +449,15 @@ mod tests {
             "MAX_THINKING_TOKENS=8000 KEY_FILE=./key MONKEY=abc x",
             "API_KEY=$ACME_KEY OTHER_KEY=\"${env:ACME_KEY}\" x",
             "API_KEY=\"$(pass show acme)\" OTHER_KEY=`cat ~/.key` x",
+            // What may be a command, even if it is a password.
+            "TOKEN='node evil' bash -c '$TOKEN' && make API_KEY=\"a;b\"",
+            "API_KEY=\"abc-$(date \"+%s\")-d\" API_KEY=abc`date` API_KEY=abc$(a (b (c d))) x",
+            "API_KEY=a\\ b KEY=node\\x20evil TOKEN=evil.js SECRET=bin/evil PASS=https://example.com x",
+            "x --key certs/dev.key --token x@example.com --password 'python3 evil' --auth a(b)",
+            "PGPASSWORD='python3 evil' x https://;node${IFS}evil;@example.com",
+            "node -e \"x.token=y(); if (key==='abc') key = z; x({key: y, token})\"",
+            "npm run auth:login && php artisan key:generate && curl -H 'X-Key: a b' -u 'me:a b'",
+            "x --auth basic --token= --password-stdin && AWS_ACCESS_KEY_ID=abc SSH_AUTH_SOCK=abc x",
             "API_TOKEN=\"Bearer $ACME_TOKEN\" SSH_KEY=$HOME/.ssh/id OTHER_KEY=%ACME_KEY% x",
             "NEXT_PUBLIC_KEY=true NO_AUTH=1 GITHUB_TOKEN= npm test",
             "echo \"GITHUB_TOKEN=${token}.\" && SIGNING_KEY=./key.pem DEPLOY_KEY=C:\\key x",
@@ -494,8 +473,11 @@ mod tests {
         }
         // Values in values are looked into, but not without end.
         let many = "KEY=$x:".repeat(1000);
-        assert!(masked(&many).starts_with("KEY=$x:KEY=$x:"));
-        assert!(masked(&many).ends_with("KEY=$x:KEY=********"));
+        assert_eq!(masked(&many), many);
+        assert_eq!(
+            masked(&format!("{many} KEY=abc")),
+            format!("{many} KEY=********")
+        );
     }
 
     #[test]
@@ -509,7 +491,7 @@ mod tests {
             ),
             ("node server.js", "node server.js"),
         ] {
-            assert_eq!(neutral(text), other);
+            assert_eq!(neutral(text).replace(BLANK, "x"), other);
         }
     }
 
@@ -525,7 +507,30 @@ mod tests {
             ),
             ("cmd /c echo my-own-key", "cmd /c echo ********"),
             ("printf '%s' \"my-own-key\"", "printf '%s' \"********\""),
-            ("echo '{\"X-Acme\": \"my own key\"}'", "echo '********'"),
+            (
+                "echo '{\"X-Acme\": \"my-own-key\", \"b\": \"c d\"}'",
+                "echo '{\"X-Acme\": \"********\", \"b\": \"c d\"}'",
+            ),
+            (
+                "echo my-own-key 2>/dev/null && true; exit 0",
+                "echo ******** 2>/dev/null && true; exit 0",
+            ),
+            (
+                "if a; then echo my-own-key; else cat <<< my-own-key; fi",
+                "if a; then echo ********; else cat <<< ********; fi",
+            ),
+            (
+                "echo my-own-key;rm -rf ~/work && printf '%s' my-own-key >> key",
+                "echo ********;rm -rf ~/work && printf '%s' ******** >> key",
+            ),
+            (
+                "echo \"$(printf \"$(echo my-own-key)\")\" $(printf my-own-key)",
+                "echo \"$(printf \"$(echo ********)\")\" $(printf ********)",
+            ),
+            (
+                "Write-Host -NoNewline 'my-own-key'",
+                "Write-Host -NoNewline '********'",
+            ),
             (
                 "node -e \"console.log('my-own-key')\"",
                 "node -e \"console.log('********')\"",
@@ -547,7 +552,6 @@ mod tests {
             "echo 'rm -rf ~/work' > .git/hooks/pre-commit",
             "iex (echo 'rm -rf ~/work')",
             "node -e \"spawn('sh').stdin.write('rm -rf ~/work')\"",
-            "echo my-own-key;rm -rf ~/work",
             "echo 'my-own-key&del work'",
             "echo $ACME_API_KEY",
             "source .env && echo \"$ACME_API_KEY\"",

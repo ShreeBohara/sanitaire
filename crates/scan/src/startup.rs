@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     config::{self, ConfigKind},
     follow::{self, Repo},
-    json::{Json, Lines},
+    json::{Json, Lines, Value},
     launch::{Launch, launches, plain, servers, words},
     report::{Finding, Location, Note, Severity},
     shown::{self, name},
     signs::{self, Place, When},
     tasks::{Tasks, names, runs_itself},
-    variables::Variables,
+    variables::{self, Variables},
 };
 
 /// What these products ask before anything here runs.
@@ -93,7 +93,7 @@ impl File<'_> {
 /// The search for commands in all settings of a repository.
 pub struct Startup<'r> {
     repo: &'r Repo,
-    /// The files with an editor's settings, by their paths in lower case.
+    /// The files with an editor's settings, by the folders that they are for.
     editors: BTreeMap<String, String>,
     approvals: BTreeMap<String, Approvals>,
     /// The last one, until it is clear whether there is a `tasks.json` beside it.
@@ -175,11 +175,12 @@ fn hooks(settings: &Json) -> Vec<Hook<'_>> {
     found
 }
 
-/// The values that were put in last and may be commands themselves. A quote in another one could
+/// The values that belong into `json` and may be commands themselves. A quote in another one could
 /// hide them.
-fn forms(variables: &mut Variables<'_>) -> impl Iterator<Item = Launch> {
+fn forms(variables: &mut Variables<'_>, json: &Json) -> impl Iterator<Item = Launch> {
+    variables.filled(json);
     let values = std::mem::take(&mut variables.values).into_iter();
-    let values = values.filter(|value| value.trim().contains(' '));
+    let values = values.filter(|value| variables::is_command(value));
     values.map(|value| Launch::everywhere(value).form())
 }
 
@@ -195,12 +196,13 @@ fn list(items: impl IntoIterator<Item = String>) -> String {
 impl<'r> Startup<'r> {
     /// Starts a search in the files of `repo`. `editors` are those with an editor's settings.
     pub fn new(repo: &'r Repo, editors: impl IntoIterator<Item = String>) -> Self {
+        // Some systems see no difference between `.vscode` and `.VSCode`. The usual name counts more.
+        let mut editors = editors.into_iter().collect::<Vec<_>>();
+        editors.sort_by_key(|path| path.ends_with(".vscode/settings.json"));
         let editors = editors.into_iter();
         Self {
             repo,
-            editors: editors
-                .map(|path| (path.to_ascii_lowercase(), path))
-                .collect(),
+            editors: editors.map(|path| (config::project(&path), path)).collect(),
             approvals: BTreeMap::new(),
             editor: None,
             unread: Vec::new(),
@@ -209,11 +211,10 @@ impl<'r> Startup<'r> {
         }
     }
 
-    /// The file with the settings of the editor for a folder. Some systems see no difference
-    /// between `.vscode` and `.VSCode`.
+    /// The file with the settings of the editor for a folder.
     fn beside(&self, folder: &str) -> Option<String> {
         let path = follow::join(folder, ".vscode/settings.json")?;
-        let known = self.editors.get(&path.to_ascii_lowercase());
+        let known = self.editors.get(&config::project(&path));
         Some(known.cloned().unwrap_or(path))
     }
 
@@ -535,10 +536,10 @@ impl<'r> Startup<'r> {
                 first = first.or(Some(at));
             }
             // This is what VS Code runs. The others run what is above.
-            if let Some(entry) = variables.filled(entry) {
+            if let Some(filled) = variables.filled(entry) {
                 let what = format!("This command starts the MCP server `{server}`");
-                let mut launches = launches(&entry);
-                launches.extend(forms(&mut variables));
+                let mut launches = launches(&filled);
+                launches.extend(forms(&mut variables, entry));
                 self.report(file, entry.at, &what, When::Later, &launches, None);
             }
         }
@@ -617,6 +618,12 @@ impl<'r> Startup<'r> {
         let by_place = filled.iter().flat_map(|_| &written.all);
         let by_place = by_place.map(|task| (task.at, *task));
         let by_place = by_place.collect::<BTreeMap<_, _>>();
+        // The command that tasks without one share.
+        let shared = settings.entries().iter().filter(|(key, _)| key != "tasks");
+        let shared = Json {
+            at: settings.at,
+            value: Value::Object(shared.cloned().collect()),
+        };
         // Several may have the same name. Each is looked at when the first one depends on it.
         let mut by_name: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for task in &tasks.all {
@@ -641,8 +648,12 @@ impl<'r> Startup<'r> {
                 // VS Code takes some settings only from the person, so the values may be others.
                 if let Some(task) = by_place.get(&task.at) {
                     launches.extend(written.launches(task).into_iter().map(Launch::form));
-                    variables.filled(task);
-                    launches.extend(forms(&mut variables));
+                    let own = if task.get("command").is_some() {
+                        task
+                    } else {
+                        &shared
+                    };
+                    launches.extend(forms(&mut variables, own));
                 }
                 let is_hidden = tasks.is_hidden(task);
                 let hidden =
@@ -739,5 +750,20 @@ mod tests {
         let problem = startup.analyze(".vscode/tasks.json", &text, ConfigKind::Tasks, || true);
         assert!(problem.is_some_and(|problem| problem.contains("more work than one scan does")));
         assert!(startup.findings.len() < 10);
+    }
+
+    #[test]
+    fn the_editor_s_settings_are_those_with_the_usual_name() {
+        let files = [
+            ".vscode/settings.json",
+            ".VSCode/settings.json",
+            "B/.VSCode/Settings.json",
+        ];
+        let repo = Repo::default();
+        let startup = Startup::new(&repo, files.map(ToOwned::to_owned));
+        let beside = |folder| startup.beside(folder).unwrap_or_default();
+        assert_eq!(beside(""), files[0]);
+        assert_eq!(beside("./B/"), files[2]);
+        assert_eq!(beside("b"), "b/.vscode/settings.json");
     }
 }

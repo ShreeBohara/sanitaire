@@ -182,11 +182,19 @@ pub fn find(text: &str, place: &Place<'_>) -> BTreeSet<String> {
     if !place.repo.spend(16 * text.len()) {
         return search.found;
     }
-    // A report masks passwords. Without them, the command has to do the same.
+    // Without the text of its passwords, the command has to do the same.
     let neutral = shown::neutral(text);
     if neutral != text {
         let other = Search::of(&neutral, place);
-        if other.ran != search.ran && !place.repo.is_spent() {
+        let mut readings = search.readings.iter().zip(&other.readings).enumerate();
+        let hides = readings.any(|(index, (ran, other))| {
+            if index == 0 && !place.windows {
+                return ran != other;
+            }
+            // Read in the wrong language, a password may fall into words. None of them counts.
+            other.iter().any(|name| name.contains(shown::BLANK))
+        });
+        if hides && !place.repo.is_spent() {
             search.add(HIDDEN);
         }
     }
@@ -425,6 +433,8 @@ struct Search<'a> {
     found: BTreeSet<String>,
     /// The programs and files that the command runs.
     ran: Vec<String>,
+    /// The same for each way that it may be meant.
+    readings: Vec<Vec<String>>,
 }
 
 impl<'a> Search<'a> {
@@ -434,12 +444,14 @@ impl<'a> Search<'a> {
             place: *place,
             found: BTreeSet::new(),
             ran: Vec::new(),
+            readings: Vec::new(),
         };
-        search.script(text, Dialect::Posix, place.directory, 0);
         let is_power = text.to_ascii_lowercase().contains("powershell");
-        if place.windows || text.contains('\\') || is_power {
-            search.script(text, Dialect::PowerShell, place.directory, 0);
-            search.script(text, Dialect::Cmd, place.directory, 0);
+        let is_unsure = place.windows || text.contains('\\') || is_power;
+        let dialects = [Dialect::Posix, Dialect::PowerShell, Dialect::Cmd];
+        for dialect in dialects.into_iter().take(if is_unsure { 3 } else { 1 }) {
+            search.script(text, dialect, place.directory, 0);
+            search.readings.push(std::mem::take(&mut search.ran));
         }
         search
     }
@@ -494,7 +506,11 @@ impl<'a> Search<'a> {
             self.variable(name, value, state);
         }
         let mut words = spread(&command.words);
+        // PowerShell: in `$env:NAME = '…'`, the text is mostly a value.
+        let mut is_value = false;
         for _ in 0..24 {
+            is_value |= words.first().is_some_and(|word| word.starts_with('$'))
+                && (words[0].contains('=') || words.get(1).is_some_and(|word| word == "="));
             match follow::unwrap(&words) {
                 Some(inner) => words = inner,
                 None => break,
@@ -510,6 +526,7 @@ impl<'a> Search<'a> {
             "%comspec%" => "cmd".to_owned(),
             _ => program,
         };
+        let ran = self.ran.len();
         if !first.starts_with("$(") {
             self.ran.push(program.clone());
         }
@@ -578,6 +595,9 @@ impl<'a> Search<'a> {
                 self.file(first, state);
             }
             _ => {}
+        }
+        if is_value {
+            self.ran.truncate(ran);
         }
     }
 

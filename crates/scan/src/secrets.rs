@@ -361,10 +361,7 @@ fn matches(text: &str) -> Vec<(Secret, Range<usize>)> {
 
 /// The parts of `text` that [`mask`] hides.
 pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
-    let users = URL_USERINFO.captures_iter(text).filter_map(|hit| {
-        let user = hit.name("scheme")?.end()..hit.get(0)?.end() - 1;
-        Some(user)
-    });
+    let users = URL_USERINFO.captures_iter(text).filter_map(user);
     let found = matches(text).into_iter().map(|(_, value)| value);
     users.chain(found).collect()
 }
@@ -373,8 +370,26 @@ pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
 /// and anything a detector matches.
 #[must_use]
 pub fn mask(text: &str) -> String {
-    let mut masked = URL_USERINFO.replace_all(text, "${scheme}***@").into_owned();
-    let mut found = find(&masked);
+    mask_unless(text, |_, _| false)
+}
+
+/// The same without the passwords that `keep` wants to see, given the text and their place.
+pub(crate) fn mask_unless(text: &str, keep: impl Fn(&str, Range<usize>) -> bool) -> String {
+    let mut masked = String::new();
+    let mut end = 0;
+    for user in URL_USERINFO.captures_iter(text).filter_map(user) {
+        if !keep(text, user.clone()) {
+            masked.push_str(&text[end..user.start]);
+            masked.push_str("***");
+            end = user.end;
+        }
+    }
+    masked.push_str(&text[end..]);
+    let found = matches(&masked).into_iter().filter(|(secret, value)| {
+        let is_password = value.len() < secret.length;
+        !(is_password && keep(&masked, value.clone()))
+    });
+    let mut found = found.map(|(secret, _)| secret).collect::<Vec<_>>();
     // Replace from the end so earlier offsets stay valid; skip overlapping matches.
     found.sort_by_key(|secret| std::cmp::Reverse(secret.offset));
     let mut limit = masked.len();
@@ -386,6 +401,11 @@ pub fn mask(text: &str) -> String {
         }
     }
     masked
+}
+
+/// Where the userinfo of a URL is.
+fn user(hit: Captures<'_>) -> Option<Range<usize>> {
+    Some(hit.name("scheme")?.end()..hit.get(0)?.end() - 1)
 }
 
 #[allow(clippy::expect_used)]

@@ -26,6 +26,7 @@ pub mod follow;
 pub mod gate;
 pub mod json;
 mod launch;
+mod named;
 pub mod reach;
 pub mod report;
 pub mod sarif;
