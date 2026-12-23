@@ -17,6 +17,7 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 | `label` | The label lattice and the endorsement check | §5 |
 | `value` | Value references, and the low-capacity types an untrusted value may be declassified by | §5.3 |
 | `gate` | Facts, the Cedar baseline, the reference sink rule, the narrowing check | §6 |
+| `policy_text` | Holds the text of added policies to its limits, before Cedar reads it | §6.6 |
 | `evidence` | RFC 8785 hash chain and Ed25519 checkpoints | §10 |
 | `blocks` | Decodes a token's blocks, and refuses one that is over a limit or carries anything but facts, before any signature | §5.4 |
 | `token` | Biscuit provenance tokens: labels that cross a process boundary | §5.4 |
@@ -102,6 +103,28 @@ Two checks keep the policies honest:
   policy can only distinguish entities it names, and one fresh entity stands for all the others.
   If the schema ever gains entity attributes, the check must move to SMT-based analysis
   (`cedar-policy-symcc`).
+
+### Limits on added policies
+
+Cedar works through a policy recursively. So the kernel limits what is added to the baseline, before Cedar
+reads it:
+
+| Limit | Value |
+|---|---|
+| Length of all added policies together | 32,768 bytes |
+| Brackets open at once: `(`, `[` and `{` | 32 |
+| Operators, opening brackets and `if`s in one policy | 200 |
+
+The operators are `&&`, `||`, `!`, `+`, `-`, `*` and `.`. Strings and comments do not count. If anything
+exceeds a limit, the kernel accepts none of the added policies, and the error names the limit and the line.
+A long condition can be made shorter:
+- Split it at `||`: two `forbid` policies mean the same as one.
+- Use a set: `resource in [Sanitaire::Tool::"tool://a", Sanitaire::Tool::"tool://b"]`.
+
+Policies load on a thread with a stack of its own. Decisions run on the caller's: an optimized build decided
+every policy we tried at the limits with 1.6 MiB of stack, an unoptimized one with 14 MiB. With less, the
+kernel may return an error instead of a decision, and nothing is allowed
+([ADR-0028](/docs/adr/0028-limit-how-deeply-an-added-policy-may-nest)).
 
 ## Resuming from the log
 

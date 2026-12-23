@@ -233,3 +233,64 @@ fn a_renewal_while_claude_code_dies_leaves_no_credential() {
     assert_eq!(fixture.github.state.lock().unwrap().tokens.len(), 2);
     assert_eq!(fixture.github.live_tokens(), 0);
 }
+
+/// The gate decides on every credential, so none is issued while the project's policies exceed a
+/// limit (§6.6).
+#[test]
+fn no_credential_is_issued_while_a_policy_exceeds_a_limit() {
+    for (brackets, issued) in [(32, 1), (33, 0)] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        fixture
+            .env
+            .store()
+            .record_claude_session(std::process::id(), SESSION)
+            .unwrap();
+        let project = std::path::Path::new(&fixture.project).join(".sanitaire");
+        std::fs::create_dir_all(&project).unwrap();
+        let (open, close) = ("(".repeat(brackets - 1), ")".repeat(brackets - 1));
+        let policy = format!("forbid (principal, action, resource) when {{ {open}false{close} }};");
+        std::fs::write(
+            project.join("guard.toml"),
+            format!("[policy]\ncedar = '{policy}'\n"),
+        )
+        .unwrap();
+        let script = fixture.root.path().join("server.sh");
+        std::fs::write(&script, SERVER).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sanitaire"))
+            .args(["mcp", "run", "--credential", "shop-push=GITHUB_TOKEN"])
+            .args(["--", "sh"])
+            .arg(&script)
+            .env_remove("CLAUDECODE")
+            .env("SANITAIRE_HOME", &fixture.env.state)
+            .env("HOME", &fixture.home)
+            .env("CLAUDE_PROJECT_DIR", &fixture.project)
+            .env("CLAUDE_CODE_SESSION_ID", SESSION)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut answer = String::new();
+        for message in [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "whoami", "arguments": {} } }),
+        ] {
+            writeln!(stdin, "{message}").unwrap();
+            answer.clear();
+            stdout.read_line(&mut answer).unwrap();
+        }
+        drop(stdin);
+        child.wait().unwrap();
+        assert_eq!(
+            fixture.github.state.lock().unwrap().tokens.len(),
+            issued,
+            "{brackets}: {answer}"
+        );
+        assert_eq!(answer.contains("nests too deeply"), issued == 0, "{answer}");
+    }
+}

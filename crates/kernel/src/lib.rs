@@ -26,6 +26,7 @@ pub mod gate;
 pub mod graph;
 mod kernel;
 pub mod label;
+mod policy_text;
 pub mod spiffe;
 pub mod token;
 pub mod value;

@@ -14,7 +14,7 @@ use cedar_policy::{
 };
 use sanitaire_schema::{GateAction, NodeId, Seiqr, Sensitivity, Verdict};
 
-use crate::{KernelError, label::Standing};
+use crate::{KernelError, label::Standing, policy_text};
 
 /// The baseline policies, embedded at compile time.
 pub const BASELINE_POLICIES: &str = include_str!("../policy/baseline.cedar");
@@ -251,29 +251,17 @@ impl PolicyEngine {
     /// The baseline combined with `extra` Cedar policies.
     ///
     /// Extra policies are identified as `extra:<@id>` (or `extra:policyN` without an `@id`
-    /// annotation). Every policy must validate against the Cedar schema in strict mode.
+    /// annotation). Every policy must validate against the Cedar schema in strict mode, and their
+    /// text must keep to the limits of §6.6.
     ///
     /// # Errors
-    /// Fails if a policy does not parse or validate.
+    /// Fails if the text exceeds a limit, or a policy does not parse or validate.
     pub fn new(extra: &str) -> Result<Self, KernelError> {
-        let engine = Self::unvalidated(extra)?;
-        let schema = Schema::from_json_str(CEDAR_SCHEMA_JSON)
-            .map_err(|error| KernelError::Policy(error.to_string()))?;
-        let validation = Validator::new(schema).validate(&engine.policies, ValidationMode::Strict);
-        if !validation.validation_passed() {
-            // Cedar reports errors in hash order; sort them so the message is deterministic.
-            let mut errors = validation
-                .validation_errors()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            errors.sort();
-            let mut message = String::from("policies failed validation:");
-            for error in errors {
-                let _ = write!(message, " {error};");
-            }
-            return Err(KernelError::Policy(message));
-        }
-        Ok(engine)
+        policy_text::read(extra, || {
+            let engine = Self::parse(extra)?;
+            engine.validate()?;
+            Ok(engine)
+        })
     }
 
     /// The baseline combined with `extra`, parsed but not validated against the schema: for
@@ -281,8 +269,12 @@ impl PolicyEngine {
     /// Validation is deterministic, and the schema is most of what building an engine costs.
     ///
     /// # Errors
-    /// Fails if a policy does not parse.
+    /// Fails if the text exceeds a limit or a policy does not parse.
     pub(crate) fn unvalidated(extra: &str) -> Result<Self, KernelError> {
+        policy_text::read(extra, || Self::parse(extra))
+    }
+
+    fn parse(extra: &str) -> Result<Self, KernelError> {
         let mut policies = PolicySet::new();
         add_policies(&mut policies, BASELINE_POLICIES, None)?;
         add_policies(&mut policies, extra, Some("extra:"))?;
@@ -292,6 +284,26 @@ impl PolicyEngine {
             types: Types::new()?,
             authorizer: Authorizer::new(),
         })
+    }
+
+    fn validate(&self) -> Result<(), KernelError> {
+        let schema = Schema::from_json_str(CEDAR_SCHEMA_JSON)
+            .map_err(|error| KernelError::Policy(error.to_string()))?;
+        let validation = Validator::new(schema).validate(&self.policies, ValidationMode::Strict);
+        if validation.validation_passed() {
+            return Ok(());
+        }
+        // Cedar reports errors in hash order; sort them so the message is deterministic.
+        let mut errors = validation
+            .validation_errors()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        errors.sort();
+        let mut message = String::from("policies failed validation:");
+        for error in errors {
+            let _ = write!(message, " {error};");
+        }
+        Err(KernelError::Policy(message))
     }
 
     /// The extra policies' source text.
@@ -368,7 +380,7 @@ impl PolicyEngine {
     /// of each type to stand for all the rest.
     ///
     /// # Errors
-    /// Fails if `proposed` does not parse or validate, or evaluation fails.
+    /// Fails if `proposed` exceeds a limit, does not parse or validate, or evaluation fails.
     pub fn check_narrowing(
         &self,
         proposed: &str,
@@ -390,7 +402,7 @@ impl PolicyEngine {
             };
         }
         for engine in [self, &candidate] {
-            for (type_name, id) in engine.named_entities()? {
+            for (type_name, id) in engine.named_entities() {
                 match type_name.as_str() {
                     "Sanitaire::Agent" => subjects.insert(NodeId(id)),
                     "Sanitaire::Tool" => sinks.insert((NodeId(id), SinkType::Tool)),
@@ -452,34 +464,18 @@ impl PolicyEngine {
         Ok(widened)
     }
 
-    /// Every `(entity type, id)` literal any policy names, found by walking the policies' JSON.
-    fn named_entities(&self) -> Result<BTreeSet<(String, String)>, KernelError> {
-        fn walk(value: &serde_json::Value, found: &mut BTreeSet<(String, String)>) {
-            match value {
-                serde_json::Value::Object(map) => {
-                    if let (
-                        Some(serde_json::Value::String(type_name)),
-                        Some(serde_json::Value::String(id)),
-                    ) = (map.get("type"), map.get("id"))
-                    {
-                        found.insert((type_name.clone(), id.clone()));
-                    }
-                    map.values().for_each(|value| walk(value, found));
-                }
-                serde_json::Value::Array(items) => {
-                    items.iter().for_each(|value| walk(value, found))
-                }
-                _ => {}
-            }
-        }
-        let mut found = BTreeSet::new();
-        for policy in self.policies.policies() {
-            let json = policy
-                .to_json()
-                .map_err(|error| KernelError::Policy(error.to_string()))?;
-            walk(&json, &mut found);
-        }
-        Ok(found)
+    /// Every `(entity type, id)` literal any policy names.
+    fn named_entities(&self) -> BTreeSet<(String, String)> {
+        self.policies
+            .policies()
+            .flat_map(|policy| policy.entity_literals())
+            .map(|entity| {
+                (
+                    entity.type_name().to_string(),
+                    entity.id().unescaped().to_owned(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -567,6 +563,30 @@ mod tests {
                 .iter()
                 .any(|example| example.contains("tool://git/push"))
         );
+    }
+
+    #[test]
+    fn a_narrowing_check_covers_entities_named_anywhere_in_a_condition() {
+        let strict = PolicyEngine::new(
+            r#"forbid (principal, action, resource) when {
+                if [principal, Sanitaire::Agent::"agent://a"].contains(principal)
+                then resource in [Sanitaire::Tool::"tool://b", Sanitaire::Tool::"tool://c"]
+                else resource == Sanitaire::Credential::"credential://d"
+            };"#,
+        )
+        .unwrap();
+        let named = strict.named_entities();
+        for (kind, id) in [
+            ("Agent", "agent://a"),
+            ("Tool", "tool://b"),
+            ("Tool", "tool://c"),
+            ("Credential", "credential://d"),
+        ] {
+            let entity = (format!("Sanitaire::{kind}"), id.to_owned());
+            assert!(named.contains(&entity), "{entity:?} in {named:?}");
+        }
+        let widened = strict.check_narrowing("", &[]).unwrap();
+        assert!(widened.iter().any(|example| example.contains("tool://b")));
     }
 
     #[test]

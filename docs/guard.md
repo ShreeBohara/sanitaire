@@ -285,6 +285,9 @@ it, so only its narrowing settings are honored: more untrusted paths, sinks and 
 stricter approvals, and Cedar policies, which can only narrow by construction. `doctor` reports
 what it ignored.
 
+The Cedar policies of both files together must keep to the kernel's
+[limits](/docs/kernel#limits-on-added-policies).
+
 ## Incident replays
 
 `crates/guard/tests/replays/` holds scripted sessions that run through the real engine, store and

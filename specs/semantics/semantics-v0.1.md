@@ -414,6 +414,22 @@ Sink rules are Cedar policies, evaluated with labels and graph facts passed as c
 A policy update MUST be checked to *narrow* what is permitted; an update that widens it requires
 principal approval.
 
+Added policies are limited, so that every kernel accepts the same ones, whatever stack it runs on. A
+kernel MUST refuse them, before it parses them, if they exceed a limit:
+
+| Limit | Value |
+|---|---|
+| Length of all added policies together | 32,768 bytes |
+| Brackets open at once: `(`, `[` and `{` | 32 |
+| Operators, opening brackets and `if`s in one policy | 200 |
+
+- The operators are `&&`, `||`, `!`, `+`, `-`, `*` and `.`. In a row, they nest as brackets do.
+- Strings and comments do not count. A `;` ends a policy and closes every bracket.
+- A closing bracket that does not match the innermost open one closes nothing.
+
+The refusal names the limit. A kernel MUST NOT leave out a policy and apply the rest. Within the limits,
+it MUST validate every policy in full.
+
 ## 7. Containment
 
 ### 7.1 Patient zero, exposed set and cut

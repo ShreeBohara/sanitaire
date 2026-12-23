@@ -4,7 +4,7 @@ The single source of truth for where the project stands and where it is going. W
 work, any agent or any person, starts here, then reads `AGENTS.md` for how to work in this
 repository. Update this file at the end of every working session.
 
-**Last updated:** 2026-12-23, while limiting what a token may hold (ADR-0027).
+**Last updated:** 2026-12-23, while limiting how deeply an added policy may nest (ADR-0028).
 
 ## What Sanitaire is
 
@@ -159,6 +159,14 @@ Never committed; ask the owner before any new download or paid API call.
 
 ## Session log
 
+- **2026-12-23, policies (ADR-0028):**
+  - Policies added to the baseline are limited before Cedar reads them: their length together, and the
+    brackets and operators in each. The error names the limit and the line. A new conformance vector,
+    `policy-limits.json`, holds every binding to the same limits.
+  - Cedar parses and validates on a thread of its own, so the caller's stack makes no difference.
+    Decisions stay on the caller's thread.
+  - The error does not say which file a policy came from: the kernel gets text, not files. The guard joins
+    the user's policies and the project's, so naming the file is up to the guard.
 - **2026-12-23, tokens (ADR-0027):**
   - What a token may hold is limited before its signatures are checked: its length, its blocks, its keys
     (Ed25519 only), the facts in a block, the strings in a table, and the text the facts name. Kernels

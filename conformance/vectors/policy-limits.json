@@ -1,0 +1,365 @@
+{
+  "config": {
+    "clock": {
+      "start_ms": 1794000000000,
+      "step_ms": 1,
+      "type": "manual"
+    },
+    "episode": "conformance",
+    "kernel": "spiffe://example.org/sanitaire/kernel",
+    "key_seed": "0303030303030303030303030303030303030303030303030303030303030303",
+    "policies": "@id(\"nests-to-the-limit\")\nforbid (principal, action, resource == Sanitaire::Tool::\"tool://ci/deploy\")\nwhen { (((((((((((((((((((((((((((((((context.sensitivity == \"high\"))))))))))))))))))))))))))))))) };\n\n@id(\"as-large-as-allowed\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action, resource)\nwhen { [(true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true)].contains(true) };\n",
+    "trusted_kernels": []
+  },
+  "description": "Limits on added policies (semantics §6.6): a kernel accepts and applies policies at the limits, ignores brackets and operators in strings and comments, and refuses one bracket or operator more. A closing bracket of another kind closes nothing.",
+  "name": "policy-limits",
+  "steps": [
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/alice",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000000
+            },
+            "id": "1@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/alice",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "agent",
+              "node": "spiffe://example.org/agent/bob",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000001
+            },
+            "id": "2@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "agent",
+        "node": "spiffe://example.org/agent/bob",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://ci/deploy",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000002
+            },
+            "id": "3@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://ci/deploy",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "kind": "tool",
+              "node": "tool://mail/send",
+              "type": "node_registered"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000003
+            },
+            "id": "4@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "kind": "tool",
+        "node": "tool://mail/send",
+        "op": "register_node"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "body": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "trusted",
+                  "origins": []
+                }
+              },
+              "policy": "extra:nests-to-the-limit",
+              "reasons": [
+                "extra:nests-to-the-limit"
+              ],
+              "resource": "tool://ci/deploy",
+              "subject": "spiffe://example.org/agent/alice",
+              "type": "decision",
+              "verdict": "deny"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000004
+            },
+            "id": "5@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "extra:nests-to-the-limit",
+        "reasons": [
+          "extra:nests-to-the-limit"
+        ],
+        "result": "decision",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "body": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              }
+            }
+          },
+          "resource": "tool://ci/deploy",
+          "subject": "spiffe://example.org/agent/alice"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "body": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "trusted",
+                  "origins": []
+                }
+              },
+              "policy": "extra:as-large-as-allowed",
+              "reasons": [
+                "extra:as-large-as-allowed"
+              ],
+              "resource": "tool://mail/send",
+              "subject": "spiffe://example.org/agent/bob",
+              "type": "decision",
+              "verdict": "deny"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000005
+            },
+            "id": "6@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "extra:as-large-as-allowed",
+        "reasons": [
+          "extra:as-large-as-allowed"
+        ],
+        "result": "decision",
+        "verdict": "deny"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "body": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              }
+            }
+          },
+          "resource": "tool://mail/send",
+          "subject": "spiffe://example.org/agent/bob"
+        }
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/kernel",
+            "body": {
+              "action": "call_tool",
+              "argument_labels": {
+                "body": {
+                  "confidentiality": "public",
+                  "endorsements": [],
+                  "integrity": "trusted",
+                  "origins": []
+                }
+              },
+              "policy": "high-sink",
+              "reasons": [
+                "permitted"
+              ],
+              "resource": "tool://mail/send",
+              "subject": "spiffe://example.org/agent/alice",
+              "type": "decision",
+              "verdict": "allow"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/kernel",
+              "wall_ms": 1794000000006
+            },
+            "id": "7@spiffe://example.org/sanitaire/kernel",
+            "spec": "0.1"
+          }
+        ],
+        "policy": "high-sink",
+        "reasons": [
+          "permitted"
+        ],
+        "result": "decision",
+        "verdict": "allow"
+      },
+      "request": {
+        "op": "decide",
+        "request": {
+          "action": "call_tool",
+          "arguments": {
+            "body": {
+              "label": {
+                "confidentiality": "public",
+                "endorsements": [],
+                "integrity": "trusted",
+                "origins": []
+              }
+            }
+          },
+          "resource": "tool://mail/send",
+          "subject": "spiffe://example.org/agent/alice"
+        }
+      }
+    },
+    {
+      "expect": {
+        "narrows": true,
+        "result": "narrowing",
+        "widened": []
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "@id(\"nests-to-the-limit\")\nforbid (principal, action, resource == Sanitaire::Tool::\"tool://ci/deploy\")\nwhen { (((((((((((((((((((((((((((((((context.sensitivity == \"high\"))))))))))))))))))))))))))))))) };\n\n@id(\"as-large-as-allowed\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action, resource)\nwhen { [(true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true)].contains(true) };\n"
+      }
+    },
+    {
+      "expect": {
+        "narrows": true,
+        "result": "narrowing",
+        "widened": []
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "@id(\"nests-to-the-limit\")\nforbid (principal, action, resource == Sanitaire::Tool::\"tool://ci/deploy\")\nwhen { (((((((((((((((((((((((((((((((context.sensitivity == \"high\"))))))))))))))))))))))))))))))) };\n\n@id(\"as-large-as-allowed\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action, resource)\nwhen { [(true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true)].contains(true) };\n\n// ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && \n@id(\"quoted\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action, resource)\nwhen { context.sensitivity != \"\\\"([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && ([{ && \\\\\" };\n"
+      }
+    },
+    {
+      "expect": {
+        "code": "policy",
+        "message": "policy error: at line 3 of the added policies, a policy nests too deeply: at most 32 brackets may be open at once",
+        "result": "error"
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "@id(\"one-bracket-too-many\")\nforbid (principal, action, resource == Sanitaire::Tool::\"tool://ci/deploy\")\nwhen { ((((((((((((((((((((((((((((((((context.sensitivity == \"high\")))))))))))))))))))))))))))))))) };\n"
+      }
+    },
+    {
+      "expect": {
+        "code": "policy",
+        "message": "policy error: at line 3 of the added policies, a policy grows too large: at most 200 operators, brackets and `if`s may be in one; split it, or use a set instead of a long chain",
+        "result": "error"
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "@id(\"one-operator-too-many\")\nforbid (principal == Sanitaire::Agent::\"spiffe://example.org/agent/bob\", action, resource)\nwhen { [(true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true), (true)].contains(true) };\n"
+      }
+    },
+    {
+      "expect": {
+        "code": "policy",
+        "message": "policy error: at line 1 of the added policies, a policy nests too deeply: at most 32 brackets may be open at once",
+        "result": "error"
+      },
+      "request": {
+        "op": "check_policies",
+        "policies": "(](](](](](](](](](](](](](](](](](](](](](](](](](](](](](](](](]"
+      }
+    }
+  ]
+}
