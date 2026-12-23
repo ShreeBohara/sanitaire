@@ -23,6 +23,12 @@ fn security_severity(severity: Severity) -> &'static str {
     }
 }
 
+/// `text` as a message. SARIF turns `[text](address)` into a link, and parts of a message come from
+/// the repository, so this breaks up what looks like one.
+fn message(text: &str) -> Value {
+    json!({ "text": text.replace("](", "] (") })
+}
+
 fn physical(location: &Location) -> Value {
     json!({
         "physicalLocation": {
@@ -41,7 +47,7 @@ fn result(finding: &Finding) -> Value {
         "ruleId": finding.rule,
         "ruleIndex": rule_index,
         "level": level(finding.severity),
-        "message": { "text": finding.message },
+        "message": message(&finding.message),
         "locations": [physical(&finding.location)],
         "properties": { "severity": finding.severity },
     });
@@ -51,7 +57,7 @@ fn result(finding: &Finding) -> Value {
         .filter_map(|hop| {
             hop.location.as_ref().map(|location| {
                 let mut step = physical(location);
-                step["message"] = json!({ "text": hop.label });
+                step["message"] = message(&hop.label);
                 json!({ "location": step })
             })
         })
@@ -111,7 +117,7 @@ pub fn to_sarif(report: &Report) -> Value {
     let errors = report.errors.iter().map(|error| {
         json!({
             "level": "error",
-            "message": { "text": format!("Could not analyze {}: {}", error.file, error.message) },
+            "message": message(&format!("Could not analyze {}: {}", error.file, error.message)),
             "locations": [{ "physicalLocation": {
                 "artifactLocation": { "uri": error.file, "uriBaseId": "%SRCROOT%" },
             }}],
@@ -120,7 +126,7 @@ pub fn to_sarif(report: &Report) -> Value {
     let notes = report.notes.iter().map(|note| {
         json!({
             "level": "note",
-            "message": { "text": note.message },
+            "message": message(&note.message),
             "locations": [physical(&note.location)],
         })
     });

@@ -1,14 +1,14 @@
-//! Agent configuration in the workspace: rules SAN201 to SAN204.
+//! Settings in the workspace: which files hold them, and the rules SAN201 to SAN204.
 
 use serde_json::Value;
 
 use crate::{
     agents, follow,
-    report::{Finding, Location, Severity},
+    report::{Finding, Location, Note, Severity},
     secrets,
 };
 
-/// A kind of agent configuration file.
+/// A kind of settings file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigKind {
     /// `.claude/settings.json` (shared) or `.claude/settings.local.json` (personal).
@@ -18,34 +18,231 @@ pub enum ConfigKind {
     },
     /// An MCP server configuration (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, ...).
     Mcp,
+    /// `.gemini/settings.json`, which holds hooks and MCP servers.
+    Gemini,
+    /// `.cursor/hooks.json`.
+    CursorHooks,
+    /// Hooks of Grok Build in the terminal: `.grok/hooks/*.json`.
+    GrokHooks,
+    /// A rule for Cursor's agent: `.cursor/rules/**/*.mdc`.
+    CursorRule,
+    /// Hooks of GitHub Copilot: `.github/hooks/*.json`, `.github/copilot/settings.json` or
+    /// `.github/copilot/settings.local.json`.
+    Copilot {
+        /// Whether this is the personal, `.local` file.
+        local: bool,
+    },
+    /// `.vscode/tasks.json`.
+    Tasks,
+    /// `*.code-workspace`, which may hold tasks.
+    Workspace,
+    /// `devcontainer.json`, in one of its three places.
+    DevContainer,
     /// `package.json`, for scripts that launch agents.
     PackageJson,
 }
 
-/// The kind of a file, by its path relative to the scanned root.
+impl ConfigKind {
+    /// Whether these are the settings of an agent, which agents read and which hold credentials
+    /// for its servers.
+    fn is_agents(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeSettings { .. }
+                | Self::Mcp
+                | Self::Gemini
+                | Self::CursorHooks
+                | Self::GrokHooks
+                | Self::Copilot { .. }
+        )
+    }
+}
+
+/// The settings files with a fixed name.
+const FILES: &[(&str, ConfigKind)] = &[
+    (
+        "/.claude/settings.json",
+        ConfigKind::ClaudeSettings { local: false },
+    ),
+    (
+        "/.claude/settings.local.json",
+        ConfigKind::ClaudeSettings { local: true },
+    ),
+    ("/.mcp.json", ConfigKind::Mcp),
+    ("/.cursor/mcp.json", ConfigKind::Mcp),
+    ("/.vscode/mcp.json", ConfigKind::Mcp),
+    ("/.github/mcp.json", ConfigKind::Mcp),
+    ("/.roo/mcp.json", ConfigKind::Mcp),
+    ("/.gemini/settings.json", ConfigKind::Gemini),
+    ("/.cursor/hooks.json", ConfigKind::CursorHooks),
+    (
+        "/.github/copilot/settings.json",
+        ConfigKind::Copilot { local: false },
+    ),
+    (
+        "/.github/copilot/settings.local.json",
+        ConfigKind::Copilot { local: true },
+    ),
+    ("/.vscode/tasks.json", ConfigKind::Tasks),
+    ("/.devcontainer.json", ConfigKind::DevContainer),
+    ("/.devcontainer/devcontainer.json", ConfigKind::DevContainer),
+    ("/package.json", ConfigKind::PackageJson),
+];
+
+/// Settings that can start a program when somebody opens the repository, but that this scan does
+/// not read: the end of their path, and what happens with them. An end with a slash stands for
+/// everything in a directory.
+const NOT_READ: &[(&str, &str)] = &[
+    (
+        "/.codex/config.toml",
+        "Codex starts the MCP servers in it once the folder is trusted",
+    ),
+    (
+        "/.grok/config.toml",
+        "Grok Build starts the MCP servers in it once the folder is trusted",
+    ),
+    (
+        "/opencode.json",
+        "OpenCode starts the MCP servers and plugins in it by itself",
+    ),
+    (
+        "/opencode.jsonc",
+        "OpenCode starts the MCP servers and plugins in it by itself",
+    ),
+    (
+        "/.opencode/plugin/",
+        "OpenCode runs the plugins in it by itself",
+    ),
+    (
+        "/.opencode/plugins/",
+        "OpenCode runs the plugins in it by itself",
+    ),
+    (
+        "/.idea/startup.xml",
+        "JetBrains IDEs start the run configurations in it once the project is trusted",
+    ),
+];
+
+/// Directories that hold settings of the directory they are in.
+const DIRECTORIES: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".devcontainer",
+    ".gemini",
+    ".github",
+    ".grok",
+    ".idea",
+    ".opencode",
+    ".roo",
+    ".vscode",
+];
+
+/// The kind of a file, by its path relative to the scanned root. Case does not count, as macOS and
+/// Windows open `.VSCODE/tasks.json` too.
 #[must_use]
 pub fn kind_of(path: &str) -> Option<ConfigKind> {
-    let ends = |suffix: &str| path == suffix || path.ends_with(&format!("/{suffix}"));
-    if ends(".claude/settings.local.json") {
-        Some(ConfigKind::ClaudeSettings { local: true })
-    } else if ends(".claude/settings.json") {
-        Some(ConfigKind::ClaudeSettings { local: false })
-    } else if [
-        ".mcp.json",
-        ".cursor/mcp.json",
-        ".vscode/mcp.json",
-        ".roo/mcp.json",
-        ".gemini/settings.json",
-    ]
-    .iter()
-    .any(|suffix| ends(suffix))
-    {
-        Some(ConfigKind::Mcp)
-    } else if ends("package.json") {
-        Some(ConfigKind::PackageJson)
+    let path = format!("/{}", path.to_ascii_lowercase());
+    if let Some((_, kind)) = FILES.iter().find(|(name, _)| path.ends_with(name)) {
+        return Some(*kind);
+    }
+    let (directory, name) = path.rsplit_once('/')?;
+    let (above, _) = directory.rsplit_once('/').unwrap_or_default();
+    if name.ends_with(".code-workspace") {
+        Some(ConfigKind::Workspace)
+    } else if name == "devcontainer.json" && above.ends_with("/.devcontainer") {
+        Some(ConfigKind::DevContainer)
+    } else if name.ends_with(".json") && directory.ends_with("/.github/hooks") {
+        Some(ConfigKind::Copilot { local: false })
+    } else if name.ends_with(".json") && directory.ends_with("/.grok/hooks") {
+        Some(ConfigKind::GrokHooks)
+    } else if name.ends_with(".mdc") && path.contains("/.cursor/rules/") {
+        Some(ConfigKind::CursorRule)
     } else {
         None
     }
+}
+
+/// What happens with the file at `path`, if this scan does not read it although it can start a
+/// program. Also gives the length of the part of `path` that this is about: all of it, or a
+/// directory.
+fn not_read(path: &str) -> Option<(usize, &'static str)> {
+    let path = format!("/{}", path.to_ascii_lowercase());
+    NOT_READ.iter().find_map(|(place, what)| {
+        let end = if place.ends_with('/') {
+            path.find(place)? + place.len()
+        } else {
+            path.ends_with(place).then_some(path.len())?
+        };
+        Some((end - 1, *what))
+    })
+}
+
+/// One note for each file or directory among `files` that this scan does not read although it can
+/// start a program when somebody opens the repository.
+#[must_use]
+pub fn unread(files: impl Iterator<Item = String>) -> Vec<Note> {
+    let mut found = files
+        .filter_map(|file| not_read(&file).map(|(end, what)| (file, end, what)))
+        .collect::<Vec<_>>();
+    found.sort();
+    found.dedup_by_key(|(file, end, _)| file[..*end].to_owned());
+    let notes = found.into_iter().map(|(file, end, what)| {
+        let place = if end == file.len() {
+            "file"
+        } else {
+            "directory"
+        };
+        Note {
+            location: Location {
+                file,
+                line: 1,
+                column: 1,
+            },
+            message: format!("This scan does not read this {place}. {what}"),
+        }
+    });
+    notes.collect()
+}
+
+/// Whether the file at `path` holds settings that this scan reads, or has a note for.
+#[must_use]
+pub fn is_settings(path: &str) -> bool {
+    kind_of(path).is_some() || not_read(path).is_some()
+}
+
+/// Whether the directory at `path` may hold a file with settings.
+#[must_use]
+pub fn may_hold_settings(path: &str) -> bool {
+    let path = format!("/{}/", path.to_ascii_lowercase());
+    DIRECTORIES
+        .iter()
+        .any(|name| path.ends_with(&format!("/{name}/")))
+        || ["/.github/hooks/", "/.github/copilot/", "/.grok/hooks/"]
+            .iter()
+            .any(|place| path.ends_with(place))
+        || [
+            "/.cursor/rules/",
+            "/.opencode/plugin/",
+            "/.opencode/plugins/",
+        ]
+        .iter()
+        .any(|place| path.contains(place))
+        || path
+            .rsplit_once("/.devcontainer/")
+            .is_some_and(|(_, below)| below.matches('/').count() == 1)
+}
+
+/// The directory that the settings file at `path` is for: the one with `.claude` or `.vscode`.
+#[must_use]
+pub fn project(path: &str) -> String {
+    let mut parts = path.split('/').collect::<Vec<_>>();
+    parts.pop();
+    let own = parts
+        .iter()
+        .rposition(|part| DIRECTORIES.contains(&part.to_ascii_lowercase().as_str()));
+    parts.truncate(own.unwrap_or(parts.len()));
+    parts.join("/")
 }
 
 fn locate(path: &str, text: &str, offset: usize) -> Location {
@@ -79,7 +276,7 @@ pub fn parse_json(text: &str) -> Result<Value, String> {
 }
 
 /// `text` with comments and trailing commas replaced by spaces.
-fn without_comments(text: &str) -> Vec<u8> {
+pub(crate) fn without_comments(text: &str) -> Vec<u8> {
     let mut out = text.as_bytes().to_vec();
     // The last comma outside a string with only blanks and comments after it so far.
     let mut comma = None;
@@ -136,7 +333,7 @@ pub fn analyze(
     tracked: impl FnOnce() -> bool,
 ) -> (Vec<Finding>, Option<String>) {
     let mut findings = Vec::new();
-    if kind != ConfigKind::PackageJson {
+    if kind.is_agents() {
         for secret in secrets::find(text) {
             findings.push(Finding::new(
                 "SAN202",
@@ -165,6 +362,9 @@ pub fn analyze(
             Vec::new(),
         ));
     }
+    if kind == ConfigKind::CursorRule {
+        return (findings, None);
+    }
     let document = match parse_json(text) {
         Ok(document) => document,
         Err(message) => return (findings, Some(message)),
@@ -173,8 +373,11 @@ pub fn analyze(
         ConfigKind::ClaudeSettings { .. } => {
             claude_permissions(path, text, &document, &mut findings);
         }
-        ConfigKind::Mcp => mcp_servers(path, text, &document, &mut findings),
+        ConfigKind::Mcp | ConfigKind::Gemini => {
+            mcp_servers(path, text, &document, &mut findings);
+        }
         ConfigKind::PackageJson => package_scripts(path, text, &document, &mut findings),
+        _ => {}
     }
     (findings, None)
 }
@@ -362,7 +565,54 @@ mod tests {
             Some(ConfigKind::ClaudeSettings { local: true })
         );
         assert_eq!(kind_of("apps/web/.mcp.json"), Some(ConfigKind::Mcp));
-        assert_eq!(kind_of("src/mcp.json"), None);
+        assert_eq!(kind_of(".VSCode/Tasks.json"), Some(ConfigKind::Tasks));
+        assert_eq!(kind_of("a.code-workspace"), Some(ConfigKind::Workspace));
+        for (path, kind) in [
+            (
+                ".devcontainer/api/devcontainer.json",
+                ConfigKind::DevContainer,
+            ),
+            (
+                ".github/hooks/any.json",
+                ConfigKind::Copilot { local: false },
+            ),
+            (".cursor/rules/a/b.mdc", ConfigKind::CursorRule),
+        ] {
+            assert_eq!(kind_of(path), Some(kind), "{path}");
+            let (directory, _) = path.rsplit_once('/').unwrap();
+            assert!(may_hold_settings(directory), "{directory}");
+        }
+        for path in [
+            "src/mcp.json",
+            "x.claude/settings.json",
+            ".devcontainer/a/b/devcontainer.json",
+            ".github/hooks/a/b.json",
+            "docs/rules/b.mdc",
+        ] {
+            assert_eq!(kind_of(path), None, "{path}");
+        }
+        for path in [
+            "src",
+            ".claude/projects",
+            ".devcontainer/a/b",
+            ".github/workflows",
+        ] {
+            assert!(!may_hold_settings(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn settings_are_for_the_directory_around_them() {
+        for (path, directory) in [
+            (".claude/settings.json", ""),
+            ("a/b/.mcp.json", "a/b"),
+            ("a/.devcontainer/b/devcontainer.json", "a"),
+            (".github/hooks/b.json", ""),
+            ("a/.Cursor/rules/b/c.mdc", "a"),
+            ("a/b.code-workspace", "a"),
+        ] {
+            assert_eq!(project(path), directory, "{path}");
+        }
     }
 
     #[test]

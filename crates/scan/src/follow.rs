@@ -63,7 +63,7 @@ pub enum Unread {
 }
 
 /// `path` relative to `dir`, without `.` and `..`. `None` if it leaves the repository.
-fn join(dir: &str, path: &str) -> Option<String> {
+pub(crate) fn join(dir: &str, path: &str) -> Option<String> {
     let path = path.replace('\\', "/");
     if path.starts_with('/') || path.starts_with('~') || path.contains(['$', '\0', ':']) {
         return None;
@@ -124,18 +124,24 @@ impl Repo {
         text
     }
 
+    /// Where a file of the repository really is, and its size.
+    fn locate(&self, path: &str) -> Option<(PathBuf, u64)> {
+        let root = self.root.as_ref()?.canonicalize().ok()?;
+        let file = root.join(path).canonicalize().ok()?;
+        let metadata = fs::metadata(&file).ok()?;
+        (file.starts_with(&root) && metadata.is_file()).then_some((file, metadata.len()))
+    }
+
+    /// The size in bytes of a file in the repository.
+    #[must_use]
+    pub fn size(&self, path: &str) -> Option<u64> {
+        self.spend(3 * LOOKUP);
+        self.locate(path).map(|(_, size)| size)
+    }
+
     fn load(&self, path: &str) -> Result<String, Unread> {
-        let root = self.root.as_ref().ok_or(Unread::Missing)?;
-        let root = root.canonicalize().map_err(|_| Unread::Missing)?;
-        let file = root
-            .join(path)
-            .canonicalize()
-            .map_err(|_| Unread::Missing)?;
-        let metadata = fs::metadata(&file).map_err(|_| Unread::Missing)?;
-        if !file.starts_with(&root) || !metadata.is_file() {
-            return Err(Unread::Missing);
-        }
-        if metadata.len() > MAX_BYTES {
+        let (file, size) = self.locate(path).ok_or(Unread::Missing)?;
+        if size > MAX_BYTES {
             return Err(Unread::NotText);
         }
         let bytes = fs::read(&file).map_err(|_| Unread::NotText)?;
@@ -557,7 +563,8 @@ const TASK_RUNNERS: &[&str] = &[
     "run-parts",
 ];
 
-const SHELLS: &[&str] = &[
+/// Programs that run a shell script.
+pub(crate) const SHELLS: &[&str] = &[
     "bash",
     "sh",
     "zsh",
@@ -569,7 +576,8 @@ const SHELLS: &[&str] = &[
     "powershell",
 ];
 
-const INTERPRETERS: &[&str] = &[
+/// Programs that run a script in another language, besides every version of Python.
+pub(crate) const INTERPRETERS: &[&str] = &[
     "node", "nodejs", "deno", "tsx", "ts-node", "ruby", "perl", "php", "python", "pypy", "pypy3",
     "zx", "jiti",
 ];
@@ -682,7 +690,7 @@ fn after_flags<'w>(words: &'w [String], value_flags: &[&str]) -> &'w [String] {
 }
 
 /// The command that a wrapper such as `timeout 600 …` or `npx …` runs, if `words` is one.
-fn unwrap(words: &[String]) -> Option<Vec<String>> {
+pub(crate) fn unwrap(words: &[String]) -> Option<Vec<String>> {
     // PowerShell: `$out = claude -p x`.
     if words.len() > 2 && words[0].starts_with('$') && words[1] == "=" {
         return Some(words[2..].to_vec());

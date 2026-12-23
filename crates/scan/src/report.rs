@@ -173,6 +173,18 @@ pub const RULES: &[Rule] = &[
         references: &["https://www.wiz.io/blog/trivy-compromised-teampcp-supply-chain-attack"],
     },
     Rule {
+        id: "SAN205",
+        name: "startup-command",
+        severity: Severity::Medium,
+        summary: "Settings in the repository run a command on the computer of whoever opens it, without a question or after a general one about trust in the folder.",
+        help: "Read the command, and the script it runs, before you trust the folder. If nobody in the project knows it, do not open the repository, and find out who added it. If it belongs there, accept this finding with a reason, and with the end of its message as `contains`, from the last word before the command to the period. Then it comes back when the command changes.",
+        references: &[
+            "https://www.air.security/blog-posts/ai-hulud",
+            "https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder",
+            "https://code.visualstudio.com/docs/editing/workspaces/workspace-trust",
+        ],
+    },
+    Rule {
         id: UNREAD,
         name: "file-not-analyzed",
         severity: Severity::High,

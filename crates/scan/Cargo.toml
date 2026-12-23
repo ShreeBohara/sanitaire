@@ -12,6 +12,7 @@ regex = "1.13.1"
 saphyr = "0.3.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10.9"
 
 [dev-dependencies]
 jsonschema = { workspace = true }

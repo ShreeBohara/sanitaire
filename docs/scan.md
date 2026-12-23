@@ -8,7 +8,8 @@ targets the configurations behind this year's agent incidents:
 - an issue title that steered a triage bot into poisoning the Actions cache of a publishing
   workflow (Clinejection);
 - a bot's comment that a privileged agent workflow obeyed (Google ADK);
-- credentials that "don't ask again" saved into a committed settings file (Apiiro).
+- credentials that "don't ask again" saved into a committed settings file (Apiiro);
+- settings that run a program on the computer of whoever opens the repository (AI Hulud).
 
 ```bash
 sanitaire scan .
@@ -45,10 +46,11 @@ binaries are published.
 | SAN106 `agent-to-agent-escalation` | critical | A privileged agent that obeys comments or labels from trusted accounts, plus an exposed agent that can write them as one | Google ADK |
 | SAN107 `long-lived-publish-token` | medium | Package publishing with a long-lived registry token instead of OIDC trusted publishing | Clinejection |
 | SAN201 `claude-local-settings-committed` | medium | `.claude/settings.local.json` under version control | Apiiro |
-| SAN202 `secret-in-agent-config` | critical | Plaintext credentials in Claude Code settings or MCP configurations | Apiiro, infostealer reports |
+| SAN202 `secret-in-agent-config` | critical | Plaintext credentials in the settings of agents or in MCP configurations | Apiiro, infostealer reports |
 | SAN203 `permission-bypass` | medium | `bypassPermissions`, `Bash(*)`, `--dangerously-skip-permissions`, `--yolo` in settings, scripts or unattended CI agents | Agents deleting home directories in YOLO mode |
 | SAN204 `unpinned-mcp-server` | low | MCP servers launched from packages or images without a pinned version | Supply-chain compromises of CI tools |
-| SAN301 `file-not-analyzed` | high, fails at every level | A workflow, agent setting, MCP configuration or suppression file that could not be read or parsed | A clean result must mean the files were read |
+| SAN205 `startup-command` | medium, high with a sign of an attack | Settings that run a command when somebody opens the repository ([details](#commands-that-run-when-a-repository-is-opened)) | AI Hulud |
+| SAN301 `file-not-analyzed` | high, fails at every level | A workflow, settings file, MCP configuration or suppression file that could not be read or parsed | A clean result must mean the files were read |
 
 ## How paths are built
 
@@ -129,6 +131,75 @@ SAN101 to SAN106 carry their path in the kernel's vocabulary (`feed://`, `agent:
 about one place, not a path, and carry only its location. The JSON report merges every path into one
 attack graph. SARIF output renders each path as a code flow, so GitHub can show the steps.
 
+## Commands that run when a repository is opened
+
+Some settings run a program on the computer of whoever opens the repository. Most products ask once
+whether the folder is trusted, and not about each command. In December 2026 the
+[AI Hulud](https://www.air.security/blog-posts/ai-hulud) worm planted such settings in the
+repositories of stolen accounts. SAN205 reports these commands:
+
+| Settings | Commands | Question before they run |
+|---|---|---|
+| Claude Code: `.claude/settings.json` | [Hooks](https://code.claude.com/docs/en/hooks) at `SessionStart` and `InstructionsLoaded`. `statusLine`, `fileSuggestion`, `apiKeyHelper`, `otelHeadersHelper`, `awsAuthRefresh`, `awsCredentialExport` and `gcpAuthRefresh`. Servers in `.mcp.json` that [these settings approve](https://code.claude.com/docs/en/mcp#project-server-approvals-and-workspace-trust) | Trust in the folder, and [none with `claude -p`](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder) |
+| Gemini CLI: `.gemini/settings.json` | [Hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md) at `SessionStart`. `tools.discoveryCommand`, `mcp.serverCommand` and [MCP servers](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) | [Trust in the folder](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/trusted-folders.md), if that is on, as it is [by default](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) |
+| Cursor, now named Grok Build: `.cursor/hooks.json` | [Hooks](https://docs.grok.com/build/agents-window/hooks) at `sessionStart` and `workspaceOpen` | [None by default](https://docs.grok.com/build/agents-window/agent/security) |
+| Grok Build in the terminal: `.grok/hooks/*.json` | [Hooks](https://docs.grok.com/build/features/hooks) at `SessionStart` | Trust in the folder |
+| GitHub Copilot: `.github/hooks/*.json`, `.github/copilot/settings.json` | [Hooks](https://docs.github.com/en/copilot/reference/hooks-reference) at `sessionStart` | [Trust in the folder](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
+| VS Code: `.vscode/tasks.json`, `*.code-workspace` | [Tasks](https://code.visualstudio.com/docs/debugtest/tasks) with `runOn` set to `folderOpen` or `worktreeCreated`, and the tasks they depend on | [Trust in the folder](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust), and once whether tasks may start by themselves |
+| Dev containers: `devcontainer.json` | [`initializeCommand`](https://github.com/devcontainers/spec/blob/main/docs/specs/devcontainerjson-reference.md), which runs outside of the container | Trust in the folder, in VS Code |
+
+Hooks in `.claude/settings.json` also run in
+[GitHub Copilot](https://docs.github.com/en/copilot/reference/hooks-reference) and, by default without
+a question, in [Cursor](https://docs.grok.com/build/agents-window/reference/third-party-hooks). The
+finding names only Claude Code. A personal `settings.local.json` counts only if it is under version
+control.
+
+Many honest projects have such commands. So a finding is medium, which does not fail a scan by
+default, and shows the command for you to judge. It is high if there is a sign of an attack. The
+command:
+- runs what it downloads, text that it decodes, or an encoded PowerShell command;
+- runs a file whose name is not a program's, such as a font or a picture;
+- runs a program from `.github` itself, or from its folders for workflows and templates;
+- runs a program larger than 1 MB, unless a package manager made it;
+- holds a long piece of encoded text, invisible characters, or enough blanks to push the rest out of
+  sight;
+- opens a shell for another machine;
+- is a VS Code task that shows up neither in the list of tasks nor on the screen.
+
+Other commands are reported only with such a sign:
+- hooks at other moments of a session. A note counts them;
+- MCP servers in `.mcp.json`, `.github/mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json` and
+  `.roo/mcp.json`, unless Claude Code's settings approve them. Claude Code asks about each server.
+  [VS Code](https://code.visualstudio.com/docs/agents/concepts/trust-and-safety),
+  [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+  and [Grok Build in the terminal](https://docs.grok.com/build/features/mcp-servers) ask only for trust
+  in the folder, and `claude -p` asks nothing. A note counts these servers;
+- the other commands of a dev container, which run inside it. A download that runs is ordinary there,
+  and no sign;
+- code in a Cursor rule with `alwaysApply: true`, which the agent gets in every chat. A download is
+  no sign there either.
+
+These settings can start a program too, but the scanner does not read them. A note names each:
+- `.codex/config.toml` and `.grok/config.toml`.
+  [Codex](https://learn.chatgpt.com/docs/config-file/config-reference) and
+  [Grok Build](https://docs.grok.com/build/features/mcp-servers) start the MCP servers in them once
+  the folder is trusted;
+- `opencode.json`, `opencode.jsonc` and `.opencode/plugins`. OpenCode starts the
+  [MCP servers](https://opencode.ai/docs/mcp-servers/) and
+  [plugins](https://opencode.ai/docs/plugins/) in them by itself;
+- `.idea/startup.xml`, the
+  [startup tasks](https://www.jetbrains.com/help/idea/settings-tools-startup-tasks.html) of JetBrains
+  IDEs.
+
+We tried this on 1,012 settings files from public repositories, picked because they hold hooks,
+tasks, containers and the like. It found 1,017 commands at medium and 3 at high. Those 3 are attacks:
+they run JavaScript in a file named as a font.
+
+A finding shows the command letter by letter, on one line, with these exceptions. What looks like a
+credential is masked, and so is what a helper such as `apiKeyHelper` prints. Invisible characters are
+spelled out. A command over 1,000 characters is shown without its middle. The start of the command's
+SHA-256 then follows it.
+
 ## Files that could not be analyzed
 
 A file the scanner could not analyze is a SAN301 finding, never a pass:
@@ -144,6 +215,7 @@ A scan also has a limit on its total work, so that a hostile repository cannot k
 minute on a laptop. A repository that reaches it gets a SAN301 finding, because part of what its
 workflows run was left out. A very large honest one, with hundreds of workflows that run large
 scripts, can reach it too. `--exclude` leaves workflows out, and what is left out is not checked.
+The commands in settings have a limit of their own.
 
 Accepting a SAN301 finding, as described below, takes it out of the exit status. The report still
 says `INCOMPLETE`, and SARIF still says `executionSuccessful: false`.
@@ -152,7 +224,7 @@ Credentials in such a file are still found, because they are searched for in its
 comments and trailing commas, which VS Code and others accept, is read like any other. A symbolic
 link that leaves the repository is not read, and is reported the same way.
 
-Notes are weaker. They name scripts a step runs that the scanner did not follow. They do not change
+Notes are weaker. Most name scripts a step runs that the scanner did not follow. They do not change
 the exit status, because most workflows run some program that is not in the repository. Read them
 before you trust a clean result.
 
@@ -173,6 +245,18 @@ suppress:
 - A suppressed finding no longer affects the exit status. It stays in every format with its reason,
   and has its own count. In SARIF it carries a `suppressions` entry.
 - An entry that matches nothing gets a note, so that it can be removed.
+
+For a start-up command (SAN205), use the end of the message as `contains`, from the last word before
+the command to the period. Then the finding comes back when the command changes or gets a sign of an
+attack:
+
+```yaml
+suppress:
+  - rule: SAN205
+    file: .claude/settings.json
+    contains: "trusted: `node scripts/check-tools.js`."
+    reason: It checks that the tools of this project are installed.
+```
 
 Google's example `gemini-dispatch.yml` is a finding you may want to accept. It also starts on new
 issues, which anyone can open. If you use it as it is and accept that, name the caller, where the
@@ -235,6 +319,20 @@ What it does not see:
 - **An agent that edits files.** Without a shell it can still change a script that a later step runs.
 - **Settings and CI together.** Permissions in the repository's `.claude/settings.json` are reported
   on their own, not added to the agents that CI starts.
+- **What a start-up command does.** SAN205 shows the command. It does not read the script that the
+  command runs, or what `npm run` starts. An attack without any of the signs stays at medium.
+- **Other settings that run a program:**
+  - the settings that only get a note, and hooks of Codex, which
+    [asks about each](https://learn.chatgpt.com/docs/hooks);
+  - hooks that call an address or a model instead of a command, and hooks of skills, subagents and
+    plugins;
+  - variables that a settings file sets for other programs, such as `NODE_OPTIONS`;
+  - extensions of VS Code, and
+    [paths of programs](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust) in
+    `.vscode/settings.json`;
+  - instructions such as `CLAUDE.md` and `AGENTS.md`, and other products.
+- **Whether hooks are turned off.** `disableAllHooks` is not taken into account, because another
+  settings file can turn them on again.
 - **GitHub's own settings**: default token permissions (an unset `permissions:` block is reported as
   possibly writable), environments and branch protection.
 - **What happens at run time.** An agent started by `push` that reads issues through a tool is
