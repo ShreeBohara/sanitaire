@@ -145,7 +145,6 @@ lint-actions:
     actionlint
     zizmor --offline .
     python3 -m unittest discover -s .github/scripts
-    python3 .github/scripts/notices.py check
 
 # Download the pinned TLA+ tools and verify their checksum
 tla-setup:

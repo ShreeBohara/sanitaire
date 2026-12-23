@@ -22,7 +22,8 @@ just ci
 `just ci` runs the linters, the tests in three languages, the codegen drift check, the TLA+ model
 check and its witnesses, the scan and the docs build. It also needs `actionlint` and `zizmor`. CI runs
 more: the broker against a real OpenBao, the ContextForge plugin against ContextForge's plugin
-framework (cpex), a compile check of the fuzz targets, and the tests on Linux, macOS and Windows.
+framework (cpex), a compile check of the fuzz targets, a check that every library comes with its
+license, and the tests on Linux, macOS and Windows.
 
 ## Ground rules
 
