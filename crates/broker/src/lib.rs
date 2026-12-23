@@ -713,11 +713,14 @@ impl Broker {
     }
 
     /// Removes the record of a credential that nobody received and that works no more, if it cannot be
-    /// brought up to date: a full disk still lets files go. If the log names the credential, a fence
-    /// may ask for it, so the record stays.
+    /// brought up to date: a full disk still lets files go. If the log names the credential, even
+    /// from an issue cut off halfway, a fence may ask for it, so the record stays.
     fn forget_unlogged(&self, ledger: &dyn Ledger, grant: &Grant) {
-        let log = ledger.entries();
-        if log.is_ok_and(|log| !shows_issue(&log, &grant.node)) {
+        let named = |entry: &LogEntry| {
+            matches!(&entry.event.body, EventBody::NodeRegistered { node, .. }
+                if node.0 == grant.node)
+        };
+        if ledger.entries().is_ok_and(|log| !log.iter().any(named)) {
             self.store.forget(&grant.id);
         }
     }
@@ -2308,6 +2311,8 @@ fn ask_for_lost(env: &Env, store: &Store, session: &str) {
             continue;
         }
         asked.insert(&grant.id);
+        // First, as in [`Broker::note_request`].
+        let _ = store.set_pending(session, Some(0));
         // If it cannot be written, the next call tries again.
         whole &= store
             .note_request(&grant.id, FENCED, order)

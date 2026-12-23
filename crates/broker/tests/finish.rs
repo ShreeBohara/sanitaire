@@ -29,7 +29,7 @@ use sanitaire_guard::{
     ops::{self, Closing, Probe, SealedLog},
 };
 use sanitaire_kernel::evidence;
-use sanitaire_schema::{DelegationFacts, LogEntry};
+use sanitaire_schema::{DelegationFacts, EventBody, LogEntry, Sensitivity};
 use serde_json::{Value, json};
 use support::{Fixture, call_until, within_three_tries};
 
@@ -2169,6 +2169,41 @@ fn a_request_cut_off_between_its_notes_is_found_by_every_session() {
     });
 }
 
+/// The same for what the broker asks for itself because the log was lost: whenever a request is
+/// noted, the note of pending work is there already.
+#[cfg(unix)]
+#[test]
+fn a_request_for_a_lost_log_is_noted_only_once_every_session_would_find_it() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    std::fs::remove_dir_all(fixture.env.store().session_dir(SESSION)).unwrap();
+    fixture.start(SESSION);
+    fixture.read_web_with(SESSION, &NoRevoker);
+    // Writing to a pipe waits for a reader, so the broker gets no further than that note.
+    let pending = fixture.env.state.join("broker/pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    let pipe = pending.join(format!("{SESSION}.tmp-{}", std::process::id()));
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| broker(&fixture).cascade(SESSION, BUDGET));
+        let begun = Instant::now();
+        while !noted(&fixture, &id) && begun.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alone = noted(&fixture, &id);
+        let waited = !asking.is_finished();
+        let aside = pending.with_file_name("aside");
+        std::fs::rename(&pipe, &aside).unwrap();
+        drop(std::fs::read(&aside));
+        let report = asking.join().unwrap();
+        assert!(waited, "it was not held up: {report:?}");
+        assert!(!alone, "only this session's hooks would find the request");
+        assert!(verified(&fixture, &id), "{report:?}");
+    });
+}
+
 /// Another process may hold the session's lock for long. Each look at the log would wait for it.
 #[test]
 fn a_person_waits_no_longer_than_needed_for_a_session_that_is_in_use() {
@@ -2327,6 +2362,90 @@ fn a_credential_refused_on_a_full_disk_leaves_no_record_once_it_is_dead() {
         assert_eq!(unasked(&fixture).len(), usize::from(works), "{why}");
         assert_eq!(fixture.github.live_tokens(), usize::from(works));
     }
+}
+
+/// The log may have taken the first entries of an issue before the disk was full. Then a request for
+/// the parent names the credential as well, and the broker must still know it.
+#[test]
+fn a_refused_credential_that_the_log_names_keeps_its_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let parent = issue_to(&fixture, SESSION, "shop-push");
+    let from = broker(&fixture).store().grant(&parent).unwrap().unwrap();
+    let grants = fixture.env.state.join("broker/grants");
+    let dir = fixture.env.store().session_dir(SESSION);
+    let child = RefCell::new(None);
+    let temporary = format!("tmp-{}", std::process::id());
+    let halfway = || {
+        let (ids, _) = broker(&fixture).store().session_grants(SESSION);
+        let new = ids.into_iter().find(|grant| grant.id != parent).unwrap();
+        // Of what an issue writes, only the log is there, and that only up to the gate's answer.
+        let before: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| (entry.path(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        let issue = ops::Issue {
+            session: SESSION.to_owned(),
+            holder: None,
+            root: "credential://broker/shop-read".to_owned(),
+            grant: new.node.clone(),
+            parent: Some(from.node.clone()),
+            sensitivity: Sensitivity::High,
+            delegation: None,
+        };
+        let issuing = ops::begin_issue(&fixture.env, &issue).unwrap();
+        issuing.record(&fixture.env, json!({})).unwrap();
+        let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+        for (path, contents) in before {
+            std::fs::write(path, contents).unwrap();
+        }
+        let answers = |line: &&str| {
+            let entry: LogEntry = serde_json::from_str(line).unwrap();
+            matches!(entry.event.body, EventBody::Decision { resource: Some(on), .. }
+                if on.0 == new.node)
+        };
+        let cut: String = log
+            .lines()
+            .take_while(|line| !answers(line))
+            .map(|line| line.to_owned() + "\n")
+            .collect();
+        assert!(cut.contains(&new.node) && cut.len() < log.len());
+        std::fs::write(dir.join("log.jsonl"), cut).unwrap();
+        for id in [&parent, &new.id] {
+            std::fs::create_dir(grants.join(id).with_extension(&temporary)).unwrap();
+        }
+        child.replace(Some(new.id));
+    };
+    let session = FailsAfterRecording(GuardSession::new(&fixture.env, SESSION), Some(&halfway));
+    let refused = broker(&fixture).issue_in(
+        &session,
+        &CredentialRequest {
+            credential: "shop-read".to_owned(),
+            holder: None,
+            parent: Some(parent.clone()),
+            delegation: None,
+        },
+    );
+    let why = refused.map(|_| ()).unwrap_err();
+    assert!(why.contains("could not be updated"), "{why}");
+    // There is room again, and somebody asks for the parent.
+    let child = child.take().unwrap();
+    for id in [&parent, &child] {
+        std::fs::remove_dir(grants.join(id).with_extension(&temporary)).unwrap();
+    }
+    let broker = broker(&fixture);
+    let revoked = broker
+        .revoke(std::slice::from_ref(&parent), BUDGET)
+        .unwrap();
+    let again = broker.cascade_all(BUDGET);
+    assert_eq!(broker.still_open().0, [], "{revoked:?} {again:?}");
+    let standing = broker.standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 2, "{standing:?}");
+    let dead = |one: &receipt::Revoked| one.outcome == receipt::Outcome::ProvenDead;
+    assert!(standing.iter().all(dead), "{standing:?}");
+    assert_eq!(fixture.github.live_tokens(), 0);
 }
 
 /// Its server may not heed the expiry. Without the log, nobody else asks for it.

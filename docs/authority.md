@@ -186,7 +186,8 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    go on with it, and `broker revoke` works on it. Unless recording failed halfway, the log never
    named the credential, so neither the log nor a receipt says what became of it. The broker's own
    record does, and `status` shows it. If the disk is too full to update that record, the broker
-   revokes the credential, and removes the record if a probe sees it dead.
+   revokes the credential, and removes the record if a probe sees it dead and the log does not name
+   it.
 
 Because each grant is its own node, fencing a holder revokes that holder's grants and what was
 derived from them, not every grant minted under the same configuration.
