@@ -358,7 +358,7 @@ fn a_probe_that_cannot_see_a_live_credential_refuses_to_issue_it() {
     assert!(error.contains("could never show it revoked"), "{error}");
     assert!(error.contains("it was revoked again"), "{error}");
     assert_eq!(fixture.bao.live_tokens(), 0);
-    assert!(broker(&fixture).store().grants().is_empty());
+    assert!(broker(&fixture).store().read_grants().0.is_empty());
 }
 
 #[test]

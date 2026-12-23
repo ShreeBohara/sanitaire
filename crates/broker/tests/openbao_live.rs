@@ -39,6 +39,7 @@ fn issue_expose_revoke_and_verify_against_openbao() {
                 &format!("{address}/v1/{path}"),
                 &[("X-Vault-Token", root.as_str())],
                 Some(&body),
+                None,
             )
             .unwrap();
         assert!(response.status < 300, "{path}: {}", response.summary());
@@ -114,6 +115,7 @@ policies = ["sanitaire-test-other"]
             "GET",
             &format!("{address}/v1/auth/token/lookup-self"),
             &[("X-Vault-Token", token)],
+            None,
             None,
         )
         .unwrap()

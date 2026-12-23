@@ -1,11 +1,11 @@
 //! The `sanitaire` command-line interface.
 //!
 //! `scan` finds attack paths for AI agents in a repository. `guard` is a provenance guard for
-//! Claude Code, run through its hooks. `broker` issues credentials through the gate and revokes
-//! them with proof, and `mcp run` starts MCP servers with them. `gateway` serves MCP servers over
-//! HTTP, gating every call for callers that prove a SPIFFE identity, and the same decisions
-//! through the AuthZEN API, and `agentgateway` makes agentgateway ask the same gate. Schema and
-//! conformance tooling serve code generation.
+//! Claude Code, run through its hooks. `broker` issues credentials through the gate, revokes them
+//! and checks whether they still work, and `mcp run` starts MCP servers with them. `gateway` serves
+//! MCP servers over HTTP, gating every call for callers that prove a SPIFFE identity, and the same
+//! decisions through the AuthZEN API, and `agentgateway` makes agentgateway ask the same gate.
+//! Schema and conformance tooling serve code generation.
 //! `serve`, `verify` and `replay` arrive in later phases (see `docs/roadmap.md`).
 
 mod agentgateway;
@@ -28,7 +28,7 @@ use sanitaire_kernel::conformance::Vector;
 #[command(
     name = "sanitaire",
     version,
-    about = "Containment for AI agent swarms (pre-alpha)"
+    about = "Security for AI coding agents: withhold, revoke, prove (pre-alpha)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,7 +44,7 @@ enum Command {
     Guard(guard::GuardCommand),
     /// Watch guard sessions live: compartments, actions waiting for you, what was stopped, and why.
     Tui(TuiArgs),
-    /// Issue short-lived credentials through the gate, and revoke them with proof.
+    /// Issue short-lived credentials through the gate, revoke them, and check that they are dead.
     #[command(subcommand)]
     Broker(broker::BrokerCommand),
     /// Run MCP servers with a withheld environment and credentials bound to the session.

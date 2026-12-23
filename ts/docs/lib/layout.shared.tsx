@@ -1,7 +1,7 @@
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
 
 export const siteName = 'Sanitaire';
-export const tagline = 'Containment for AI agent swarms';
+export const tagline = 'Assume the injection lands. Withhold, revoke, prove.';
 
 export function baseOptions(): BaseLayoutProps {
   return {

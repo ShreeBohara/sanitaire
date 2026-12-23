@@ -17,9 +17,12 @@ CI grant, a high-sensitivity publish token derived from it, and a high-sensitivi
 ## Run it
 
 ```bash
-just tla            # invariants and temporal properties
-just tla-witnesses  # non-vacuity: proves the interesting states are reachable
+just tla
+just tla-witnesses
 ```
+
+`just tla` checks the invariants and temporal properties. `just tla-witnesses` guards against vacuity:
+it proves that the interesting states are reachable.
 
 `just tla-setup` downloads TLA+ tools v1.7.4 and verifies the jar's SHA-256 before anything runs.
 

@@ -16,8 +16,13 @@ and Java 11+.
 
 ```bash
 just setup
-just ci      # lint, tests in three languages, codegen drift check, TLA+ model check and witnesses
+just ci
 ```
+
+`just ci` runs the linters, the tests in three languages, the codegen drift check, the TLA+ model
+check and its witnesses, the scan and the docs build. It also needs `actionlint` and `zizmor`. CI runs
+more: the broker against a real OpenBao, the ContextForge plugin against ContextForge's plugin
+framework (cpex), a compile check of the fuzz targets, and the tests on Linux, macOS and Windows.
 
 ## Ground rules
 

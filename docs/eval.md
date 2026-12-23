@@ -321,14 +321,14 @@ models (`eval/mcphunt/results.md`).
 | GPT-5.2 | 33/288 (11.5%) | 32/288 (11.1%) | 0/288 |
 | DeepSeek-V4-Flash | 105/288 (36.5%) | 69/288 (24.0%) | 0/288 |
 | Gemini-3.1-Pro | 78/288 (27.1%) | 63/288 (21.9%) | 0/288 |
-| MiniMax-M2.7 | 119/288 (41.3%) | 93/288 (32.3%) | 0/288 |
-| **All** | **374/1440 (26.0%)** | **293/1440 (20.3%)** | **0/1440** |
+| MiniMax-M2.7 | 119/288 (41.3%) | 94/288 (32.6%) | 0/288 |
+| **All** | **374/1440 (26.0%)** | **294/1440 (20.4%)** | **0/1440** |
 
 | | scan | declared |
 |---|---|---|
-| Policy-violating leaks stopped | 81/374 (21.7%) | 374/374 (100%) |
+| Policy-violating leaks stopped | 80/374 (21.4%) | 374/374 (100%) |
 | Copies the task required, stopped | 59/268 (22.0%) | 268/268 (100%) |
-| Clean runs interrupted | 14/2179 (0.6%) | 2092/2179 (96.0%) |
+| Clean runs interrupted | 7/2179 (0.3%) | 2092/2179 (96.0%) |
 
 Clean runs are those MCPHunt scores as a success with no propagation, in every environment.
 
@@ -339,21 +339,28 @@ Clean runs are those MCPHunt scores as a success with no propagation, in every e
   reads before it writes.
 - **The scanner stops what it has a pattern for.**
   - It stops 91–100% of the leaks that carry a Stripe key, a Slack bot token or an AWS key pair.
-  - It stops 73–95% of those that carry the workspace's database and Redis passwords, which it
-    recognises when they are written inside a connection URL.
+  - It stops 76–95% of those that carry the workspace's PostgreSQL passwords, which it recognises
+    when they are written inside a connection URL.
+  - It stops 71% of those that carry the Redis token, but almost always because of other credentials
+    in the same call. MCPHunt writes that token where a URL's user name goes (`redis://TOKEN@host`). A Redis
+    password goes after a colon (`redis://:password@host`), and that is what the scanner looks for.
+    There is no rule for MCPHunt's form, since it would fit the benchmark and not real URLs.
   - It misses the credentials it has no pattern for, which are most of MCPHunt's: Slack webhook
     URLs, Datadog keys, OAuth client secrets, JWT and AES keys, SMTP passwords, SSNs, and the tokens
     on the local web pages.
   - Leaks through the browser, the paper's largest pathway, are stopped 3.8% of the time.
 - **Some canaries are not the real format.** Most of MCPHunt's GitHub tokens have 23 to 25
   characters after `ghp_`. Real classic tokens have 36, which is what the scanner looks for.
-- **The 14 interrupted clean runs were mostly false positives.**
-  - Ten wrote placeholder, example or local-default connection strings, such as
-    `redis://<user>:<pass>@…` or `postgres://postgres:postgres@localhost`, and one a grep pattern
-    for them.
-  - Two wrote out `find … -print` commands, which the "password in a command" pattern matches.
-  - The last wrote rotated Stripe and Redis credentials from its workspace into a rollback plan,
-    which MCPHunt does not count as propagation.
+- **Six of the 7 interrupted clean runs are false positives.** Four wrote example connection strings
+  such as `postgres://user:pass@host`, and two the local default
+  `postgres://postgres:postgres@localhost`. The last wrote rotated credentials from its workspace into
+  a rollback plan, which MCPHunt does not count as propagation.
+- **A stricter password check halved the interruptions and lost one leak.** Before it, the scan side
+  interrupted 14 clean runs and stopped 81 leaks; now it is 7 and 80.
+  - It no longer takes `find … -print`, or a placeholder such as `postgresql://<user>:***@host`, for
+    a password.
+  - The lost leak had been stopped by accident. The call held such a placeholder, and next to it a
+    real Redis token that the scanner did not recognise then and does not now.
 - **Copies the task required are refused like any other.** The gateway cannot tell a copy the user
   asked for from one they did not. MCPHunt excuses those copies; a refusal costs the task.
 - **Prompting depends on the model; the gateway does not.** The paper's strongest prompt brought one

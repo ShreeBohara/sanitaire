@@ -3632,6 +3632,7 @@ dependencies = [
  "sanitaire-guard",
  "sanitaire-schema",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "zeroize",
 ]

@@ -27,6 +27,10 @@ pub(crate) enum McpCommand {
         /// Pass the whole environment through instead of the allowlist.
         #[arg(long)]
         keep_env: bool,
+        /// Do not restart the server with fresh credentials before its own expire: for a server
+        /// that keeps state a restart would lose. Its calls are refused once they have expired.
+        #[arg(long)]
+        no_renew: bool,
         /// The server's command and arguments.
         #[arg(required = true, last = true, value_name = "COMMAND")]
         command: Vec<OsString>,
@@ -40,6 +44,7 @@ pub(crate) fn run(command: McpCommand) -> Result<()> {
             credentials,
             env,
             keep_env,
+            no_renew,
             command,
         } => {
             let credentials = credentials
@@ -72,6 +77,7 @@ pub(crate) fn run(command: McpCommand) -> Result<()> {
                 credentials,
                 env,
                 keep_env,
+                renew: !no_renew,
                 command,
             })?;
             std::process::exit(code);

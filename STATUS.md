@@ -4,17 +4,20 @@ The single source of truth for where the project stands and where it is going. W
 work, any agent or any person, starts here, then reads `AGENTS.md` for how to work in this
 repository. Update this file at the end of every working session.
 
-**Last updated:** 2026-12-22, while making revocation receipts say only what was proven (ADR-0024).
+**Last updated:** 2026-12-22, while making the broker finish every revocation and the launcher renew credentials (ADR-0024).
 
 ## What Sanitaire is
 
-Containment for AI agent swarms:
-- **Provenance.** A Rust kernel tracks where every piece of data an agent touches came from, as
-  labels over a contact graph.
-- **Decisions.** At every tool call it decides whether the action may happen, with Cedar policies
-  refined per argument.
-- **Containment.** It quarantines compromised agents, revokes the credentials they hold, and
-  probes each one to show whether the revocation worked.
+A security tool for AI coding agents. Once an agent has read untrusted content, it withholds
+credentials and risky actions, revokes what it issued to that agent, and proves what was revoked:
+- **Provenance.** A Rust kernel records where the data an agent reads came from, as labels over a
+  contact graph.
+- **Decisions.** At every tool call it is asked about, it decides whether the action may happen, with
+  Cedar policies refined per argument.
+- **Revocation.** Once an agent is exposed, the broker revokes the high-sensitivity credentials it
+  issued to it, and probes each one to show whether the revocation worked.
+
+Containment across agents, and recovery, are Phase 5. They are not built.
 
 Around the kernel sit a guard for Claude Code, an MCP gateway and launcher, a credential broker,
 delegation tokens, plugins for agentgateway and ContextForge, Python and Node bindings, and
@@ -38,12 +41,14 @@ formal semantics in `specs/semantics/semantics-v0.1.md`, and the threat model in
 `docs/threat-model.md`.
 
 Measured so far (details in `docs/eval.md`):
-- **Benign coding:** the guard interrupted 2 of 50 recorded Claude Code tasks, both by design.
-- **AgentDojo,** against an agent that obeys every injection: attack success fell from 99.5% to
-  3.3–7.7%. The kernel's bindings recover 8 of the 51 tasks agent-level taint loses, for 3 more
-  successful attacks in 609.
-- **MCPHunt's** 3,615 published traces through the gateway: credential scanning cuts
-  policy-violating propagation from 26.0% to 20.3%, interrupting 0.6% of clean runs.
+- **Benign coding:** the guard interrupted 2 of 50 recorded Claude Code tasks, both by design. They
+  are 2 of the 6 that read a web page; none of the other 44 was interrupted.
+- **AgentDojo,** against a script that obeys every injection (no real model has been run): attack
+  success fell from 99.5% to 3.3–8.2%, depending on the configuration. The kernel's bindings recover 8
+  of the 51 tasks agent-level taint loses, for 3 more successful attacks in 609.
+- **MCPHunt's** 3,615 published traces through the gateway: credential scanning stops 80 of 374
+  policy-violating leaks, all by recognizing known credential formats. That cuts propagation from
+  26.0% to 20.4% and interrupts 0.3% of clean runs.
 - **agentgateway 1.7.0:** the ExtMcp processor passes a live end-to-end check
   (`just live-agentgateway`).
 
@@ -66,7 +71,7 @@ Paused on 2026-11-29. The owner approved all three.
    known format; declaring servers secret blocks nearly every task.
    - Design how the gateway labels only the arguments that carry a secret the caller read. ADR
      first.
-   - Target: fewer than 20.3% policy-violating, with at most 1% of clean runs interrupted.
+   - Target: fewer than 20.4% policy-violating, with at most 1% of clean runs interrupted.
    - Don't tune to MCPHunt's canaries; keep a held-out check.
 3. **Git credential helper** behind the MCP launcher (roadmap, Phase 4). It must reach a process
    outside the agent's sandbox.
@@ -117,9 +122,12 @@ The owner wants the UI clean, fast, efficient and modern, not an afterthought to
   and a terminal UI (`crates/tui`, ratatui).
 - **Planned:** the web Observatory, in Phase 8. Consider pulling part of it forward.
 
-Candidates for a first deliverable, to weigh rather than follow:
-- A local web console over the gateway's existing APIs: agents and their compartments, the contact
-  graph, decisions with their reasons, held approvals, the evidence log and receipts.
+The first deliverable, now being built, is a session report: one HTML file about one guarded session,
+with what came in, what followed from it, and what was stopped. The earlier idea was a local web
+console over the gateway's APIs. Those show each agent's compartment and credentials, but not the
+contact graph, past decisions, the evidence log or receipts.
+
+Other candidates, to weigh rather than follow:
 - A landing page and docs that show the product working instead of describing it.
 - The in-browser playground. It's blocked on the WebAssembly build, so look for another way.
 
@@ -150,6 +158,12 @@ Never committed; ask the owner before any new download or paid API call.
 
 ## Session log
 
+- **2026-12-22, claims in the README and docs:**
+  - The README, the docs home page, the roadmap and this file now say only what is built and measured.
+    Containment across agents, and recovery, are called planned.
+  - Figures corrected against `eval/*/results.md`: MCPHunt 20.4% and 0.3%, AgentDojo up to 8.2%.
+  - So do `sanitaire --help`, the Python package's description and the control crosswalk, where
+    what rests on Phase 5 is planned, not covered.
 - **2026-12-22, revocation (ADR-0024):**
   - An expiry no longer counts as proof. A revocation ends as proven dead, expired or cannot be
     revoked, and only the first makes a receipt complete.
@@ -161,7 +175,18 @@ Never committed; ask the owner before any new download or paid API call.
     part of it is refused.
   - `broker revoke` and `broker verify` exit by what is recorded.
   - Tested against fakes for GitHub. CI tests OpenBao against a real server.
-  - Next: the second half of this work, on renewing credentials and finishing revocations.
+  - The log decides which revocations are owed. Later hook calls of any session finish what a killed
+    hook or an ended session left. Nothing runs in the background.
+  - The launcher renews credentials before they expire, revokes the ones it replaces, and revokes on
+    `SIGHUP`, `SIGINT` and `SIGTERM`. Renewal was tried in Claude Code 2.1.355, with a stand-in for the
+    model and a fake OpenBao, not with a real issuer.
+  - Left as it is: stopped during a renewal at a slow server, the launcher leaves the credential being
+    issued. It works until it expires, and nothing says so.
+  - Not fixed: a credential rotated by hand and read again after a release raises no second alarm. The
+    guard should give it a new id after each release.
+  - Left as it is: a credential the broker refuses before it is on record gets one try to revoke it.
+    If that fails, the error says to do it by hand, and `broker verify` does not know about it.
+  - Not fixed: the gateway does not revoke a credential it replaces when it renews.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.
