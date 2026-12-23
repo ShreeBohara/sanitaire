@@ -8,7 +8,7 @@ import json
 import unittest
 from pathlib import Path
 
-from ci_ok import NOT_IN_PULL_REQUESTS, SELF, Skip, problems
+from ci_ok import SELF, Skip, problems
 
 # The jobs API's answer for the first attempt of run 51121767756, without the fields the rule does
 # not read. Two macOS jobs never got a machine, and the rule of the time passed.
@@ -65,14 +65,21 @@ class CiOk(unittest.TestCase):
         self.assertEqual(len(problems({}, jobs_with())), 1)
         self.assertIn("nothing was checked", problems(NEEDS, [])[0])
 
-    def test_only_pull_requests_leave_out_jobs(self) -> None:
-        jobs = [job for job in jobs_with() if job["name"] not in NOT_IN_PULL_REQUESTS]
-        self.assertEqual(problems(NEEDS, jobs, event="pull_request"), [])
+    def test_every_event_has_its_own_macs(self) -> None:
+        def missing(jobs: list[dict], event: str) -> list[str]:
+            return [found.split(": missing")[0] for found in problems(NEEDS, jobs, event=event)]
+
+        intel = "Rust (macos-15-intel)"
+        newer = ["Python (macos-latest)", "Rust (macos-latest)", "TypeScript (macos-latest)"]
+        others = [job for job in jobs_with() if job["name"] not in newer]
+        in_pull_requests = [*others, {**others[0], "name": intel}]
+        self.assertEqual(missing(in_pull_requests, "pull_request"), [])
+        self.assertEqual(missing(others, "pull_request"), [intel])
         for event in ("push", "workflow_dispatch"):
             with self.subTest(event=event):
-                self.assertEqual(problems(NEEDS, jobs_with(), event=event), [])
-                found = problems(NEEDS, jobs, event=event)
-                self.assertEqual([p.split(": missing")[0] for p in found], [*NOT_IN_PULL_REQUESTS])
+                self.assertEqual(missing(jobs_with(), event), [])
+                # The Mac of a pull request does not stand in for the others.
+                self.assertEqual(missing(in_pull_requests, event), newer)
 
     def test_a_job_may_be_skipped_only_by_name(self) -> None:
         may_skip = (Skip("docs", "Docs build", "an example"),)

@@ -461,8 +461,8 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
         .store()
         .session_dir(SESSION)
         .join("session.json");
-    let hidden = state.with_extension("hidden");
-    std::fs::rename(&state, &hidden).unwrap();
+    let kept = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "{").unwrap();
     let report = broker(&fixture).cascade(SESSION, Duration::from_secs(3));
     assert_eq!(fixture.github.live_tokens(), 0, "revoked all the same");
     assert!(
@@ -485,7 +485,7 @@ fn a_revocation_stays_queued_until_its_proof_is_in_the_log() {
     );
     assert!(receipts(&fixture).is_empty());
     // Once the session can be opened again, the proof is recorded once and the receipt written.
-    std::fs::rename(&hidden, &state).unwrap();
+    std::fs::write(&state, kept).unwrap();
     let report = broker(&fixture).cascade(SESSION, Duration::from_secs(3));
     assert!(
         report.pending.is_empty() && report.errors.is_empty(),

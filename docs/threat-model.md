@@ -68,7 +68,7 @@ Out of scope:
 | TB1 | Model ↔ kernel | **The model is untrusted.** Nothing the model says changes a label, a compartment or a decision (G1, ADR-0006) |
 | TB2 | Kernel ↔ control plane | Authenticated, encrypted; the kernel keeps deciding if this link is down (ADR-0003) |
 | TB3 | MCP and A2A protocol boundaries | Provenance tokens are verified; missing or invalid means untrusted (§5.4) |
-| TB4 | Broker ↔ secret backends | Credentials are injected below the model and never enter model context (§6.4) |
+| TB4 | Broker ↔ secret backends | The credentials the broker hands out are injected below the model and do not enter its context (§6.4). A clean session can still read a credential file itself |
 | TB5 | Agent runtime ↔ operating system | Hooks are cooperative; OS isolation is the enforcement backstop |
 | TB6 | Approval channel | Approvals are bound to a canonical hash of the resolved action (§5.3) |
 | TB7 | Source ↔ CI/CD ↔ registries | Pinned actions, least-privilege tokens, signed provenance on releases |

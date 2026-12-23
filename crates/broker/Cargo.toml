@@ -13,6 +13,7 @@ hex = "0.4.3"
 ring = "0.17.14"
 sanitaire-guard = { workspace = true }
 sanitaire-kernel = { workspace = true }
+sanitaire-scan = { workspace = true }
 sanitaire-schema = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
