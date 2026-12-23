@@ -14,11 +14,11 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   workspace's dependency entries, two lock files and the scan fixtures. That goes through a normal
   pull request. The Python and TypeScript packages stay at 0.0.0 until they are published.
 - **Start.** `just release-tag` checks that the commit is on `main`, that CI passed there, and that
-  this version was not signed before. Then it signs and pushes the tag `v0.1.0`.
-- **A signed number is used up,** even if its draft is thrown away. The signature stays public, and
-  the signed files stay on the workflow run for 90 days. A second build with the same number would
-  pass the same checks. So once the signing job of a run has started, the recipe and the workflow
-  both refuse that number.
+  nobody tried this version before. Then it signs and pushes the tag `v0.1.0`.
+- **A number is used once.** If a try fails or its draft is thrown away, the next try gets a new
+  number, always. The signature stays public, and the signed files stay on the workflow run for 90
+  days, so a second build with the same number would pass the same checks. The recipe refuses a
+  number that had a run already, and the workflow refuses it once the signing job has started.
 - **Release Please goes,** because it needs a repository setting before it can open its pull
   request, would propose 1.0.0 first, and leaves `sanitaire --version` at 0.0.0.
 - **Workflow.** The tag starts `release.yml`. A person checks the draft it leaves, then publishes

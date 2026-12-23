@@ -51,6 +51,8 @@ def checked(tag: str | None = "v0.1.0", version: str = "0.1.0", **changes: dict)
     """What the check says when GitHub's answers are those above, except for `changes`."""
     paths = {"main": 0, "ci": 1, "runs": 2, "jobs": 3, "ref": 4, "signature": 5}
     answers = {path.replace("v0.1.0", f"v{version}"): answer for path, answer in SIGNED.items()}
+    if tag is None:
+        changes = {"runs": {"workflow_runs": []}, **changes}
     for name, answer in changes.items():
         answers[list(answers)[paths[name]]] = answer
     return problems(version, COMMIT, tag, ask=answers.__getitem__)
@@ -93,16 +95,17 @@ class Check(unittest.TestCase):
         only_there = [run(1, "success", "pull_request")]
         self.assert_refused(checked(ci={"workflow_runs": only_there}), "it never ran")
 
-    def test_a_signed_number_is_used_up(self) -> None:
-        jobs = [{"name": "Attest", "conclusion": "skipped", "steps": []}]
-        self.assertEqual(checked(jobs={"jobs": jobs}), [])
-        # Even if it failed, in an earlier attempt of the same run, and before there is a new tag.
+    def test_a_number_is_used_once(self) -> None:
+        used = "0.1.0 was used already: https://github.com/run/1. Take a new number"
+        # Before there is a tag, every earlier run counts, whatever came of it.
+        earlier = SIGNED["actions/workflows/release.yml/runs?event=push&branch=v0.1.0"]
+        self.assert_refused(checked(tag=None, runs=earlier), used)
+        # Afterwards only one that signed does, be it an earlier attempt of the run that asks.
+        skipped = {"name": "Attest", "conclusion": "skipped", "steps": []}
+        self.assertEqual(checked(jobs={"jobs": [skipped]}), [])
         for conclusion in ("success", "failure", "cancelled", None):
             tried = {"name": "Attest", "conclusion": conclusion, "steps": [{}]}
-            for tag in ("v0.1.0", None):
-                found = checked(tag=tag, jobs={"jobs": [tried, *jobs]})
-                self.assert_refused(found, "Attest ran for 0.1.0 already: https://github.com/run/1")
-        self.assertEqual(checked(runs={"workflow_runs": []}, jobs={"jobs": [tried]}), [])
+            self.assert_refused(checked(jobs={"jobs": [tried, skipped]}), used)
 
     def test_looks_for_the_job_that_signs(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()

@@ -204,7 +204,7 @@ release-tag:
     tag="v$(python3 .github/scripts/release.py version)"
     python3 .github/scripts/release.py check "$commit"
     if [ -n "$(git ls-remote origin "refs/tags/$tag")" ]; then
-        echo "$tag is on GitHub already."
+        echo "$tag is on GitHub already. A new try needs a new number (docs/releasing.md)."
         exit 1
     fi
     read -rp "Sign $tag for ${commit:0:7} and push it? That starts the release. [y/N] " answer

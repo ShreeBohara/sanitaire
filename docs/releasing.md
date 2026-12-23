@@ -31,14 +31,16 @@ In the repository's **Settings** on GitHub:
 2. **Open a pull request.** Besides CI it runs **Release**, which builds the files and tries them on
    every system, but signs nothing. Merge it when both pass.
 3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run only the Rust
-   tests on a Mac. The Python and TypeScript tests run on one only here. Merge nothing else until
-   the tag is pushed, because a newer push to `main` ends this run. GitHub often has no Mac free:
-   from 19 to 22 December 2026 it gave up on 61 of 129 Mac jobs, after 15 to 67 minutes. Then use
-   **Re-run failed jobs**, here and in step 5.
+   tests on a Mac. The Python and TypeScript tests run on one only here. Allow an hour or more, and
+   merge nothing else until the tag is pushed: a newer push to `main` ends this run. GitHub often
+   has no Mac free. From 19 to 22 December 2026 it gave up on 61 of 129 Mac jobs, after 15 to 67
+   minutes. Then use **Re-run failed jobs**.
 4. **Push the tag:** `git switch main && git pull && just release-tag`. It asks you once, then signs
-   and pushes `v0.1.0`. It refuses a commit that has not passed step 3, and a version that was
-   signed before.
-5. **Wait for the Release run.** It ends with a draft on the Releases page that only you can see.
+   and pushes `v0.1.0`. It refuses a commit that has not passed step 3, and a number that was tried
+   before.
+5. **Wait for the Release run.** It ends with a draft on the Releases page that only you can see. It
+   needs a Mac twice, and it can lose one as in step 3. Nothing is signed or drafted then, and
+   **Re-run failed jobs** continues from there.
 6. **Check the draft's files.** This has to end with `OK` for five files:
 
    ```sh
@@ -57,15 +59,14 @@ In the repository's **Settings** on GitHub:
 
 - **GitHub refuses the tag.** Nothing has started. Fix what it complains about, and run
   `just release-tag` again.
-- **The Release run fails before the job `Attest` starts.** Nothing is signed, so the number is
-  still free. If GitHub had no machine for a job, use **Re-run failed jobs**. Otherwise delete the
-  tag with `git push --delete origin v0.1.0`, fix `main`, and start again at step 3.
-- **`Attest` or `Draft the release` fails.** Use **Re-run failed jobs**, which signs and drafts the
-  same files. **Re-run all jobs** would build new ones, so the workflow refuses it.
-- **`Attest` has started, but you do not want this draft.** Its number is used up, always. The
-  signature stays public, and for 90 days anyone with a GitHub account can download the signed files
-  from the run. A second build with the same number would pass the same checks. So delete the draft,
-  keep the tag, and start at step 1 with the next number. `just release-tag` refuses the old one.
+- **The Release run loses a machine or its connection,** in any job. **Re-run failed jobs**
+  continues with the files that are there. **Re-run all jobs** would build new ones, so the workflow
+  refuses it once `Attest` has started.
+- **The run fails for another reason, or you do not want its draft.** Take a new number, always.
+  Delete the draft if there is one, keep the tag, and start at step 1 with the next number: after
+  0.1.0 comes 0.1.1. The old one may be signed already, and that stays public. For 90 days, anyone
+  with a GitHub account can also download the signed files from the run. A second build with the same
+  number would pass the same checks, so `just release-tag` refuses it.
 - **You find a mistake after publishing.** First edit the release and mark it as a pre-release. That
   is the quickest way to stop the install command from handing it out. Then release a new version,
   and say in the old one's notes what is wrong with it. You can also delete a release, but its tag
@@ -73,4 +74,4 @@ In the repository's **Settings** on GitHub:
 
 A pull request cannot rehearse the signing and the draft. To see those once before the real thing,
 release `0.1.0-rc.1` in the same way up to step 6, but keep the notes about there being no release
-yet. Then delete the draft. That number is used up too.
+yet. Then delete the draft. That number is used up too, so the next rehearsal is `0.1.0-rc.2`.
