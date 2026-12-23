@@ -41,12 +41,14 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
     Microsoft's Visual C++ package is installed. GitHub's machines have it, so `try` would not
     notice. `standalone.py` does: it stops a build that asks for more than its system brings.
   - **macOS** is not notarized, which needs a paid Apple account. **Windows** is not signed.
-- **Licenses.** Each archive holds our license and those of everything inside the program: some 300
-  libraries, Rust's standard library and, on Linux, the C library musl. Most of them ask for that.
-  `notices.py` collects the texts that cargo, Rust's toolchain and Ubuntu's musl package already
-  have, so the build needs no other tool. It stops if a library has no text, unless that library may
-  be used under the Apache License 2.0, as ours is. CI checks this for every pull request, so it is
-  noticed when a library comes in, not at the next release.
+- **Licenses.** Each archive holds our license and those of the libraries inside the program: some
+  300 from crates.io, Rust's standard library and, on Linux, the C library musl. Most of them ask
+  for that. The Windows program also contains parts of Microsoft's C runtime, and `NOTICES.txt` says
+  that they stay under Microsoft's license terms. `notices.py` collects the texts that cargo, Rust's
+  toolchain and Ubuntu's musl package already have, so the build needs no other tool. It stops if a
+  library has no text, unless that library may be used under the Apache License 2.0, as ours is. CI
+  checks this for every pull request, so it is noticed when a library comes in, not at the next
+  release.
 - **Install.** GitHub's `gh`, logged in, checks that this repository's release workflow built the
   installer from a version tag. The installer holds the SHA-256 of every archive, so that one check
   covers them all. A new folder keeps the user's own files out of it.

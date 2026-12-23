@@ -90,6 +90,24 @@ class Notices(unittest.TestCase):
                     notices([self.library("one", license)], {})
                 self.assertIn("one 1.0.0", str(stopped.exception))
 
+    def test_each_archive_names_the_c_library_of_its_system(self) -> None:
+        one = self.library("one", "MIT", LICENSE="A text")
+        musl, rust = self.folder / "musl", self.folder / "share/doc/rust/COPYRIGHT-library.html"
+        rust.parent.mkdir(parents=True)
+        rust.write_text("Rust's own texts")
+        musl.write_text("The text of musl")
+        with (
+            patch("notices.libraries", return_value=[one]),
+            patch("notices.output", return_value=f"{self.folder}\n"),
+            patch("notices.MUSL", musl),
+        ):
+            for target in TARGETS:
+                with self.subTest(target=target):
+                    main([target, str(self.folder)])
+                    text = (self.folder / "NOTICES.txt").read_text()
+                    self.assertEqual("Microsoft's C runtime" in text, "windows" in target)
+                    self.assertEqual("The text of musl" in text, "linux" in target)
+
     def test_the_check_covers_every_target(self) -> None:
         good, bad = self.library("one", "MIT", LICENSE="A text"), self.library("two", "MIT")
         with patch("notices.print", create=True), patch("notices.libraries") as libraries:
