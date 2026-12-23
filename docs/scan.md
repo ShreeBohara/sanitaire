@@ -254,8 +254,8 @@ looks random, because a short password could be guessed from it.
   - a variable: `NAME=…`, `NAME+=…`, `${NAME:-…}`, `setx NAME …` or `set -x NAME …`;
   - an option: `--name …`, `--name=…` or `/name:…`;
   - a header or a key in JSON: `Name: …` or `"name": "…"`.
-- **By its place:** the password in `curl -u name:…`, and the name and the password in a URL, with the
-  exceptions below.
+- **By its place:** the password in `curl -u name:…`, and the name and the password in a URL, if they
+  hold nothing but unaccented letters, digits, `._+=-` and encoded letters such as `%40`.
 - **What a helper prints:** each word or text in quotes after `echo`, `printf` and the like in a
   command such as `apiKeyHelper`, from 6 characters on.
 
@@ -265,21 +265,13 @@ they are secret:
 - a password that holds a blank, a backtick, one of `;|&<>(){}`, a variable such as `$NAME`, or a
   backslash before a letter or digit;
 - one that looks like a path, an address or the name of a file;
-- a secret under another name, such as `SESSION_ID=…`, or without any, as in `vault login …`.
+- a secret under another name, such as `SESSION_ID=…`, or without any, as in `vault login …`;
+- a name and a password in a URL that hold anything else, such as `$`, `!` or `#`, and all that follows
+  the first `@`. The real host may be in there: `https://example.com#@example.org` leads to
+  `example.com`.
 
-In a URL, the name may be the real host, as in `https://example.com$NAME@example.org`. So:
-- The name is shown if it or the password holds a variable, a command, or anything but letters, digits
-  and `:._-+=^!$`, apart from quotes around it.
-- The password is masked as far as the first variable or command in it. `!NAME!` counts only before its
-  first letter, and `%NAME%` only if that does not begin like an encoded letter, as in `%C3%A9`.
-- Both are shown, and all that follows, if one of them holds a blank, `/`, `$IFS`, a single backtick, one
-  of `;|&<>(){}`, or a quote that ends a text. Inside a variable or a command, these do not count.
-- Both are shown as well if `#`, `?` or `\` is in the name or before the first letter of the password, as
-  in `https://example.com:80#@example.org`.
-
-With more than one `@`, each part before one of them counts as a name and a password. A host may still
-hide in a password if the shell first puts one together there, with a pattern for names of files such as
-`*`, or with one of the variables that do not count.
+An encoded letter in a URL can also be a variable: `%ab%` in `cmd`, or `%c` in a text for `printf`. The
+mask may hide the real host then.
 
 ## Files that could not be analyzed
 

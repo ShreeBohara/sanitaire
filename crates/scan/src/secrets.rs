@@ -18,6 +18,7 @@ struct Detector {
 type Accept = fn(&str, &Captures<'_>) -> bool;
 
 const PASSWORD: &str = "password in a command";
+const DATABASE: &str = "database URL with a password";
 
 #[allow(clippy::expect_used)]
 static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
@@ -45,7 +46,7 @@ static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
     .into_iter()
     .chain([
         (
-            "database URL with a password",
+            DATABASE,
             // The user may be empty: `redis://:password@host` is Redis's usual form.
             r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:/\s@]*:(?P<value>[^@\s]{3,})@",
             literal as Accept,
@@ -359,14 +360,12 @@ fn matches(text: &str) -> Vec<(Secret, Range<usize>)> {
     found
 }
 
-/// The parts of `text` that [`mask`] hides.
+/// Where tokens and passwords are in the command `text`. What to mask in a URL, also in that of a
+/// database, is up to [`crate::named::logins`].
 pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
-    let users = URL_USERINFO.captures_iter(text).filter_map(|hit| {
-        let user = hit.name("scheme")?.end()..hit.get(0)?.end() - 1;
-        Some(user)
-    });
-    let found = matches(text).into_iter().map(|(_, value)| value);
-    users.chain(found).collect()
+    let found = matches(text).into_iter();
+    let found = found.filter(|(secret, _)| secret.kind != DATABASE);
+    found.map(|(_, value)| value).collect()
 }
 
 /// `text` with credentials masked, safe to print: the userinfo of any URL (`scheme://user:pass@`)
@@ -392,16 +391,12 @@ fn redacted(mut text: String, mut found: Vec<Secret>) -> String {
     text
 }
 
-/// `text` with every token masked whose form says what it is, and where passwords stand in that,
-/// such as after `sshpass -p`.
-pub(crate) fn without_tokens(text: String) -> (String, Vec<Range<usize>>) {
-    let is_token = |(secret, value): &(Secret, Range<usize>)| value.len() == secret.length;
-    let tokens = matches(&text).into_iter().filter(is_token);
+/// `text` with every token masked whose form says what it is.
+pub(crate) fn without_tokens(text: String) -> String {
+    let tokens = matches(&text).into_iter();
+    let tokens = tokens.filter(|(secret, value)| value.len() == secret.length);
     let tokens = tokens.map(|(secret, _)| secret).collect();
-    let text = redacted(text, tokens);
-    let passwords = matches(&text).into_iter().filter(|found| !is_token(found));
-    let passwords = passwords.map(|(_, value)| value).collect();
-    (text, passwords)
+    redacted(text, tokens)
 }
 
 #[allow(clippy::expect_used)]

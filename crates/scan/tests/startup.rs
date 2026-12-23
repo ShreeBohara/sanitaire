@@ -527,7 +527,6 @@ fn signs_of_an_attack_make_it_worse() {
             vec![
                 "tool --password=hunter2;{node,x.js}",
                 "tool --password=hunter2|sh",
-                "tool x://;node${IFS}x.js;@",
                 "export API_TOKEN='node x.js' && $API_TOKEN",
             ],
         ),
