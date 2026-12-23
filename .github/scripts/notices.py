@@ -1,4 +1,4 @@
-"""Collects the licenses of everything inside a program, for the archive that people download.
+"""Collects the licenses of the libraries inside a program, for the archive that people download.
 
 notices.py TARGET FOLDER   writes NOTICES.txt and RUST-NOTICES.html for this target into FOLDER
 notices.py check           stops if a library is missing its text, for any of our targets
@@ -27,6 +27,13 @@ from release import ROOT, TARGETS
 # What libraries call these files. Some keep them in a folder, as in .licenses/Somebody-MIT.
 FILE = re.compile(r"(?i)((un)?licen[cs]es?|copying|copyright|notices?|third[-_]party)([-._].*)?")
 FOLDER = re.compile(r"(?i)\.?licen[cs]es")
+# Microsoft's terms for the C runtime inside the Windows program ask for a notice of our own:
+# https://learn.microsoft.com/en-us/legal/windows-sdk/license, "Distribution Requirements"
+OURS = "Sanitaire, Copyright 2026 Sanitaire contributors, under the Apache License 2.0 in LICENSE."
+# Cargo does not know of this part: `+crt-static` in release.yml puts it into the Windows program.
+MICROSOFT = """\
+The Windows program also contains parts of Microsoft's C runtime. They stay under
+Microsoft's license terms, and the Apache License does not cover them."""
 # The C library inside the programs for Linux. Rust brings its own copy, but without a notice.
 MUSL = Path("/usr/share/doc/musl/copyright")
 
@@ -57,7 +64,7 @@ def licenses(library: Path) -> list[bytes]:
     return files
 
 
-def notices(packages: list[dict], others: dict[str, bytes]) -> bytes:
+def notices(packages: list[dict], others: dict[str, bytes], remark: str = "") -> bytes:
     """One file with every text once. Stops if a library has none, unless LICENSE holds it."""
     texts = {text.strip(b"\n"): [name] for name, text in others.items()}
     names, without = [], []
@@ -72,8 +79,11 @@ def notices(packages: list[dict], others: dict[str, bytes]) -> bytes:
         for text in found:
             if name not in texts.setdefault(text, []):
                 texts[text].append(name)
-    head = ["This program contains the libraries below. Their licenses follow, each text once."]
+    head = [OURS, ""]
+    head.append("This program contains the libraries below. Their licenses follow, each text once.")
     head.append("RUST-NOTICES.html has those of Rust's standard library, which is in it as well.")
+    if remark:
+        head.append(remark)
     if without:
         applies = "These have no text of their own, and the Apache License 2.0 in LICENSE applies: "
         head.append(applies + ", ".join(without))
@@ -93,7 +103,8 @@ def main(arguments: list[str]) -> None:
         sys.exit(__doc__)
     target, folder = arguments[0], Path(arguments[1])
     others = {"musl": MUSL.read_bytes()} if target.endswith("-musl") else {}
-    (folder / "NOTICES.txt").write_bytes(notices(libraries(target), others))
+    remark = MICROSOFT if target.endswith("-msvc") else ""
+    (folder / "NOTICES.txt").write_bytes(notices(libraries(target), others, remark))
     rust = Path(output("rustc", "--print", "sysroot").strip())
     shutil.copyfile(rust / "share/doc/rust/COPYRIGHT-library.html", folder / "RUST-NOTICES.html")
 

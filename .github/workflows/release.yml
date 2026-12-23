@@ -14,6 +14,7 @@ on:
       - ".github/scripts/install.sh"
       - ".github/scripts/notices.py"
       - ".github/scripts/release.py"
+      - ".github/scripts/standalone.py"
       - ".github/workflows/release.yml"
       - "Cargo.toml" # which holds the version
       - "rust-toolchain.toml"
@@ -69,6 +70,10 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo build --release --locked -p sanitaire-cli --bins --target "${GITHUB_JOB}"
+      # `try` would not notice. Without its own C runtime, the program needs a DLL that GitHub's
+      # Windows has from Visual Studio. On a new computer it would not start.
+      - name: Check that it needs nothing installed
+        run: python3 .github/scripts/standalone.py "${GITHUB_JOB}" "target/${GITHUB_JOB}/release"
       - name: Pack
         id: pack
         run: |
