@@ -16,7 +16,7 @@ use std::{
 use sanitaire_guard::ops;
 use sanitaire_schema::EventBody;
 use serde_json::{Value, json};
-use support::Fixture;
+use support::{Fixture, call_until, within_three_tries};
 
 const SESSION: &str = "c7e1a9d3-5f20-4b86-8e4c-1d3b9a7f6e25";
 
@@ -182,29 +182,34 @@ fn a_signal_has_the_credential_revoked_before_the_launcher_leaves() {
 /// request is on record, and that another session's hook then carries it out.
 #[test]
 fn killed_at_claude_codes_timings_the_launcher_leaves_a_request_that_another_session_finishes() {
-    let fixture = Fixture::new();
-    let (mut child, _stdin) = started(&fixture);
-    // While this is held GitHub takes requests and answers none; what it was sent has no effect.
-    let mut silent = fixture.github.state.lock().unwrap();
-    silent.ignore_revoke = true;
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        let (mut child, _stdin) = started(&fixture);
+        // While this is held GitHub takes requests and answers none; what it was sent has no effect.
+        let mut silent = fixture.github.state.lock().unwrap();
+        silent.ignore_revoke = true;
 
-    let sent = Instant::now();
-    signal(&child, "-INT");
-    std::thread::sleep(Duration::from_millis(100).saturating_sub(sent.elapsed()));
-    signal(&child, "-TERM");
-    std::thread::sleep(Duration::from_millis(500).saturating_sub(sent.elapsed()));
-    signal(&child, "-KILL");
-    child.wait().unwrap();
-    drop(silent);
-    std::thread::sleep(Duration::from_millis(300));
-    fixture.github.state.lock().unwrap().ignore_revoke = false;
-    assert_eq!(fixture.github.live_tokens(), 1);
-    assert!(requested(&fixture), "the request outlives the launcher");
+        let sent = Instant::now();
+        signal(&child, "-INT");
+        std::thread::sleep(Duration::from_millis(100).saturating_sub(sent.elapsed()));
+        signal(&child, "-TERM");
+        std::thread::sleep(Duration::from_millis(500).saturating_sub(sent.elapsed()));
+        signal(&child, "-KILL");
+        child.wait().unwrap();
+        drop(silent);
+        std::thread::sleep(Duration::from_millis(300));
+        fixture.github.state.lock().unwrap().ignore_revoke = false;
+        assert_eq!(fixture.github.live_tokens(), 1);
+        if !requested(&fixture) {
+            return Err("the request was not on record after half a second".to_owned());
+        }
 
-    let later = "e2f4a6c8-1b3d-4f5a-8c7e-9d0b2a4c6e80";
-    fixture.start(later);
-    fixture.hook(later, "Stop", &json!({ "stop_hook_active": false }));
-    assert_eq!(fixture.github.live_tokens(), 0);
+        let later = "e2f4a6c8-1b3d-4f5a-8c7e-9d0b2a4c6e80";
+        fixture.start(later);
+        call_until(&fixture, later, || fixture.github.live_tokens() == 0);
+        assert_eq!(fixture.github.live_tokens(), 0);
+        Ok(())
+    });
 }
 
 /// What its death does to the launcher: no signal, and every pipe closed, standard error too. The

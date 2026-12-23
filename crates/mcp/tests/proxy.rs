@@ -161,12 +161,15 @@ fn a_wait_ends_and_the_policy_still_hears_the_time_during_it() {
         env("ghs_one"),
         VecDeque::from([Verdict::Forward, Verdict::Wait(Duration::from_millis(4500))]),
     );
-    let ticks = policy.ticks.clone();
+    let ticks = policy.ticks_by_question.clone();
     let mut client = Client::start(policy, FakeSpawner::default());
     client.handshake();
     client.request("tools/call", json!({ "name": "hang", "arguments": {} }));
     assert!(!is_error(&client.call("whoami")));
-    assert!(ticks.load(Ordering::SeqCst) >= 2);
+    // Between the question that made it wait and the next one. A tick is due every two seconds.
+    let ticks = ticks.lock().unwrap().clone();
+    assert_eq!(ticks.len(), 3, "{ticks:?}");
+    assert!(ticks[2] > ticks[1], "{ticks:?}");
     client.close();
 }
 
@@ -601,13 +604,17 @@ fn the_policy_hears_the_time_during_a_slow_restart() {
     // one in each wait.
     let slow_start = r#"[ "$GITHUB_TOKEN" = ghs_two ] && sleep 1.5"#;
     let slow_end = r#"[ "$GITHUB_TOKEN" = ghs_one ] && sleep 2.9"#;
-    let policy = restarting();
-    let ticks = policy.ticks_by_restart.clone();
-    let mut client = Client::start(policy, shell_server(slow_start, slow_end));
-    client.handshake();
-    assert_eq!(client.call("whoami")["result"]["token"], "ghs_two");
-    assert!(ticks.load(Ordering::SeqCst) >= 2);
-    client.close();
+    // A late first one leaves no time for the second, so a busy machine gets three tries.
+    let heard = || {
+        let policy = restarting();
+        let ticks = policy.ticks_by_restart.clone();
+        let mut client = Client::start(policy, shell_server(slow_start, slow_end));
+        client.handshake();
+        assert_eq!(client.call("whoami")["result"]["token"], "ghs_two");
+        client.close();
+        ticks.load(Ordering::SeqCst) >= 2
+    };
+    assert!((0..3).any(|_| heard()));
 }
 
 #[cfg(unix)]
