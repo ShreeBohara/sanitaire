@@ -1,4 +1,4 @@
-# Slow assurance jobs, run weekly and on demand: fuzzing every untrusted-input target, and the
+# Slow assurance jobs, run weekly and on demand: fuzzing every target in fuzz/fuzz_targets, and the
 # kernel's property tests at a million cases each. A pull request that changes how we fuzz also
 # fuzzes each target for a minute. Same hardening as ci.yml.
 name: Deep checks

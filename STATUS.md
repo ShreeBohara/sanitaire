@@ -163,8 +163,8 @@ Never committed; ask the owner before any new download or paid API call.
   - The README, the docs home page, the roadmap and this file now say only what is built and measured.
     Containment across agents, and recovery, are called planned.
   - Figures corrected against `eval/*/results.md`: MCPHunt 20.4% and 0.3%, AgentDojo up to 8.2%.
-  - `sanitaire --help` and the Python package's description still say "containment for AI agent
-    swarms".
+  - So do `sanitaire --help`, the Python package's description and the control crosswalk, where
+    what rests on Phase 5 is planned, not covered.
 - **2026-12-22, revocation (ADR-0024):**
   - An expiry no longer counts as proof. A revocation ends as proven dead, expired or cannot be
     revoked, and only the first makes a receipt complete.

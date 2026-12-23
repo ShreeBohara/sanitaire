@@ -7,7 +7,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 
 | # | Phase | Ships | Status |
 |---|---|---|---|
-| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
+| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done, except the docs site (needs a Cloudflare account) |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
 | 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, the gateway with credentials per caller, the agentgateway and ContextForge plugins, and typed declassification with value binding |
@@ -25,7 +25,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] Schema single source of truth with round-trip tests in Rust, Python and TypeScript
 - [x] Threat model and control crosswalk published
 - [x] ADR-0001 to ADR-0010
-- [ ] CI green on Linux, macOS and Windows (needs the public repository)
+- [x] CI green on Linux, macOS and Windows
 - [ ] Docs site live (needs a Cloudflare account)
 
 ## Phase 2 exit criteria
