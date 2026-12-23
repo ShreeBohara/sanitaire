@@ -376,6 +376,132 @@ fn a_file_that_cannot_be_read_is_never_a_pass() {
     }
 }
 
+/// The files that a report says it could not read.
+fn unread(report: &Report) -> Vec<&str> {
+    let findings = report.findings.iter();
+    findings
+        .filter(|finding| finding.rule == "SAN301")
+        .map(|finding| finding.location.file.as_str())
+        .collect()
+}
+
+#[test]
+fn a_file_that_nests_too_deeply_is_not_a_pass() {
+    type Shape = fn(usize) -> String;
+    let agent = issue_workflow(&format!("claude -p {PROMPT}"));
+    let shapes: [(&str, Shape); 6] = [
+        ("lists", |levels| format!("\n  {}x", "- ".repeat(levels))),
+        ("keys", |levels| format!("\n  {}x", "? ".repeat(levels))),
+        ("lines", |levels| {
+            let line = |level| format!("\n{}a:", " ".repeat(level));
+            (1..=levels).map(line).collect()
+        }),
+        ("brackets", |levels| {
+            format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+        }),
+        ("mixed", |levels| {
+            let brackets = "[".repeat(100) + &"]".repeat(100);
+            format!("\n  {}{brackets}", "- ".repeat(levels - 100))
+        }),
+        // The text goes half as deep as what it stands for.
+        ("alias", |levels| {
+            let brackets = "[".repeat(100) + &"]".repeat(100);
+            let (open, close) = ("[".repeat(levels - 101), "]".repeat(levels - 101));
+            format!("\n  - &a {brackets}\n  - {open}*a {close}")
+        }),
+    ];
+    for (name, shape) in shapes {
+        // The workflow itself is the first level.
+        for (levels, is_read) in [(255, true), (256, false), (2_000, false)] {
+            let deep = format!("{agent}x: {}\n", shape(levels));
+            let report = repository(
+                &format!("deep-{name}-{levels}"),
+                &[
+                    (".github/workflows/agent.yml", agent.as_str()),
+                    (".github/workflows/deep.yml", deep.as_str()),
+                ],
+            );
+            let expected: &[&str] = if is_read {
+                &[]
+            } else {
+                &[".github/workflows/deep.yml"]
+            };
+            assert_eq!(unread(&report), expected, "{name}, {levels}");
+            // The other workflow is checked in any case.
+            let found = rules(&report);
+            let agents = found.iter().filter(|rule| **rule == "SAN101").count();
+            assert_eq!(agents, 1 + usize::from(is_read), "{name}, {levels}");
+        }
+    }
+}
+
+#[test]
+fn deep_nesting_is_said_in_every_file_that_is_yaml() {
+    let deep = format!("x: \n  {}x\n", "- ".repeat(300));
+    let agent = "anthropics/claude-code-action@v1";
+    let steps = format!("runs:\n  using: composite\n  steps:\n    - uses: {agent}\n{deep}");
+    let local = issue_steps(&["uses: ./.github/actions/triage"]);
+    let given = format!("action: {agent}\nwith: |\n  x: {}x", "[".repeat(300));
+    let wrapped = issue_action("acme/retry@v3", &given);
+    let lock = format!("# {agent}\n{deep}");
+    for (name, files, unread_file, note) in [
+        (
+            "action",
+            vec![
+                (".github/workflows/a.yml", local.as_str()),
+                (".github/actions/triage/action.yml", steps.as_str()),
+            ],
+            Some(".github/actions/triage/action.yml"),
+            Some("its action.yml could not be read (nested too deeply to read)"),
+        ),
+        (
+            "wrapped",
+            vec![(".github/workflows/a.yml", wrapped.as_str())],
+            None,
+            Some("the inputs under `with` could not be read"),
+        ),
+        (
+            "lock",
+            vec![(".github/workflows/actions.lock", lock.as_str())],
+            Some(".github/workflows/actions.lock"),
+            None,
+        ),
+        (
+            "accepted",
+            vec![(".sanitaire-scan.yml", deep.as_str())],
+            Some(".sanitaire-scan.yml"),
+            None,
+        ),
+    ] {
+        let report = repository(&format!("deep-{name}"), &files);
+        assert_eq!(unread(&report), Vec::from_iter(unread_file), "{name}");
+        let printed = text::render(&report);
+        assert!(printed.contains(note.unwrap_or_default()), "{printed}");
+    }
+}
+
+#[test]
+fn a_file_that_copies_too_much_is_not_a_pass() {
+    // Every anchor keeps a copy of all that is in it.
+    let anchors = (0..200).map(|at| format!("&a{at} [")).collect::<String>();
+    let nested = format!("{anchors}{}{}", "x, ".repeat(3_000), "]".repeat(200));
+    let aliases = |count: usize| {
+        let long = "x".repeat(100_000);
+        format!("\n  - &a {long}\n{}", "  - *a\n".repeat(count))
+    };
+    for (name, text, is_read) in [
+        ("nested", nested, false),
+        ("aliases", aliases(700), false),
+        ("aliases-few", aliases(50), true),
+    ] {
+        let workflow = format!("{}x: {text}\n", issue_workflow("true"));
+        let report = with_workflow(&format!("copies-{name}"), &workflow);
+        assert_eq!(unread(&report).is_empty(), is_read, "{name}");
+        let is_said = text::render(&report).contains("its anchors copy too much to read");
+        assert_eq!(is_said, !is_read, "{name}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_out_of_the_repository_is_not_read_and_not_a_pass() {
@@ -584,6 +710,8 @@ fn a_label_that_an_issue_template_applies_is_no_gate() {
     let workflow = "on:\n  issues: { types: [labeled] }\npermissions: {}\njobs:\n  agent:\n    \
                     if: github.event.label.name == 'bug'\n    runs-on: ubuntu-latest\n    steps:\n      \
                     - run: claude -p x --dangerously-skip-permissions\n";
+    let deep = format!("body: \n  {}x\n", "- ".repeat(300));
+    let front = format!("---\n{deep}---\nHi\n");
     for (index, (path, template)) in [
         (
             ".github/ISSUE_TEMPLATE/bug.yml",
@@ -599,6 +727,8 @@ fn a_label_that_an_issue_template_applies_is_no_gate() {
         ),
         // One that cannot be read may apply any label.
         (".github/ISSUE_TEMPLATE/broken.yml", "labels: [bug"),
+        (".github/ISSUE_TEMPLATE/deep.yml", &deep),
+        (".github/ISSUE_TEMPLATE/deep.md", &front),
     ]
     .iter()
     .enumerate()

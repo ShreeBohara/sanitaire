@@ -248,6 +248,9 @@ A file the scanner could not analyze is a SAN301 finding, never a pass:
 A script that ends inside a quote, a here-document or a `${` counts as not analyzed too. The scanner
 may have taken commands for text.
 
+A file may nest 127 levels deep in JSON and 256 in YAML, and the anchors of a YAML file may copy up to
+64 MB. A file beyond that is not read.
+
 A scan also has a limit on its total work, so that a hostile repository cannot keep it busy: about a
 minute on a laptop. A repository that reaches it gets a SAN301 finding, because part of what its
 workflows run was left out. A very large honest one, with hundreds of workflows that run large
