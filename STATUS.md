@@ -211,6 +211,9 @@ Never committed; ask the owner before any new download or paid API call.
     if only an operator had asked.
   - A receipt counts from the first request. If the log took one only later, the outcome in the log
     carries the first one's time (`asked_ms`), by the broker's own record.
+  - A request to revoke that was cut off gets into the log when a hook or `broker verify` finishes it,
+    so there is a receipt. One `broker revoke` for several credentials works if a log made anew knows
+    only some of them. A credential refused on a full disk is not named as working once it is dead.
   - A hook's wait for a session's lock counts against its budget. If the broker cannot save when the
     next try is due, a clean session waits a second per call, not the whole budget.
   - A revocation whose log was lost and made anew ends. The old log gets the outcome if it comes back
