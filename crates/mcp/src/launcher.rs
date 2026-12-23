@@ -563,6 +563,16 @@ impl Launcher {
     }
 }
 
+/// Who goes on with revoking replaced credentials, if `unrequested` are those whose revocation could
+/// not even be requested. Hooks know nothing of these.
+fn goes_on(unrequested: &[String]) -> &'static str {
+    if unrequested.is_empty() {
+        "Later hook calls go on with it"
+    } else {
+        "The launcher tries again when it leaves"
+    }
+}
+
 /// How a revocation went, to follow "were revoked".
 fn outcome(verified: usize, pending: usize, unproven: usize) -> String {
     if verified > 0 && pending == 0 && unproven == 0 {
@@ -740,8 +750,9 @@ impl Policy for Launcher {
         self.replaced = unrevoked(broker, &live);
         if !open.is_empty() {
             log(&format!(
-                "revoking the credentials {} no longer uses is not finished: {open}. Later hook calls go on with it",
-                self.name
+                "revoking the credentials {} no longer uses is not finished: {open}. {}",
+                self.name,
+                goes_on(&self.replaced)
             ));
         }
     }
@@ -756,7 +767,7 @@ impl Policy for Launcher {
 mod tests {
     use std::time::Duration;
 
-    use super::{Renewal, outcome, renewal};
+    use super::{Renewal, goes_on, outcome, renewal};
 
     #[test]
     fn a_credential_is_renewed_when_idle_and_late_only_when_busy() {
@@ -775,6 +786,12 @@ mod tests {
         ] {
             assert_eq!(renewal(left, life, busy), expected, "{left} of {life}");
         }
+    }
+
+    #[test]
+    fn hooks_are_named_only_for_what_they_know_of() {
+        assert!(goes_on(&[]).contains("hook"));
+        assert!(!goes_on(&["g-1".to_owned()]).contains("hook"));
     }
 
     #[test]

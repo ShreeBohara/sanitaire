@@ -609,3 +609,29 @@ fn a_new_credential_that_could_not_be_revoked_is_not_called_revoked() {
     assert!(refused.contains("had been revoked already"), "{refused}");
     client.close();
 }
+
+/// Nobody else can: without its record, not even its revocation could be requested.
+#[test]
+fn a_replaced_credential_whose_record_could_not_be_read_is_revoked_when_the_launcher_leaves() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    let first = token(&client.call("whoami"));
+    expire_in(&fixture, 4 * 60_000);
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let id = broker.store().read_grants().0[0].id.clone();
+    let file = fixture.env.state.join(format!("broker/grants/{id}.json"));
+    let kept = std::fs::read(&file).unwrap();
+    let damaged = file.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(damaged, "{").unwrap();
+    }));
+    assert_ne!(token(&client.call("whoami")), first);
+    // The next call goes through only after the launcher has tried to revoke the old one.
+    client.call("whoami");
+    assert_eq!(fixture.github.live_tokens(), 2);
+    std::fs::write(&file, kept).unwrap();
+    client.close();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}

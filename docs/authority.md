@@ -160,7 +160,10 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    cannot see a fresh credential live, the broker revokes the credential and refuses. We met this
    case on a real server: an OpenBao token created without the `default` policy gets `403` from
    `lookup-self` while it works. The control request described [below](#how-revocation-works) must be
-   granted too.
+   granted too. A credential refused before it is on record, here or in step 2, was never handed out,
+   and the broker tries once to revoke it. If that fails too, the error says to revoke it by hand:
+   nothing tries again, `broker verify` does not know about it, and it works until it expires. A server
+   that fails both can leave one behind at each call.
 4. The grant is recorded in the holder's evidence log as its own `credential` node, linked by a
    `derives` edge from the configured credential (or the parent grant), and the gate's decision
    makes the holder hold it. The session is not locked while the credential is minted, so a slow
@@ -253,7 +256,9 @@ file. If you cannot, revoke the credential at its issuer, or wait until it has e
 the file. If it is one of the broker's notes of what is left to do, that session's work is gone
 through again and the note rewritten. Other sessions' hooks say nothing about two things: a
 `broker.toml` that cannot be read, and a requested revocation whose record is gone. The hooks of the
-session concerned and `broker verify` report both.
+session concerned and `broker verify` report both. If the broker's whole `broker/pending` folder
+cannot be read or written, every hook call says so, not just the first, because no note can be
+written again.
 
 A call with nothing to do pays for a few file checks. Once per session, a call also looks through the
 logs of other sessions that still hold credentials, for requests that a killed hook never queued. A
@@ -320,12 +325,14 @@ The launcher starts the real server as its child and relays MCP between them:
   One cut off then is told that it may or may not have completed: check before repeating it. While
   it waits, your answers to the server's questions and your cancellations still go to the old
   server. A call you cancel while it is held back is dropped: no server sees it. The restart takes
-  back the questions left open, so that no answer reaches a server that did not ask. The old credential is revoked right after the restart, without a receipt. That holds
-  up the next call for at most about a second; a later hook call finishes the rest. If no fresh
-  credential is issued, the server keeps the old one until it expires; then calls are refused with
-  the reason. If one is, the old server is stopped before the new one starts. A new one that does
-  not start is tried once more. If that fails too, the launcher revokes both credentials and leaves,
-  with the reason: reconnect the server (/mcp).
+  back the questions left open, so that no answer reaches a server that did not ask. The old
+  credential is revoked right after the restart, without a receipt. That holds up the next call for
+  at most about a second; a later hook call finishes the rest. If the old credential's record cannot
+  be read just then, the launcher tries again when it leaves. If no fresh credential is issued, the
+  server keeps the old one until it expires; then calls are refused with the reason. If one is, the
+  old server is stopped before the new one starts. A new one that does not start is tried once more.
+  If that fails too, the launcher revokes both credentials and leaves, with the reason: reconnect
+  the server (/mcp).
 - **It does not guess about a credential whose record is damaged or gone.** Nothing then says whether it
   was revoked or has expired, so calls are refused with the reason. Restore the file, or reconnect the
   server (/mcp) for a fresh credential. The old one cannot be revoked without its record, and may work

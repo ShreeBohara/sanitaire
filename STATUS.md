@@ -171,6 +171,8 @@ Never committed; ask the owner before any new download or paid API call.
     issued. It works until it expires, and nothing says so.
   - Not fixed: a credential rotated by hand and read again after a release raises no second alarm. The
     guard should give it a new id after each release.
+  - Left as it is: a credential the broker refuses before it is on record gets one try to revoke it.
+    If that fails, the error says to do it by hand, and `broker verify` does not know about it.
   - Not fixed: the gateway does not revoke a credential it replaces when it renews.
 - **2026-11-29:**
   - MCPHunt replay.
