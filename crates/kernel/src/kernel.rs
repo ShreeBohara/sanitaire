@@ -86,6 +86,16 @@ struct Assessment {
     accepted: Vec<(String, String, Acceptance)>,
 }
 
+/// What a record of a revocation says besides what a probe saw. All in milliseconds since the Unix
+/// epoch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Times {
+    /// When the credential's issuer said it expires, if it does.
+    pub expires_ms: Option<u64>,
+    /// When its revocation was first asked for, if the log took the request only later.
+    pub asked_ms: Option<u64>,
+}
+
 /// A provenance kernel. See the [crate documentation](crate).
 ///
 /// Every mutating operation validates its input before changing anything, so a failed operation
@@ -577,14 +587,25 @@ impl Kernel {
                 observed,
                 verified,
                 live,
-                expires_ms,
+                Times {
+                    expires_ms,
+                    asked_ms: None,
+                },
             )?),
             ApiRequest::CloseRevocation {
                 credential,
                 outcome,
                 expires_ms,
                 detail,
-            } => events(self.close_revocation(&credential, outcome, expires_ms, detail)?),
+            } => events(self.close_revocation(
+                &credential,
+                outcome,
+                Times {
+                    expires_ms,
+                    asked_ms: None,
+                },
+                detail,
+            )?),
             ApiRequest::Checkpoint => ApiResponse::Checkpoint {
                 checkpoint: self.checkpoint()?,
             },
@@ -1189,7 +1210,7 @@ impl Kernel {
         observed: String,
         verified: bool,
         live: bool,
-        expires_ms: Option<u64>,
+        times: Times,
     ) -> Result<Vec<Event>, KernelError> {
         self.require_requested(credential)?;
         if verified && live {
@@ -1203,7 +1224,8 @@ impl Kernel {
             observed,
             verified,
             live,
-            expires_ms,
+            expires_ms: times.expires_ms,
+            asked_ms: times.asked_ms,
         })?])
     }
 
@@ -1218,7 +1240,7 @@ impl Kernel {
         &mut self,
         credential: &NodeId,
         outcome: Unproven,
-        expires_ms: Option<u64>,
+        times: Times,
         detail: String,
     ) -> Result<Vec<Event>, KernelError> {
         self.require_requested(credential)?;
@@ -1226,7 +1248,9 @@ impl Kernel {
         let mut clock = self.clock.clone();
         let hlc = clock.tick();
         if outcome == Unproven::Expired
-            && expires_ms.is_none_or(|expires_ms| hlc.wall_ms < expires_ms)
+            && times
+                .expires_ms
+                .is_none_or(|expires_ms| hlc.wall_ms < expires_ms)
         {
             return Err(KernelError::InvalidRequest(format!(
                 "{} has not expired",
@@ -1239,7 +1263,8 @@ impl Kernel {
             EventBody::RevocationClosed {
                 credential: credential.clone(),
                 outcome,
-                expires_ms,
+                expires_ms: times.expires_ms,
+                asked_ms: times.asked_ms,
                 detail,
             },
         )?])

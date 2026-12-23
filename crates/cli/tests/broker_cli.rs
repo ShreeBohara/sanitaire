@@ -682,6 +682,30 @@ fn verify_gives_no_all_clear_for_a_credential_the_log_does_not_name() {
     }
 }
 
+/// A resume made the session's files anew. They never heard of the request.
+#[test]
+fn verify_is_done_with_a_dead_credential_whose_log_was_lost() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    fixture.read_web(SESSION);
+    std::fs::remove_dir_all(fixture.env.store().session_dir(SESSION)).unwrap();
+    fixture.start(SESSION);
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "it still works: {output}");
+    }
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    for _ in 0..2 {
+        let (success, output) = run(&fixture, &["broker", "verify", "--session", SESSION]);
+        assert!(success, "{output}");
+        assert_eq!(fixture.github.live_tokens(), 0);
+    }
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(success, "{output}");
+}
+
 /// Nothing is wrong, but the credential works.
 #[test]
 fn verify_says_how_many_credentials_nobody_asked_to_revoke() {

@@ -72,9 +72,10 @@ budget = "6s"                 # how long revocation may run inside a hook call
 
 The broker refuses broad credentials. A GitHub credential must list its repositories and
 permissions, since without them a token gets every permission the App has. An OpenBao credential
-must list its policies, may never be `root`, and lasts between a minute and a day. The broker also
-refuses its own token or key file if other users can read it, as ssh does. `sanitaire broker doctor`
-checks the file and that each backend accepts the broker's token or key.
+must list its policies, in lower case as OpenBao keeps them, may never be `root`, and lasts between
+a minute and a day. The broker also refuses its own token or key file if other users can read it, as
+ssh does. `sanitaire broker doctor` checks the file and that each backend accepts the broker's token
+or key.
 
 ### OpenBao
 
@@ -224,12 +225,13 @@ outside the session's lock, within the configured budget:
 3. **Record and report.** The probes go into the holder's evidence log, and the hook's notice says
    what was revoked and how long it took. A revocation leaves the queue only once the probe that
    proved it is in the log, so a failed write is retried rather than lost.
-   The **zombie window** is the time from the request, as the log has it, to the probe that saw the
-   credential dead. If the machine's clock was set back in between, the notice and the receipt say
-   that the window cannot be measured. A smaller correction, by less than the time that passed, only
-   makes the window look shorter, and nothing shows it. As soon as one probe sees the credential
-   live, the notice and `status` say it is still working. After twelve such probes they add the
-   advice to rotate whatever minted it.
+   The **zombie window** is the time from the first request to the probe that saw the credential
+   dead. If the log could not take that request, its time comes from the broker's own record, and
+   the receipt says so. If the machine's clock was set back in between, or that time cannot be
+   right, the notice and the receipt say that the window cannot be measured. A smaller correction,
+   by less than the time that passed, only makes the window look shorter, and nothing shows it. As
+   soon as one probe sees the credential live, the notice and `status` say it is still working.
+   After twelve such probes they add the advice to rotate whatever minted it.
 
 Every revocation ends in one of these ways, and only the first is proof:
 
@@ -249,7 +251,8 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 Nothing runs in the background. What a call could not finish within its budget is retried by:
 - **any later hook call of any session on the machine.** A session's own work comes first, with
   the whole budget. Only if the session is clean, and nothing is due but credentials the launcher
-  replaced or gave back as it left, does a call spend at most about a second on it. If it has none, a
+  replaced or gave back as it left, or the broker cannot save its files, does a call spend at most
+  about a second on it. If it has none, a
   call spends as long on what other sessions left open, and says how it came out. A session whose
   files another process is using right now is left for a later call. This is how a session that has
   ended still gets its credentials revoked;

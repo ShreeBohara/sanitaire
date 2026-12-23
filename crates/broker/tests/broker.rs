@@ -576,3 +576,28 @@ fn a_github_credential_cannot_be_derived_once_it_would_outlive_its_parent() {
         "nothing was minted for the child"
     );
 }
+
+/// OpenBao keeps the names of policies in lower case, so it grants another one than was asked for.
+#[test]
+fn a_policy_with_capitals_is_refused_before_openbao_is_asked() {
+    let fixture = Fixture::new();
+    let path = fixture.env.state.join("broker.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    for name in ["Reports-Read", "ROOT"] {
+        let odd = config.replace("[\"reports-read\"]", &format!("[\"{name}\"]"));
+        assert_ne!(odd, config);
+        std::fs::write(&path, odd).unwrap();
+        fixture.start(SESSION);
+        let error = broker(&fixture)
+            .issue(&IssueRequest {
+                credential: "reports".to_owned(),
+                session: SESSION.to_owned(),
+                holder: None,
+                parent: None,
+                delegation: None,
+            })
+            .unwrap_err();
+        assert!(error.contains("lower case"), "{error}");
+        assert!(fixture.bao.state.lock().unwrap().tokens.is_empty());
+    }
+}

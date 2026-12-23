@@ -497,6 +497,7 @@ fn an_expiry_an_earlier_version_logged_as_a_probe_is_not_proof() {
             verified: true,
             live: false,
             expires_ms: None,
+            asked_ms: None,
         }],
     )
     .unwrap();
@@ -1149,6 +1150,7 @@ fn log_with_clock(at_ms: &[(i64, bool)]) -> Vec<sanitaire_schema::LogEntry> {
                 verified: *verified,
                 live: !verified,
                 expires_ms: None,
+                asked_ms: None,
             },
         ));
     }
@@ -1207,6 +1209,42 @@ fn a_window_the_log_did_not_measure_is_not_zero() {
     assert_eq!(set_back.window_ms, None);
     assert!(set_back.seen_live, "what the probe saw still counts");
     assert_eq!(set_back.seen_live_ms, None);
+}
+
+/// The log took the request ten seconds after the broker did.
+#[test]
+fn durations_count_from_the_first_request_if_its_time_can_be_right() {
+    use sanitaire_schema::{EventBody, NodeId, NodeKind};
+
+    let revoked = |ago_ms: Option<i64>| {
+        let mut entries = log_with_clock(&[(900, false), (1500, true)]);
+        let requested_ms = entries[0].event.hlc.wall_ms;
+        // It was issued a minute before.
+        entries[1].event.hlc.wall_ms = requested_ms - 60_000;
+        entries[1].event.body = EventBody::NodeRegistered {
+            node: NodeId("credential://broker/reports/g-1".to_owned()),
+            kind: NodeKind::Credential,
+            sensitivity: None,
+            criticality: None,
+        };
+        let first = ago_ms.map(|ago| requested_ms.checked_add_signed(-ago).unwrap_or(0));
+        for entry in &mut entries {
+            if let EventBody::RevocationProbed { asked_ms, .. } = &mut entry.event.body {
+                *asked_ms = first;
+            }
+        }
+        let revoked = receipt::revocations(&entries).remove(0);
+        assert_eq!(revoked.asked_ms, first);
+        assert_eq!(revoked.requested_ms, requested_ms);
+        (revoked.window_ms, revoked.zombie_ms, revoked.seen_live_ms)
+    };
+    assert_eq!(revoked(None), (Some(1500), Some(1500), Some(900)));
+    let first = (Some(11_500), Some(11_500), Some(10_900));
+    assert_eq!(revoked(Some(10_000)), first);
+    // Before the credential was there, no time at all, and after the log's own request.
+    for wrong in [61_000, i64::MAX, -5000] {
+        assert_eq!(revoked(Some(wrong)), (None, None, None), "{wrong}");
+    }
 }
 
 /// The request's time came from a clock that ran an hour ahead and was then corrected.

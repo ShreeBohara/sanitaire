@@ -182,7 +182,8 @@ pub struct ProbeRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revocation {
-    /// When it was requested, as the holder's log has it.
+    /// When it was first requested, as the holder's log has it or, if that did not take the request,
+    /// the broker. 0 if that record was damaged.
     pub requested_ms: u64,
     /// Position in the request order, parents first.
     pub order: u64,
@@ -371,11 +372,22 @@ impl Grant {
     }
 
     /// The zombie window: from the request to the probe that saw it dead. `None` without such a
-    /// probe, or if the clock was set back in between, so that nothing measured it.
+    /// probe, or if the clock was set back in between or the time of the request is wrong, so that
+    /// nothing measured it.
     #[must_use]
     pub fn zombie_ms(&self) -> Option<u64> {
         let revocation = self.revocation.as_ref()?;
-        revocation.verified_ms?.checked_sub(revocation.requested_ms)
+        (revocation.requested_ms >= self.issued_ms)
+            .then(|| revocation.verified_ms?.checked_sub(revocation.requested_ms))?
+    }
+
+    /// When its revocation was requested, if the log did not take that request.
+    pub(crate) fn asked_ms(&self) -> Option<u64> {
+        let revocation = self.revocation.as_ref()?;
+        revocation
+            .asked_by
+            .as_ref()
+            .map(|_| revocation.requested_ms)
     }
 }
 
@@ -418,13 +430,13 @@ impl Store {
     /// # Errors
     /// Fails if the lock file cannot be opened.
     pub fn try_lock(&self) -> Result<Option<Lock>, String> {
-        fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&self.root).map_err(at(&self.root))?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.root.join("lock"))
-            .map_err(|error| error.to_string())?;
+            .map_err(at(&self.root.join("lock")))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Lock { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -445,13 +457,13 @@ impl Store {
     /// # Errors
     /// As [`Store::lock`].
     pub fn lock_within(&self, patience: Duration) -> Result<Lock, String> {
-        fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&self.root).map_err(at(&self.root))?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.root.join("lock"))
-            .map_err(|error| error.to_string())?;
+            .map_err(at(&self.root.join("lock")))?;
         let deadline = Instant::now() + patience.min(LOCK_TIMEOUT);
         loop {
             match file.try_lock() {
@@ -504,11 +516,11 @@ impl Store {
             .grant_path(&grant.id)
             .ok_or_else(|| format!("invalid grant identifier {}", grant.id))?;
         let dir = self.root.join("grants");
-        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&dir).map_err(at(&dir))?;
         restrict(&self.root);
         restrict(&dir);
         let text = serde_json::to_string_pretty(grant).map_err(|error| error.to_string())?;
-        write_atomic(&path, text.as_bytes())?;
+        write_atomic(&path, text.as_bytes()).map_err(at(&path))?;
         restrict(&path);
         if grant.revocation.is_some() {
             self.forget_request(&grant.id);
@@ -546,8 +558,15 @@ impl Store {
         let begin = || {
             let file = open(&path)?;
             file.try_lock()?;
+            // A list made anew names the older ones too.
+            let mut ids = if list.exists() {
+                Vec::new()
+            } else {
+                self.issued(session)
+            };
+            ids.push(id.to_owned());
             // On a line of its own, even if a full disk cut the last one short.
-            open(&list)?.write_all(format!("\n{id}\n").as_bytes())?;
+            open(&list)?.write_all(format!("\n{}\n", ids.join("\n")).as_bytes())?;
             Ok(file)
         };
         let file = begin().map_err(|error: std::io::Error| error.to_string())?;
@@ -601,6 +620,13 @@ impl Store {
         self.write_marker(&self.marker("whole", session), whole)
     }
 
+    /// Whether a grant could be saved right now, and with it the time of the next try. Costs a write.
+    pub(crate) fn can_save(&self) -> bool {
+        let trial = self.root.join("grants/trial");
+        let saved = write_atomic(&trial, &[0; 4096]);
+        saved.and_then(|()| remove(&trial)).is_ok()
+    }
+
     /// A grant with the request noted for it, if its own file has none.
     fn with_request(&self, mut grant: Grant) -> Grant {
         if grant.revocation.is_none() {
@@ -608,7 +634,7 @@ impl Store {
             // One that is there and cannot be read is a request all the same.
             let noted = read_marker::<(String, u64, u64)>(&path).unwrap_or_else(|_| {
                 let there = path.symlink_metadata().is_ok();
-                there.then(|| ("unknown".to_owned(), now_ms(), 0))
+                there.then(|| ("unknown".to_owned(), 0, 0))
             });
             grant.revocation = noted.map(|(asked_by, requested_ms, order)| Revocation {
                 requested_ms,
@@ -671,11 +697,11 @@ impl Store {
 
     fn write_marker(&self, path: &Path, value: &impl Serialize) -> Result<(), String> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+            fs::create_dir_all(dir).map_err(at(dir))?;
             restrict(&self.root);
         }
         let text = serde_json::to_vec(value).map_err(|error| error.to_string())?;
-        write_atomic(path, &text)
+        write_atomic(path, &text).map_err(at(path))
     }
 
     /// Every marker of `kind` with its file's name, or only the name if it cannot be read, as
@@ -962,6 +988,11 @@ fn log_end(log: &Path, length: u64) -> std::io::Result<Vec<u8>> {
     let mut end = Vec::new();
     log.take(length.min(LOG_END)).read_to_end(&mut end)?;
     Ok(end)
+}
+
+/// Says which file or directory an error is about.
+fn at<E: std::fmt::Display>(path: &Path) -> impl FnOnce(E) -> String {
+    move |error| format!("{}: {error}", path.display())
 }
 
 /// A marker, or `None` if there is none.

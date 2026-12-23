@@ -209,6 +209,14 @@ Never committed; ask the owner before any new download or paid API call.
     hook reads only its own session's credentials, so old ones on file do not slow it down. Still
     open: a log cut back to just after the issue looks whole if `session.json` was made anew too, or
     if only an operator had asked.
+  - A receipt counts from the first request. If the log took one only later, the outcome in the log
+    carries the first one's time (`asked_ms`), by the broker's own record.
+  - A hook's wait for a session's lock counts against its budget. If the broker cannot save when the
+    next try is due, a clean session waits a second per call, not the whole budget.
+  - A revocation whose log was lost and made anew ends. The old log gets the outcome if it comes back
+    and `broker verify` runs.
+  - The launcher answers a client's request that it cannot read whole, and compares a handshake that
+    it cannot read whole. OpenBao policy names that OpenBao would change are refused.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.

@@ -49,8 +49,7 @@ fn fake_server(
     mut stdout: PipeWriter,
     env: Vec<(String, String)>,
     generation: usize,
-    version: String,
-    instructions: String,
+    about: Value,
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
@@ -93,11 +92,9 @@ fn fake_server(
                 record.lock().unwrap().initializations += 1;
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
                     "params": { "level": "info", "data": format!("server {generation} starting") } }));
-                send(json!({ "jsonrpc": "2.0", "id": id, "result": {
-                    "protocolVersion": message["params"]["protocolVersion"],
-                    "capabilities": { "tools": {} },
-                    "instructions": instructions,
-                    "serverInfo": { "name": "fake", "version": version } } }));
+                let mut result = about.clone();
+                result["protocolVersion"] = message["params"]["protocolVersion"].clone();
+                send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             }
             Some("tools/list") => send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "tools": [{ "name": "whoami", "inputSchema": { "type": "object" } }] } })),
@@ -189,6 +186,10 @@ pub struct FakeSpawner {
     pub version: Option<String>,
     /// What every server says about its use.
     pub instructions: String,
+    /// The title every server gives itself.
+    pub title: String,
+    /// Something each server says it can do, by its place among them.
+    pub abilities: Vec<&'static str>,
     /// How many servers can be started, if not any number.
     pub limit: Option<usize>,
     /// How many servers after the first exit as soon as they start.
@@ -208,11 +209,15 @@ impl Spawner for FakeSpawner {
             record.environments.len()
         };
         let (env, record) = (env.to_vec(), self.record.clone());
-        let instructions = self.instructions.clone();
         let version = self
             .version
             .clone()
             .unwrap_or_else(|| generation.to_string());
+        let about = json!({
+            "capabilities": { "tools": {}, "experimental": { "x": self.abilities.get(generation - 1) } },
+            "instructions": self.instructions,
+            "serverInfo": { "name": "fake", "title": self.title, "version": version },
+        });
         let broken = generation > 1
             && self
                 .broken
@@ -226,15 +231,7 @@ impl Spawner for FakeSpawner {
             if broken {
                 return 1;
             }
-            fake_server(
-                server_in,
-                server_out,
-                env,
-                generation,
-                version,
-                instructions,
-                record,
-            )
+            fake_server(server_in, server_out, env, generation, about, record)
         });
         Ok(Started {
             stdin: Box::new(client_to_server),

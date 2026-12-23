@@ -54,6 +54,17 @@ fn issue_to(fixture: &Fixture, session: &str, credential: &str) -> String {
         .id
 }
 
+fn derive_from(fixture: &Fixture, parent: &str) -> String {
+    let issued = broker(fixture).issue(&IssueRequest {
+        credential: "shop-read".to_owned(),
+        session: SESSION.to_owned(),
+        holder: None,
+        parent: Some(parent.to_owned()),
+        delegation: None,
+    });
+    issued.unwrap().grant.id
+}
+
 fn grant_path(fixture: &Fixture, id: &str) -> PathBuf {
     fixture.env.state.join(format!("broker/grants/{id}.json"))
 }
@@ -1153,6 +1164,7 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
         ("given back", false),
         ("replaced, and a person's is not due", false),
         ("a person asked", true),
+        ("a person asked, and no wait can be saved", false),
         ("released", true),
         ("exposing", true),
         ("exposed", true),
@@ -1174,7 +1186,9 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
             match case {
                 "replaced" => ask(&id, REPLACED),
                 "given back" => ask(&id, "sanitaire-broker (withdrawn)"),
-                "a person asked" => ask(&id, "sanitaire-broker"),
+                "a person asked" | "a person asked, and no wait can be saved" => {
+                    ask(&id, "sanitaire-broker");
+                }
                 "exposed" => {
                     fixture.read_web_with(SESSION, &NoRevoker);
                 }
@@ -1195,6 +1209,19 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
                 }
             }
             github_goes_silent(&fixture);
+            let folders = |mode| {
+                use std::os::unix::fs::PermissionsExt as _;
+                if case.ends_with("no wait can be saved") {
+                    for entry in std::fs::read_dir(fixture.env.state.join("broker")).unwrap() {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            let mode = std::fs::Permissions::from_mode(mode);
+                            std::fs::set_permissions(path, mode).unwrap();
+                        }
+                    }
+                }
+            };
+            folders(0o555);
             let started = Instant::now();
             if case == "exposing" {
                 fixture.read_web(SESSION);
@@ -1202,6 +1229,7 @@ fn a_clean_session_spends_a_second_at_most_on_what_was_replaced_or_given_back() 
                 call(&fixture, SESSION);
             }
             let took = started.elapsed();
+            folders(0o755);
             assert!(took > Duration::from_millis(800), "{case}: {took:?}");
             if (took > Duration::from_millis(3500)) == whole {
                 Ok(())
@@ -1267,17 +1295,7 @@ fn a_person_can_revoke_a_credential_whose_sessions_log_cannot_take_the_request()
         fixture.start(SESSION);
         let broker = broker(&fixture);
         let parent = issue_to(&fixture, SESSION, "shop-push");
-        let child = broker
-            .issue(&IssueRequest {
-                credential: "shop-read".to_owned(),
-                session: SESSION.to_owned(),
-                holder: None,
-                parent: Some(parent.clone()),
-                delegation: None,
-            })
-            .unwrap()
-            .grant
-            .id;
+        let child = derive_from(&fixture, &parent);
         let other = issue_to(&fixture, SESSION, "shop-push");
         let dir = fixture.env.store().session_dir(SESSION);
         match lost {
@@ -1306,6 +1324,126 @@ fn a_person_can_revoke_a_credential_whose_sessions_log_cannot_take_the_request()
                 "{lost}: no hook looks again"
             );
         }
+    }
+}
+
+/// The log gets a request that it could not take only once somebody asks again. The credential may
+/// have been working since the first.
+#[test]
+fn a_receipt_counts_from_the_first_request_if_the_log_took_only_a_later_one() {
+    for fenced in [false, true] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let broker = broker(&fixture);
+        let parent = issue_to(&fixture, SESSION, "shop-push");
+        let child = derive_from(&fixture, &parent);
+        let state = fixture
+            .env
+            .store()
+            .session_dir(SESSION)
+            .join("session.json");
+        let aside = state.with_extension("aside");
+        std::fs::rename(&state, &aside).unwrap();
+        fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
+        let asked = std::slice::from_ref(&parent);
+        let _ = broker.revoke(asked, Duration::from_millis(500)).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(&aside, &state).unwrap();
+        fixture.github.state.lock().unwrap().fail_revokes = 0;
+        if fenced {
+            fixture.read_web(SESSION);
+        } else {
+            let _ = broker.revoke(asked, Duration::from_secs(5)).unwrap();
+        }
+        call_until(&fixture, SESSION, || receipts(&fixture) == 1);
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 2, "{fenced}");
+        for id in [&parent, &child] {
+            let known = broker.store().grant(id).unwrap().unwrap();
+            let one = standing.iter().find(|one| one.credential == known.node);
+            let one = one.unwrap();
+            assert_eq!(one.outcome, receipt::Outcome::ProvenDead, "{fenced}");
+            let first = known.revocation.as_ref().unwrap().requested_ms;
+            assert_eq!(one.asked_ms, Some(first), "{fenced}");
+            assert!(one.requested_ms >= first + 1000, "{fenced}: {one:?}");
+            // `broker status` says the same, but for the time it took to write the log.
+            assert!(one.window_ms >= known.zombie_ms(), "{fenced}: {one:?}");
+            assert!(known.zombie_ms() >= Some(1000), "{fenced}: {known:?}");
+        }
+        let incidents = receipt::incidents(&ops::log(&fixture.env, SESSION).unwrap());
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].cause.is_some(), fenced, "who asked the log");
+        for file in std::fs::read_dir(fixture.env.state.join("broker/receipts")).unwrap() {
+            let bundle = receipt::read(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+            let key = bundle.checkpoint_key.clone();
+            let verification = receipt::verify(&bundle, Some(&key));
+            assert!(verification.problems.is_empty(), "{verification:?}");
+        }
+    }
+}
+
+/// Whoever asked was stopped between the notes for a credential and for what is derived from it.
+#[test]
+fn what_is_derived_from_a_credential_goes_with_it_even_if_only_that_one_was_noted() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let parent = issue_to(&fixture, SESSION, "shop-push");
+    let child = derive_from(&fixture, &parent);
+    let grandchild = derive_from(&fixture, &child);
+    let other = issue_to(&fixture, SESSION, "shop-push");
+    let broker = broker(&fixture);
+    broker
+        .store()
+        .note_request(&parent, "sanitaire-broker", 1)
+        .unwrap();
+    fixture.start(LATER);
+    call_until(&fixture, LATER, || verified(&fixture, &grandchild));
+    for id in [&parent, &child, &grandchild] {
+        assert!(verified(&fixture, id), "{}", grant(&fixture, id));
+    }
+    assert!(grant(&fixture, &other)["revocation"].is_null());
+}
+
+/// A hook reads only what its session's list names.
+#[test]
+fn a_list_of_credentials_that_was_lost_names_them_all_again() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let first = issue_to(&fixture, SESSION, "shop-push");
+    let list = fixture.env.state.join("broker/issued").join(SESSION);
+    std::fs::remove_file(&list).unwrap();
+    let second = issue_to(&fixture, SESSION, "shop-push");
+    let names = std::fs::read_to_string(&list).unwrap();
+    assert!(names.contains(&first) && names.contains(&second), "{names}");
+}
+
+/// Another process may keep the session's lock for long. Waiting for it is part of the budget.
+#[test]
+fn a_hook_does_not_wait_for_a_taken_lock_beyond_its_budget() {
+    for exposed in [true, false] {
+        within_three_tries(|| {
+            let fixture = Fixture::new();
+            fixture.start(SESSION);
+            let id = issue_to(&fixture, SESSION, "shop-push");
+            if exposed {
+                fixture.read_web_with(SESSION, &NoRevoker);
+            } else {
+                let node = grant(&fixture, &id)["node"].as_str().unwrap().to_owned();
+                ops::revoke_credentials(&fixture.env, SESSION, &[node], "sanitaire-broker")
+                    .unwrap();
+            }
+            let held = fixture.env.store().lock(SESSION).unwrap();
+            let started = Instant::now();
+            let _ = sanitaire_guard::Revoker::revoke(&BrokerRevoker, &fixture.env, SESSION);
+            let took = started.elapsed();
+            drop(held);
+            // A second to see what there is to do, and the three seconds of the budget.
+            if took < Duration::from_secs(5) {
+                Ok(())
+            } else {
+                Err(format!("exposed {exposed}: {took:?}"))
+            }
+        });
     }
 }
 
@@ -1549,11 +1687,11 @@ fn a_static_secret_that_was_refused_is_nobodys() {
     };
     let session = Meanwhile(GuardSession::new(&fixture.env, SESSION), &exposed);
     let refused = broker(&fixture).issue_in(&session, &request("manifest"));
-    assert!(refused.is_err());
+    let why = refused.map(|_| ()).unwrap_err();
     fixture.read_file(SESSION, "README.md");
     assert!(unasked(&fixture).is_empty());
     let grants = broker(&fixture).store().read_grants().0;
-    assert_eq!(grants.len(), 1);
+    assert_eq!(grants.len(), 1, "{why}");
     assert!(grants[0].failed.is_some() && grants[0].revocation.is_none());
 }
 
@@ -1705,6 +1843,81 @@ fn a_new_exposure_is_looked_for_in_the_log() {
     assert!(verified(&fixture, &id));
 }
 
+/// The log that asked is gone, and a new one knows nothing of it. The broker's record says what
+/// became of the credential, and the old log hears of it if it comes back.
+#[test]
+fn an_open_revocation_ends_after_its_log_was_lost_and_made_anew() {
+    for lost in ["both files", "directory"] {
+        for asked in [false, true] {
+            let fixture = Fixture::new();
+            fixture.start(SESSION);
+            let id = issue_to(&fixture, SESSION, "shop-push");
+            fixture.github.state.lock().unwrap().ignore_revoke = true;
+            fixture.read_web(SESSION);
+            let broker = broker(&fixture);
+            assert_eq!(broker.still_open().0.len(), 1, "it still works");
+            let dir = fixture.env.store().session_dir(SESSION);
+            let aside = fixture.env.state.join("aside");
+            if lost == "directory" {
+                std::fs::rename(&dir, &aside).unwrap();
+            } else {
+                std::fs::create_dir(&aside).unwrap();
+                for file in ["session.json", "log.jsonl"] {
+                    std::fs::rename(dir.join(file), aside.join(file)).unwrap();
+                }
+            }
+            fixture.start(SESSION);
+            let _ = broker.cascade(SESSION, Duration::from_millis(500));
+            let open = broker.still_open().0;
+            assert_eq!(open.len(), 1, "{lost}: it still works: {open:#?}");
+
+            github_forgets(&fixture);
+            let reports = if asked {
+                broker
+                    .revoke(std::slice::from_ref(&id), Duration::from_secs(3))
+                    .unwrap()
+            } else {
+                vec![broker.cascade(SESSION, Duration::from_secs(3))]
+            };
+            assert!(verified(&fixture, &id), "{lost}: {reports:?}");
+            for report in reports
+                .iter()
+                .chain(&broker.cascade_all(Duration::from_secs(1)))
+            {
+                assert!(
+                    report.pending.is_empty() && report.errors.is_empty(),
+                    "{lost}: {report:?}"
+                );
+            }
+            assert_eq!(broker.still_open().0, [], "{lost}");
+
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::rename(&aside, &dir).unwrap();
+            let _ = broker.cascade_all(Duration::from_secs(3));
+            let standing = broker.standing(SESSION).unwrap();
+            assert_eq!(standing.len(), 1, "{lost}");
+            assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead, "{lost}");
+        }
+    }
+}
+
+/// Whoever is to repair it needs to know which file it is.
+#[test]
+fn a_request_that_cannot_be_recorded_names_the_file() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    std::fs::remove_dir_all(fixture.env.store().session_dir(SESSION)).unwrap();
+    // A file where the directory of the notes has to be.
+    let asked = fixture.env.state.join("broker").join("asked");
+    std::fs::write(&asked, "").unwrap();
+    let reports = broker(&fixture)
+        .revoke(&[id], Duration::from_secs(1))
+        .unwrap();
+    let errors = reports[0].errors.join("\n");
+    assert!(errors.contains(&*asked.to_string_lossy()), "{errors}");
+}
+
 /// A process that is killed while it waits leaves only that.
 #[test]
 fn a_request_that_never_got_further_than_the_broker_is_carried_out() {
@@ -1714,17 +1927,7 @@ fn a_request_that_never_got_further_than_the_broker_is_carried_out() {
         fixture.start(LATER);
         let broker = broker(&fixture);
         let parent = issue_to(&fixture, SESSION, "shop-push");
-        let child = broker
-            .issue(&IssueRequest {
-                credential: "shop-read".to_owned(),
-                session: SESSION.to_owned(),
-                holder: None,
-                parent: Some(parent.clone()),
-                delegation: None,
-            })
-            .unwrap()
-            .grant
-            .id;
+        let child = derive_from(&fixture, &parent);
         broker
             .note_request(SESSION, &[&parent], "sanitaire-broker (withdrawn)")
             .unwrap();

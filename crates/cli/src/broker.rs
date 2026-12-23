@@ -232,7 +232,8 @@ fn issue(
             parent: from,
             delegation: None,
         })
-        .map_err(anyhow::Error::msg)?;
+        // It may quote the server.
+        .map_err(|error| anyhow::Error::msg(escape(&error).into_owned()))?;
     eprintln!(
         "issued {} to {} (expires {}); revoked with proof if the session is exposed",
         issued.grant.id,
@@ -266,7 +267,7 @@ fn exchange(env: &Env, session: &str) -> Result<()> {
         }
         Err(error) => {
             println!("{}", serde_json::to_string(&error)?);
-            bail!("the exchange was refused: {error}");
+            bail!("the exchange was refused: {}", escape(&error.to_string()));
         }
     }
 }
@@ -348,6 +349,17 @@ fn describe(revoked: &receipt::Revoked) -> String {
         (true, None) => "; a probe after the request saw it still working".to_owned(),
         (false, _) => String::new(),
     };
+    let first = revoked
+        .asked_ms
+        .and_then(|asked_ms| revoked.requested_ms.checked_sub(asked_ms))
+        .filter(|_| revoked.window_ms.is_some() || revoked.seen_live_ms.is_some())
+        .map(|ms| {
+            format!(
+                "; counted from the first request, which by the broker's own record came {} before the log's",
+                seconds(ms)
+            )
+        })
+        .unwrap_or_default();
     let how = match revoked.outcome {
         receipt::Outcome::ProvenDead => {
             let (probe, observed) = revoked.verified_by.clone().unwrap_or_default();
@@ -388,7 +400,7 @@ fn describe(revoked: &receipt::Revoked) -> String {
         .as_ref()
         .map(|parent| format!(" (derived from {parent})"))
         .unwrap_or_default();
-    format!("{}{derived}: {how}{seen_live}", revoked.credential)
+    format!("{}{derived}: {how}{seen_live}{first}", revoked.credential)
 }
 
 /// Prints what is not proven by a session's log, or by the broker's records of what the log does not
@@ -680,4 +692,44 @@ fn doctor(env: &Env) -> Result<()> {
         bail!("something does not work; see FAIL above");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_receipt_says_whose_time_it_counts_from() {
+        let mut revoked = receipt::Revoked {
+            credential: "credential://broker/reports/g-1".to_owned(),
+            derived_from: None,
+            brokered: true,
+            outcome: receipt::Outcome::ProvenDead,
+            requested_ms: 9000,
+            asked_ms: Some(1000),
+            verified_by: None,
+            zombie_ms: Some(8200),
+            window_ms: Some(8200),
+            seen_live: false,
+            seen_live_ms: None,
+            expires_ms: None,
+            dead_after_expiry: false,
+            closed: None,
+        };
+        let said = describe(&revoked);
+        assert!(said.contains("may have worked for 8.2 s"), "{said}");
+        let first =
+            "counted from the first request, which by the broker's own record came 8.0 s before";
+        assert!(said.contains(first), "{said}");
+
+        revoked.asked_ms = None;
+        assert!(!describe(&revoked).contains("first request"));
+
+        // A time that cannot be right.
+        revoked.asked_ms = Some(0);
+        revoked.window_ms = None;
+        let said = describe(&revoked);
+        assert!(said.contains(receipt::UNMEASURED), "{said}");
+        assert!(!said.contains("first request"), "{said}");
+    }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sanitaire_kernel::{Kernel, evidence};
+use sanitaire_kernel::{Kernel, Times, evidence};
 use sanitaire_schema::{
     Checkpoint, DelegationFacts, EventBody, GateAction, GateRequest, LogEntry, NodeId, NodeKind,
     Rung, Seiqr, Sensitivity, Unproven, Verdict,
@@ -627,6 +627,8 @@ pub struct Probe {
     pub live: bool,
     /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
     pub expires_ms: Option<u64>,
+    /// When its revocation was first asked for, if the log took the request only later.
+    pub asked_ms: Option<u64>,
 }
 
 /// How long to wait before each record of a probe or a closing, so that the clock moves on for it.
@@ -643,6 +645,8 @@ pub struct Closing {
     pub outcome: Unproven,
     /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
     pub expires_ms: Option<u64>,
+    /// When its revocation was first asked for, if the log took the request only later.
+    pub asked_ms: Option<u64>,
     /// What was and was not established, for a person.
     pub detail: String,
 }
@@ -663,7 +667,10 @@ pub fn close_revocations(env: &Env, session: &str, closings: &[Closing]) -> Resu
             .close_revocation(
                 &NodeId(closing.credential.clone()),
                 closing.outcome,
-                closing.expires_ms,
+                Times {
+                    expires_ms: closing.expires_ms,
+                    asked_ms: closing.asked_ms,
+                },
                 closing.detail.clone(),
             )
             .map_err(|error| error.to_string())?;
@@ -694,7 +701,10 @@ pub fn record_probes(env: &Env, session: &str, probes: &[Probe]) -> Result<(), S
                 probe.observed.clone(),
                 probe.verified,
                 probe.live,
-                probe.expires_ms,
+                Times {
+                    expires_ms: probe.expires_ms,
+                    asked_ms: probe.asked_ms,
+                },
             )
             .map_err(|error| error.to_string())?;
     }

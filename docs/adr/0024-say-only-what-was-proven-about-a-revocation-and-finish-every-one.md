@@ -57,7 +57,9 @@ against that rule, we found places where it does not hold:
 - **State the window, from the log.** The credential may have worked from the request until the first
   dead probe, or until its expiry if there was none. The request's time is the log's, not the time the
   broker picked it up. A live probe after the request is reported as a fact: it did still work then.
-  If the clock was set back, the receipt says that the window cannot be measured.
+  The first request counts: if the log took one only later, the broker writes the time of the first,
+  from its own record, into the log with the outcome. If the clock was set back, or that time cannot
+  be right, the receipt says that the window cannot be measured.
 - **One receipt per incident.** An incident is one fence, or one operator's request. The kernel writes
   the state change that caused a request on the request itself, as `cause`; nothing is inferred from
   the order of the log. The receipt follows it back to the untrusted source. An operator's request has
@@ -106,10 +108,12 @@ against that rule, we found places where it does not hold:
   was held back and then passed on to a server that had just died is told that it may have completed,
   though no server saw it: the launcher cannot tell, and this is the careful answer. A server's own
   question that the launcher cannot read whole, such as one with half an emoji, is answered with an
-  error, as the client's answer could not be led back to it.
+  error, as the client's answer could not be led back to it. So is a request of the client's that
+  cannot be read whole, if its id can be. A line that is not JSON has no id to answer.
 - **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
   server's name, version and capabilities with the first handshake, and says so on standard error,
-  which Claude Code keeps in the server's log, if they differ.
+  which Claude Code keeps in the server's log, if they differ. A handshake that it cannot read whole
+  is compared as it stands.
 - **Leaving.** On `SIGHUP`, `SIGINT`, `SIGTERM` or a closed input, or when the server exits, the
   launcher first records the revocation requests, then revokes for as long as it is allowed to live. Claude Code allows half a second
   ([MCP documentation](https://code.claude.com/docs/en/mcp)). Killed before it can record them, it
@@ -135,24 +139,30 @@ against that rule, we found places where it does not hold:
   request may take no longer than what is left of the budget. When that second runs out, all of it
   waits, however many sessions it is for. Against a backend that never answers, 50 hook calls of two
   sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
-- **A clean session waits a second for what the launcher replaced, or gave back as it left.** Nothing
-  uses such a credential any more, and a silent server would otherwise hold up the session's hooks for
-  the whole budget. What a fence or a person asked for gets the whole budget, also after a release,
-  when a try at it is due; what the launcher itself revoked because of a fence gets a second then,
-  too. Every call while the session is exposed gets the whole budget. The price: a proof takes two
-  answers, so such a credential at a server that needs more than about half a second for each is only
-  waited for by `broker verify`, and so is what other sessions left open. The launcher does not get
-  that far as it leaves: Claude Code gives it half a second.
+- **A clean session waits a second for what the launcher replaced, or gave back as it left.**
+  Nothing uses such a credential any more, and a silent server would otherwise hold up the session's
+  hooks for the whole budget. What a fence or a person asked for gets the whole budget, also after a
+  release, when a try at it is due; what the launcher itself revoked because of a fence gets a
+  second then, too. If the broker cannot save when the next try is due, a clean session waits only a
+  second for those as well, or every call would wait. Every call while the session is exposed gets
+  the whole budget. Waiting for a session's lock that another process holds counts against the
+  budget. The price: a proof takes two answers, so such a credential at a server that needs more
+  than about half a second for each is only waited for by `broker verify`, and so is what other
+  sessions left open. The launcher does not get that far as it leaves: Claude Code gives it half a
+  second.
 - **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
   broker's own record says what became of its credentials. If the file comes back, the log gets it.
+  So it is if the log was lost and made anew: a new log does not know the credential.
 - **Whoever asks for a revocation gets it, even if the log cannot take the request.** The broker then
   keeps the request in its own record, with who asked, and requests what was derived from the
   credential as well. The price is evidence: the log does not show the request, and no receipt is
   written. Refusing would keep the evidence whole and leave the credential working. If only
   `session.json` is gone, nothing can be repaired, so that is no error. Anything else is one.
 - **A request is on the broker's record before it waits for the session's log.** Another process may
-  hold the session's lock for longer than Claude Code lets a launcher live. The note is a file of its
-  own, so it waits for no lock. Once the log has the request, the note is removed.
+  hold the session's lock for longer than Claude Code lets a launcher live. The note is a file of
+  its own, so it waits for no lock. Once the log has the request, the note is removed. If the
+  process is killed between the notes for a credential and for what is derived from it, the broker
+  adds the rest.
 - **An all-clear needs a log that shows the issue.** The broker knows what it issued. If a session's
   log does not show that the gate allowed one of its credentials, the log was lost or cut back, and a
   request may have gone with it. The credential's name elsewhere in the log, such as a subagent's, does

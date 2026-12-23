@@ -1973,6 +1973,15 @@
           "additionalProperties": false,
           "description": "A probe checked whether a revoked credential still works (§8.3).",
           "properties": {
+            "asked_ms": {
+              "description": "When it was first asked for, in milliseconds since the Unix epoch, if the log took the\nrequest only later. The broker says so by its own record, which nobody signs.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "credential": {
               "description": "Credential probed.",
               "type": "string"
@@ -2021,6 +2030,15 @@
           "additionalProperties": false,
           "description": "Work on a revocation ended without a probe showing the credential dead (§8.3). It is not\nproof, and changes no state: containment stays incomplete.",
           "properties": {
+            "asked_ms": {
+              "description": "When it was first asked for, in milliseconds since the Unix epoch, if the log took the\nrequest only later. The broker says so by its own record, which nobody signs.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "credential": {
               "description": "The credential, whose revocation was requested.",
               "type": "string"

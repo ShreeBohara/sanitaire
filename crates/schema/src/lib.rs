@@ -386,6 +386,10 @@ pub enum EventBody {
         /// credential first seen dead after this may have expired rather than been revoked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_ms: Option<u64>,
+        /// When it was first asked for, in milliseconds since the Unix epoch, if the log took the
+        /// request only later. The broker says so by its own record, which nobody signs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_ms: Option<u64>,
     },
     /// Work on a revocation ended without a probe showing the credential dead (§8.3). It is not
     /// proof, and changes no state: containment stays incomplete.
@@ -398,6 +402,10 @@ pub enum EventBody {
         /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_ms: Option<u64>,
+        /// When it was first asked for, in milliseconds since the Unix epoch, if the log took the
+        /// request only later. The broker says so by its own record, which nobody signs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_ms: Option<u64>,
         /// What was and was not established, for a person.
         detail: String,
     },

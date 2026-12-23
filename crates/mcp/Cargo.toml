@@ -11,7 +11,7 @@ publish.workspace = true
 sanitaire-broker = { workspace = true }
 sanitaire-guard = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 zeroize = "1.8.1"
 
 [target.'cfg(unix)'.dependencies]
