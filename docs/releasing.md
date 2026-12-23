@@ -33,8 +33,8 @@ In the repository's **Settings** on GitHub:
 3. **Wait until all of CI has passed on `main`, Macs included.** Pull requests run only the Rust
    tests on a Mac. The Python and TypeScript tests run on one only here. Allow an hour or more, and
    merge nothing else until the tag is pushed: a newer push to `main` ends this run. GitHub often
-   has no Mac free. From 19 to 22 December 2026 it gave up on 61 of 129 Mac jobs, after 15 to 67
-   minutes. Then use **Re-run failed jobs**.
+   has no Mac free. From 19 to 22 December 2026 it gave up on nearly half of the Mac jobs, after 15
+   to 67 minutes. Then use **Re-run failed jobs**.
 4. **Push the tag:** `git switch main && git pull && just release-tag`. It asks you once, then signs
    and pushes `v0.1.0`. It refuses a commit that has not passed step 3, and a number that was tried
    before.
