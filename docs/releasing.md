@@ -22,6 +22,9 @@ In the repository's **Settings** on GitHub:
 3. **Protect `main`.** **New branch ruleset**, active, for the default branch, with **Restrict
    deletions** and **Block force pushes**. Require the status check `CI OK` too if you merge with
    GitHub's button. It would refuse a merge made on your computer, which CI has not seen yet.
+4. **Hear about known holes in libraries.** Advanced Security → enable **Dependabot alerts** and
+   **Dependabot security updates**. Without them, Dependabot only looks for new versions once a
+   month.
 
 ## For each release
 
