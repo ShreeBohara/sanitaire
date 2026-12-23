@@ -194,9 +194,10 @@ Never committed; ask the owner before any new download or paid API call.
     waited for, and an answer the launcher cannot parse still answers its call.
   - Then smaller fixes: `broker revoke`, and a launcher that leaves, also revoke a credential whose
     session's log cannot take the request. The broker's own record has it then, and there is no
-    receipt.
-  - Left as it is: a clean session's hooks and the launcher give up on a credential server that needs
-    more than about half a second per answer. `broker verify` waits longer.
+    receipt. A clean session's hooks spend the whole budget on what a fence or a person asked for.
+  - Left as it is: with a credential server that needs more than about half a second per answer, the
+    launcher gives up, and so do hooks on a replaced credential or on what another session left open.
+    `broker verify` waits longer.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.

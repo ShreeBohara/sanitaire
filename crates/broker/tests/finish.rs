@@ -1032,11 +1032,19 @@ fn cost_with_200_old_sessions() {
     time("200 old sessions, holding a credential itself", LATER);
 }
 
-/// What a clean session no longer uses can wait; what an exposed one held cannot, neither in the call
-/// that exposes it nor later.
+/// What the launcher replaced can wait while the session is clean. What a fence or a person asked for
+/// cannot, not even once the session is clean again.
 #[test]
-fn a_clean_session_spends_a_second_at_most_on_its_own_old_credential() {
-    for case in ["clean", "exposing", "exposed"] {
+fn a_clean_session_spends_a_second_at_most_on_what_was_only_replaced() {
+    const REPLACED: &str = "sanitaire-broker (replaced)";
+    for (case, whole) in [
+        ("replaced", false),
+        ("replaced, and a person's is not due", false),
+        ("a person asked", true),
+        ("released", true),
+        ("exposing", true),
+        ("exposed", true),
+    ] {
         within_three_tries(|| {
             let fixture = Fixture::new();
             // More than the four seconds after which one request is given up.
@@ -1047,12 +1055,31 @@ fn a_clean_session_spends_a_second_at_most_on_its_own_old_credential() {
             std::fs::write(&config, longer).unwrap();
             fixture.start(SESSION);
             let id = issue_to(&fixture, SESSION, "shop-push");
-            if case == "clean" {
-                let node = grant(&fixture, &id)["node"].as_str().unwrap().to_owned();
-                let asked = "sanitaire-broker (replaced)";
-                ops::revoke_credentials(&fixture.env, SESSION, &[node], asked).unwrap();
-            } else if case == "exposed" {
-                fixture.read_web_with(SESSION, &NoRevoker);
+            let ask = |id: &str, who: &str| {
+                let node = grant(&fixture, id)["node"].as_str().unwrap().to_owned();
+                ops::revoke_credentials(&fixture.env, SESSION, &[node], who).unwrap();
+            };
+            match case {
+                "replaced" => ask(&id, REPLACED),
+                "a person asked" => ask(&id, "sanitaire-broker"),
+                "exposed" => {
+                    fixture.read_web_with(SESSION, &NoRevoker);
+                }
+                "released" => {
+                    fixture.read_web_with(SESSION, &NoRevoker);
+                    ops::release(&fixture.env, SESSION).unwrap();
+                }
+                "exposing" => {}
+                _ => {
+                    let other = issue_to(&fixture, SESSION, "shop-push");
+                    ask(&id, REPLACED);
+                    ask(&other, "sanitaire-broker");
+                    let later = now_ms() + 50_000;
+                    change(&fixture, &other, |grant| {
+                        grant["revocation"] =
+                            json!({ "requested_ms": 1, "order": 1, "tries": 9, "retry_ms": later });
+                    });
+                }
             }
             github_goes_silent(&fixture);
             let started = Instant::now();
@@ -1063,8 +1090,7 @@ fn a_clean_session_spends_a_second_at_most_on_its_own_old_credential() {
             }
             let took = started.elapsed();
             assert!(took > Duration::from_millis(800), "{case}: {took:?}");
-            let full = took > Duration::from_millis(3500);
-            if full == (case != "clean") {
+            if (took > Duration::from_millis(3500)) == whole {
                 Ok(())
             } else {
                 Err(format!("{case}: {took:?}"))

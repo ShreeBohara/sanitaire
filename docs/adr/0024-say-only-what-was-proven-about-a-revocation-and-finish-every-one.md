@@ -129,11 +129,13 @@ against that rule, we found places where it does not hold:
   request may take no longer than what is left of the budget. When that second runs out, all of it
   waits, however many sessions it is for. Against a backend that never answers, 50 hook calls of two
   sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
-- **A clean session waits a second too.** What it has open is mostly a credential it no longer uses, and
-  a silent server would otherwise hold up its hooks for the whole budget. The call that exposes a
-  session, and every call while it is exposed, keep the whole budget. The price: a proof takes
-  two answers, so a server that needs more than about half a second for each is only waited for by
-  `broker verify`. The launcher does not get that far as it leaves: Claude Code gives it half a second.
+- **A clean session waits a second for what the launcher replaced.** It no longer uses that credential,
+  and a silent server would otherwise hold up its hooks for the whole budget. What a fence or a person
+  asked for gets the whole budget, also after a release, when a try at it is due. So does every call
+  while the session is exposed. The price: a proof takes two answers, so a replaced credential at a
+  server that needs more than about half a second for each is only waited for by `broker verify`, and
+  so is what other sessions left open. The launcher does not get that far as it leaves: Claude Code
+  gives it half a second.
 - **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
   broker's own record says what became of its credentials. If the file comes back, the log gets it.
 - **Whoever asks for a revocation gets it, even if the log cannot take the request.** The broker then

@@ -237,16 +237,18 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 ### Who finishes what is left open
 
 Nothing runs in the background. What a call could not finish within its budget is retried by:
-- **any later hook call of any session on the machine.** A session's own work comes first. While it
-  is clean, a call spends at most about a second on it: what is open then is mostly a credential the
-  launcher replaced. If it has none, a call spends as long on what other sessions left open, and says
-  how it came out. A session whose files another process is using right now is left for a later call. This is
-  how a session that has ended still gets its credentials revoked;
+- **any later hook call of any session on the machine.** A session's own work comes first, with
+  the whole budget. Only if the session is clean, and nothing is due but credentials the launcher
+  replaced, does a call spend at most about a second on it. If it has none, a call spends as long on
+  what other sessions left open, and says how it came out. A session whose files another process is
+  using right now is left for a later call. This is how a session that has ended still gets its
+  credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
 If neither runs, nobody retries, and the credential works until it expires. One proof takes two
 answers, to the revocation and to the probe. So a server that needs more than about half a second for
-each is only waited for by an exposed session's hooks and by `broker verify`. The launcher does not
+each is only waited for by `broker verify`, and by the session's own hooks if a fence or a person asked
+for the revocation. The launcher does not
 get that far either: Claude Code gives it half a second as it leaves.
 
 If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.

@@ -1098,6 +1098,45 @@ impl Broker {
         ((!notices.is_empty()).then(|| notices.join(" ")), unreadable)
     }
 
+    /// Whether a try is due at a revocation of `ledger` that somebody asked for: all but those of
+    /// credentials that the launcher replaced.
+    ///
+    /// # Errors
+    /// Fails if the log cannot be read.
+    fn asked_and_due(&self, ledger: &dyn Ledger) -> Result<bool, String> {
+        let entries = ledger.entries()?;
+        let replaced: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|entry| match &entry.event.body {
+                EventBody::RevocationRequested {
+                    credential,
+                    backend,
+                    ..
+                } if backend == REPLACED => Some(credential.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        let open: BTreeSet<String> = receipt::revocations(&entries)
+            .into_iter()
+            .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
+            .map(|revoked| revoked.credential)
+            .collect();
+        let now = now_ms();
+        Ok(self
+            .store
+            .session_grants(ledger.id())
+            .0
+            .iter()
+            .any(|grant| match &grant.revocation {
+                None => open.contains(&grant.node) && !replaced.contains(grant.node.as_str()),
+                Some(revocation) => {
+                    revocation.asked_by.as_deref() != Some(REPLACED)
+                        && !replaced.contains(grant.node.as_str())
+                        && grant.next_due(now).is_some_and(|due| due <= now)
+                }
+            }))
+    }
+
     /// Runs what is due, or everything still open if `now`.
     fn cascade_locked(
         &self,
@@ -2162,10 +2201,16 @@ fn work(env: &Env, store: &Store, session: &str) -> (Option<String>, Unreadable)
                 Ok(Some(lock)) if own => {
                     let mut budget = Duration::from_millis(broker.config.budget_ms());
                     let mut ledger = GuardSession::new(env, session);
-                    // A clean session has work to go on with, and what it no longer uses can wait.
+                    // A clean session has work to go on with, and what the launcher replaced can
+                    // wait. What a fence or a person asked for cannot.
                     if matches!(ops::fenced(env, session), Ok(None)) {
-                        budget = budget.min(OTHERS_BUDGET);
-                        ledger = ledger.until(Instant::now() + budget);
+                        let short = budget.min(OTHERS_BUDGET);
+                        let limited = ledger.clone().until(Instant::now() + short);
+                        // If its log cannot be read just now, there is little to do.
+                        if !broker.asked_and_due(&limited).unwrap_or(false) {
+                            budget = short;
+                            ledger = limited;
+                        }
                     }
                     let report = broker.cascade_locked(&lock, &ledger, budget, false);
                     let unreadable = Unreadable {
