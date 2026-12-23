@@ -241,6 +241,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn values_are_put_in_as_far_as_there_is_a_limit() {
+        let settings =
+            (0..100).map(|index| format!("\"a{index}\": \"${{config:a{}}}\"", index + 1));
+        let settings = settings.collect::<Vec<_>>().join(",");
+        let long = "x".repeat(1000);
+        let own = Json::parse(&format!("{{{settings}, \"b\": \"{long}\"}}")).unwrap();
+        let repo = Repo::default();
+        let mut variables = Variables::new(Some(&own), None, &repo);
+        assert_eq!(
+            variables.text("${config:a0}", &mut Vec::new()),
+            "${config:a16}"
+        );
+        assert_eq!(variables.unknown.as_deref(), Some("a16"));
+        assert_eq!(variables.text("${config:b}", &mut Vec::new()), long);
+        // There is work left to find the value, but not to use it.
+        repo.spend(1024 * 1024 * 1024 - 30_000);
+        assert_eq!(
+            variables.text("${config:b}", &mut Vec::new()),
+            "${config:b}"
+        );
+    }
+
+    #[test]
     fn a_name_without_an_end_is_not_searched_to_the_end_of_the_text() {
         let repo = Repo::default();
         let own = Json::parse("{\"a\": \"b\"}").unwrap();

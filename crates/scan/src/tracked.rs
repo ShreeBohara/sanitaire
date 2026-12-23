@@ -65,3 +65,22 @@ fn list(root: &Path) -> Option<BTreeSet<String>> {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_found_by_its_directory_and_in_any_case() {
+        let listed = ["dist/index.js", "lib"].map(ToOwned::to_owned);
+        let tracked = Tracked {
+            paths: OnceCell::from(Some(BTreeSet::from(listed))),
+        };
+        let contains = |path| tracked.contains(Path::new(""), path);
+        assert!(contains("Dist/Index.js"));
+        // Git lists nothing in a submodule.
+        assert!(contains("lib/dist/index.js"));
+        assert!(!contains("dist/other.js"));
+        assert!(!contains("library/index.js"));
+    }
+}

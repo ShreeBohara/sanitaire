@@ -688,8 +688,7 @@ impl<'a> Search<'a> {
                 self.runs(args.iter().any(remote).then_some(DOWNLOADED));
             }
             name if READERS.contains(&name) => {
-                let named = args.iter().filter(|word| !word.starts_with('-'));
-                files.extend(named.chain(&command.stdin_file).cloned());
+                files.extend(args.iter().chain(&command.stdin_file).cloned());
             }
             name if is_shell(name) || is_interpreter(name) => {
                 let told = told(name, args);
@@ -729,9 +728,10 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// Notes that the files `names` hold what was downloaded or decoded.
+    /// Notes that the files `names` hold what was downloaded, decoded or printed by a helper.
+    /// Otherwise, a secret in a file is mostly a setting.
     fn keep<'n>(&mut self, sign: Option<&'static str>, names: impl Iterator<Item = &'n str>) {
-        let Some(sign) = sign.filter(|sign| *sign != HIDDEN) else {
+        let Some(sign) = sign.filter(|sign| *sign != HIDDEN || self.place.is_helper) else {
             return;
         };
         let names = names.map(base);
