@@ -901,13 +901,18 @@ impl<'a> Tracer<'a> {
             return false;
         }
         let program = agents::program_name(first);
-        // What these run is followed. Code among the arguments may do anything: `perl -pi -e`.
-        let code = |word: &String| {
-            word.starts_with('-') && word.len() > 1 && !["-m", "-u"].contains(&word.as_str())
-        };
+        // What these run is followed, if it is here. Code that an interpreter reads from its input
+        // is part of the script.
         let interpreter = INTERPRETERS.contains(&program) || program.starts_with("python");
+        let (program, args) = match args {
+            [flag, module, args @ ..] if interpreter && flag == "-m" => (module.as_str(), args),
+            _ => (program, args),
+        };
         let followed = SHELLS.contains(&program)
-            || (interpreter && !args.first().is_some_and(code))
+            || (interpreter
+                && args
+                    .first()
+                    .is_none_or(|file| file == "-" || self.find(file).is_ok()))
             || ["make", "gmake", "just", "source", "."].contains(&program)
             || agents::started_by(&words).is_some()
             || (first.contains('/') && self.find(first).is_ok());

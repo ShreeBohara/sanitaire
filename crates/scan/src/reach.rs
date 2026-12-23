@@ -56,7 +56,7 @@ static DENIED: LazyLock<Regex> = LazyLock::new(|| {
 #[allow(clippy::expect_used)]
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)\$\{\{[^}]*(?:\bsecrets\b|\bgithub\.token\b",
+        r"(?i)\$\{\{(?:[^}]|\}[^}])*?(?:\bsecrets\b|\bgithub\.token\b",
         r"|\bsteps\.[\w-]+\.outputs\.[\w-]*(?:token|password|secret|credential|key))",
     ))
     .expect("valid pattern")
@@ -68,7 +68,7 @@ pub fn is_secret(text: &str) -> bool {
     SECRET.is_match(text)
 }
 
-/// Programs that print what they are given, or only look at it. It reaches a file through a
+/// Programs that print what they are given or pass it on, or only look at it. It reaches a file through a
 /// redirection or the next command.
 const PRINTS: &[&str] = &[
     "echo",
@@ -122,6 +122,16 @@ const PRINTS: &[&str] = &[
     "realpath",
     "eval",
     "envsubst",
+    // These send it, and may print it too: `helm template`, `docker run`.
+    "uv",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "ssh",
+    "sshpass",
+    "psql",
+    "mysql",
 ];
 
 /// Programs that print what they are given unless a flag has them change a file in place.
@@ -142,19 +152,14 @@ const SENDS_TO_SERVICE: &[&str] = &[
     "bun",
     "cargo",
     "twine",
-    "uv",
     "poetry",
     "gem",
     "mvn",
     "gradle",
     "gradlew",
-    "docker",
-    "podman",
     "buildah",
     "skopeo",
     "cosign",
-    "kubectl",
-    "helm",
     "aws",
     "gcloud",
     "az",
@@ -169,10 +174,6 @@ const SENDS_TO_SERVICE: &[&str] = &[
     "supabase",
     "codecov",
     "sentry-cli",
-    "ssh",
-    "sshpass",
-    "psql",
-    "mysql",
     "redis-cli",
     "nc",
     "mail",
@@ -216,7 +217,8 @@ pub fn fate(program: &str, args: &[String], outputs: &[String]) -> Fate {
 
 /// Whether output to `file` stays on the runner, where other steps can read it.
 fn is_kept_file(file: &str) -> bool {
-    !file.starts_with("/dev/")
+    !["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"].contains(&file)
+        && !file.starts_with("/dev/fd/")
         // `>&2` and `>&-` name a stream.
         && !file.chars().all(|c| c.is_ascii_digit() || c == '-')
         && !file.contains("GITHUB_OUTPUT")

@@ -1527,6 +1527,10 @@ fn a_secret_counts_as_left_whatever_command_puts_it_in_a_file() {
         "copy=$PASS\nprintf %s \"$copy\" > pass",
         "printf '%s' \"$PASS\" \\\n  > pass",
         "bash -c \"sed -i s/@pass@/$PASS/ settings.xml\"",
+        "sed -i \"s/@pass@/${{ format('{0}', secrets.REGISTRY) }}/\" settings.xml",
+        "helm template app --set \"pass=$PASS\" \\\n  > app.yaml",
+        "printf %s \"$PASS\" > /dev/shm/pass",
+        "python3 -m keyring set registry \"$PASS\"",
     ] {
         let report = scan_step("left-by-command", script);
         assert_eq!(
