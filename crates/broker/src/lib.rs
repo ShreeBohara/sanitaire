@@ -1837,12 +1837,20 @@ fn issued_elsewhere(grant: &Grant, backend: &dyn Backend) -> Option<String> {
         Some(server) => grant.issued_by(server),
         None => !grant.revocable,
     };
+    // Not which namespace: somebody may have pasted a token there.
+    let address = |issuer: &str| issuer.split(' ').next().unwrap_or_default().to_owned();
     (!same).then(|| {
+        let from = grant.issuer.as_deref().map(address);
+        let now = server.as_deref().map(address);
+        let elsewhere = if from == now {
+            "another namespace there"
+        } else {
+            now.as_deref().unwrap_or("no server")
+        };
         format!(
-            "{}: issued by {}, but backend {name} in {CONFIG_FILE} now names {}, which can neither revoke it nor show that it is dead. Point {name} back, or revoke it by hand where it was issued",
+            "{}: issued by {}, but backend {name} in {CONFIG_FILE} now names {elsewhere}, which can neither revoke it nor show that it is dead. Point {name} back, or revoke it by hand where it was issued",
             grant.id,
-            grant.issuer.as_deref().unwrap_or("another server"),
-            server.as_deref().unwrap_or("no server"),
+            from.as_deref().unwrap_or("another server"),
             name = grant.backend
         )
     })

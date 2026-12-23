@@ -235,8 +235,7 @@ impl Backend for GitHubApp {
                 let body = response.json();
                 let granted = permissions(&body["permissions"]);
                 Ok(format!(
-                    "App {} can act for installation {} ({}); it may grant {}",
-                    self.app_id,
+                    "the App can act for installation {} ({}); it may grant {}",
                     self.installation_id,
                     body["account"]["login"]
                         .as_str()
@@ -253,8 +252,8 @@ impl Backend for GitHubApp {
                 response.summary()
             )),
             404 => Err(format!(
-                "installation {} was not found for App {}",
-                self.installation_id, self.app_id
+                "installation {} was not found for this App: check installation_id and app_id",
+                self.installation_id
             )),
             _ => Err(format!("GitHub answered {}", response.summary())),
         }

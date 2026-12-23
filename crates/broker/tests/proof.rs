@@ -1046,6 +1046,29 @@ fn an_unknown_accessor_of_another_namespace_does_not_end_a_revocation() {
     );
 }
 
+/// It says that the namespace is another one, but not which: somebody may have pasted a token there.
+#[test]
+fn the_error_about_another_namespace_shows_neither() {
+    let fixture = Fixture::new();
+    let kind = "kind = \"openbao\"";
+    let (one, two) = (
+        format!("{kind}\nnamespace = \"pasted-1\""),
+        format!("{kind}\nnamespace = \"pasted-2\""),
+    );
+    repoint(&fixture, kind, &one);
+    fixture.bao.state.lock().unwrap().namespace = Some("pasted-1".to_owned());
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    repoint(&fixture, &one, &two);
+    let reports = broker(&fixture)
+        .revoke(&[id], Duration::from_secs(3))
+        .unwrap();
+    let said = format!("{reports:?}");
+    assert!(said.contains("another namespace"), "{said}");
+    assert!(!said.contains("pasted"), "{said}");
+    assert_eq!(fixture.bao.live_tokens(), 1);
+}
+
 // ----- Whatever an issuer says about its credential, it is recorded ----------------------------
 
 #[test]

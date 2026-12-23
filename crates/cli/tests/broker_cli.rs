@@ -293,7 +293,7 @@ fn doctor_checks_each_backend_and_agents_cannot_issue() {
     assert!(doctor.status.success(), "{output}");
     assert!(output.contains("ok    bao: broker token works"), "{output}");
     assert!(
-        output.contains("ok    github: App 123456 can act for installation 7 (acme)"),
+        output.contains("ok    github: the App can act for installation 7 (acme)"),
         "{output}"
     );
     assert!(output.contains("ok    dev: development only"), "{output}");
@@ -315,6 +315,24 @@ fn doctor_checks_each_backend_and_agents_cannot_issue() {
 }
 
 /// Runs `sanitaire` with `args`, and returns whether it exited 0 and what it printed.
+/// Somebody may have pasted a token there.
+#[test]
+fn doctor_does_not_show_the_app_id() {
+    let fixture = Fixture::new();
+    let path = fixture.env.state.join("broker.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let pasted = config.replace("app_id = \"123456\"", "app_id = \"pasted\"");
+    assert_ne!(pasted, config);
+    std::fs::write(&path, pasted).unwrap();
+    for status in [200, 401, 404, 500] {
+        fixture.github.state.lock().unwrap().intercepted = Some((status, json!({})));
+        let (success, output) = run(&fixture, &["broker", "doctor"]);
+        assert_eq!(success, status == 200, "{output}");
+        assert!(output.contains("  github: "), "{output}");
+        assert!(!output.contains("pasted"), "{output}");
+    }
+}
+
 /// It prints what each server answers, whether that is good or bad.
 #[test]
 fn doctor_escapes_what_a_server_says() {
