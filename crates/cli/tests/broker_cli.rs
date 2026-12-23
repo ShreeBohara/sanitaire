@@ -336,7 +336,9 @@ fn issue(fixture: &Fixture, credential: &str) -> std::path::PathBuf {
     fixture
         .env
         .state
-        .join(format!("broker/grants/{}.json", issued.grant.id))
+        .join("broker")
+        .join("grants")
+        .join(format!("{}.json", issued.grant.id))
 }
 
 const FOR_SESSION: &[&str] = &["broker", "verify", "--session", SESSION, "--budget", "1"];

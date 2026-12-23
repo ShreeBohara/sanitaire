@@ -79,6 +79,15 @@ fn queue(fixture: &Fixture, session: &str) -> PathBuf {
         .expect("a queue")
 }
 
+/// What the user reads of a hook's answer. JSON doubles the backslashes of a Windows path.
+fn message(stdout: &str) -> String {
+    let answer: Value = serde_json::from_str(stdout).unwrap_or_default();
+    answer["systemMessage"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Any hook call that reads nothing.
 fn call(fixture: &Fixture, session: &str) -> String {
     fixture
@@ -391,12 +400,7 @@ fn a_damaged_note_of_pending_work_is_named_and_the_work_done() {
     fixture.start(LATER);
     let note = fixture.env.state.join("broker").join("pending");
     let note = note.join(SESSION);
-    // JSON doubles the backslashes of a Windows path, so compare what the user reads.
-    let names_it = |said: &str| {
-        let said: serde_json::Value = serde_json::from_str(said).unwrap_or_default();
-        let message = said["systemMessage"].as_str().unwrap_or_default();
-        message.contains(note.to_str().unwrap())
-    };
+    let names_it = |said: &str| message(said).contains(note.to_str().unwrap());
     std::fs::write(&note, "{").unwrap();
     let said = call(&fixture, LATER);
     assert!(names_it(&said), "{said}");
@@ -451,10 +455,11 @@ fn a_list_of_sessions_that_cannot_be_read_is_named() {
         std::fs::write(&path, "").unwrap();
         let path = path.to_str().unwrap();
         let reports = broker.cascade_all(Duration::from_secs(1));
-        assert!(format!("{reports:?}").contains(path), "{reports:?}");
+        let mut errors = reports.iter().flat_map(|report| &report.errors);
+        assert!(errors.any(|error| error.contains(path)), "{reports:?}");
         let start = json!({ "source": "startup" });
         let said = fixture.hook(SESSION, "SessionStart", &start).stdout;
-        assert!(said.contains(path), "{list}: {said}");
+        assert!(message(&said).contains(path), "{list}: {said}");
     }
 }
 
