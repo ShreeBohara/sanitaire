@@ -31,6 +31,9 @@ framework (cpex), a compile check of the fuzz targets, and the tests on Linux, m
   Every new event variant needs a fixture; the tests enforce this.
 - **Semantics before code.** Behavior changes to labels, the gate, containment or revocation start as
   a change to the semantics, the TLA+ model (with a witness for any new invariant), or an ADR.
+- **No test gets a time limit under a second.** That includes the time a test gives our code to
+  finish something. GitHub's Intel Macs, where pull requests are tested, sometimes stand still for up
+  to 0.4 seconds, and a test with less time then fails by chance.
 - **Commits and pull request titles** follow
   [Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`, `docs:`…). Release
   notes list the pull requests by title.
