@@ -2108,6 +2108,66 @@ fn a_request_that_never_got_further_than_the_broker_is_carried_out() {
     }
 }
 
+/// Whoever asks is killed between two notes. Hooks of a session that has already looked for what
+/// others left open look again only if a note of pending work says so.
+#[cfg(unix)]
+#[test]
+fn a_request_cut_off_between_its_notes_is_found_by_every_session() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.start(LATER);
+    let parent = issue_to(&fixture, SESSION, "shop-push");
+    let child = derive_from(&fixture, &parent);
+    call(&fixture, LATER);
+    // Writing to a pipe waits for a reader, so the second note never gets written.
+    let asked = fixture.env.state.join("broker/asked");
+    std::fs::create_dir_all(&asked).unwrap();
+    let pipe = asked.join(format!("{child}.tmp-{}", std::process::id()));
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| broker(&fixture).note_request(SESSION, &[&parent], "x"));
+        let begun = Instant::now();
+        while !noted(&fixture, &parent) && begun.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        call_until(&fixture, LATER, || verified(&fixture, &parent));
+        let found = verified(&fixture, &parent) && verified(&fixture, &child);
+        let waited = !asking.is_finished();
+        // Let it end, without a note.
+        let aside = asked.with_file_name("aside");
+        std::fs::rename(&pipe, &aside).unwrap();
+        drop(std::fs::read(&aside));
+        let _ = asking.join().unwrap();
+        assert!(waited, "it was not cut off");
+        assert!(found, "no hook found it");
+    });
+}
+
+/// Another process may hold the session's lock for long. Each look at the log would wait for it.
+#[test]
+fn a_person_waits_no_longer_than_needed_for_a_session_that_is_in_use() {
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        let _held = fixture.env.store().lock(SESSION).unwrap();
+        let begun = Instant::now();
+        let asked = std::slice::from_ref(&id);
+        let reports = broker(&fixture).revoke(asked, Duration::from_secs(10));
+        assert!(verified(&fixture, &id), "{reports:?}");
+        let said = reports.unwrap()[0].errors.join("\n");
+        assert!(said.contains("only the broker's record has it"), "{said}");
+        // Five seconds to ask, and five to read the log once.
+        let took = begun.elapsed();
+        if took < Duration::from_secs(13) {
+            Ok(())
+        } else {
+            Err(format!("{took:?}"))
+        }
+    });
+}
+
 /// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
 /// has to get the outcome.
 #[test]

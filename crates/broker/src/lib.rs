@@ -980,10 +980,12 @@ impl Broker {
                     noted.map_err(|record| {
                         format!("{error}; and the broker could not record the request: {record}")
                     })?;
-                    // A log made anew does not know the credential, and never will.
-                    let anew = ledger.entries().is_ok_and(|log| {
-                        !nodes.iter().any(|node| shows_issue(&log, node))
-                    });
+                    // A log made anew does not know the credential, and never will. If another process
+                    // holds the session's lock, a look at the log would wait for it once more.
+                    let anew = !ledger.busy()
+                        && ledger.entries().is_ok_and(|log| {
+                            !nodes.iter().any(|node| shows_issue(&log, node))
+                        });
                     if anew || self.ended(session) {
                         Ok(())
                     } else {
@@ -1043,6 +1045,9 @@ impl Broker {
             at += 1;
         }
         let mut errors = Vec::new();
+        // First, so that other sessions' hooks find the notes even if this process is killed between
+        // them. Again below, as one of those hooks may have looked too early.
+        let _ = self.store.set_pending(session, Some(0));
         for (id, order) in closure.iter().zip(order..) {
             if grants
                 .iter()
