@@ -140,7 +140,7 @@ fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
     cd fuzz && cargo +nightly fuzz run {{target}} -O --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}} -timeout=120
 
-# Lint the GitHub Actions workflows, and test the rule behind CI's one required status
+# Lint the GitHub Actions workflows, and test their scripts: the rule behind CI OK, and the release
 lint-actions:
     actionlint
     zizmor --offline .

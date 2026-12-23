@@ -4,9 +4,8 @@
 #
 #   sh install.sh [--to FOLDER] [--from ADDRESS]
 #
-# This cannot prove who made this script. Check that first, with GitHub's gh:
-#
-#   gh attestation verify install.sh -R ShreeBohara/sanitaire
+# It cannot vouch for itself. Before you run it, check who built it, as this page shows:
+# https://github.com/ShreeBohara/sanitaire/blob/main/docs/install.md
 #
 # In the repository this is a template: .github/scripts/release.py fills in the version and the sums.
 set -eu

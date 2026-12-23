@@ -294,8 +294,10 @@ jobs:
           online-audits: false
           advanced-security: false
           annotations: true
-      - name: Test the rule behind CI OK
-        run: python3 -m unittest discover -s .github/scripts
+      - name: Test the rule behind CI OK, the release script and the installer
+        run: |
+          shellcheck .github/scripts/install.sh
+          python3 -m unittest discover -s .github/scripts
 
   scan:
     name: Scan this repository

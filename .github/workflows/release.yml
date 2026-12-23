@@ -97,7 +97,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # `just release-tag` checks this too, but anyone who can push here can push a tag by hand.
+      # Catches a tag pushed by mistake. It cannot stop an attacker, whose tag would bring its own copy
+      # of this file: the repository's rule on `v*` tags does that (docs/releasing.md).
       - name: Check the tag
         if: startsWith(github.ref, 'refs/tags/')
         env:
