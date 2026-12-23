@@ -64,7 +64,7 @@ jobs:
       - name: Install a nightly toolchain (libFuzzer needs it)
         run: rustup toolchain install nightly --profile minimal
       - name: Install just and cargo-fuzz (checksum-verified)
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: just@${{ env.JUST_VERSION }},cargo-fuzz@${{ env.CARGO_FUZZ_VERSION }}
       # This log is public, and libFuzzer prints any input that breaks a target. So it shows the
@@ -109,7 +109,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Install just (checksum-verified)
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Property tests
