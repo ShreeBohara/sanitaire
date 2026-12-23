@@ -426,20 +426,24 @@ fn a_call_cancelled_while_it_is_held_back_never_runs() {
     let verdicts = VecDeque::from([Verdict::Forward, wait]);
     let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
     client.handshake();
-    let slow = client.request("tools/call", json!({ "name": "slow", "arguments": {} }));
+    let (asking, question) = ask(&mut client, 1);
     let first = client.request("tools/call", json!({ "name": "first", "arguments": {} }));
     let second = client.request("tools/call", json!({ "name": "second", "arguments": {} }));
-    std::thread::sleep(Duration::from_millis(200));
     cancel(&mut client, first);
     cancel(&mut client, second);
+    // Only now can the call end that the first one waits for.
+    answer(&mut client, &question, "accept");
     let last = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
     let seen = client.until(last);
-    assert!(seen.iter().any(|message| message["id"] == slow), "{seen:?}");
+    assert!(
+        seen.iter().any(|message| message["id"] == asking),
+        "{seen:?}"
+    );
     for cancelled in [first, second] {
         assert!(seen.iter().all(|m| m["id"] != cancelled), "{seen:?}");
     }
     let record = record.lock().unwrap();
-    assert_eq!(record.calls, ["slow", "whoami"]);
+    assert_eq!(record.calls, ["ask", "whoami"]);
     assert!(record.cancelled.is_empty(), "no server had them");
     drop(record);
     client.close();
@@ -467,7 +471,6 @@ fn a_call_cancelled_while_the_policy_is_asked_never_runs() {
         let mut client = Client::start(Slow(first), spawner);
         client.handshake();
         let held = client.request("tools/call", json!({ "name": "held", "arguments": {} }));
-        std::thread::sleep(Duration::from_millis(200));
         cancel(&mut client, held);
         let last = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
         let seen = client.until(last);

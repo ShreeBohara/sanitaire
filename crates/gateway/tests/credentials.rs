@@ -11,7 +11,11 @@ mod common;
 #[path = "../../broker/tests/support/mod.rs"]
 mod broker_support;
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use broker_support::{BROKER_TOKEN, MockBao};
 use common::harness::{Harness, MAILER, OPERATOR, OTHER, RESEARCHER};
@@ -253,24 +257,19 @@ async fn a_credential_refused_after_it_was_minted_is_revoked_until_a_probe_shows
     assert!(text.contains("not proven revoked yet"), "{text}");
     assert_eq!(bao.live_tokens(), 1);
 
-    // The gateway looks every 15 s for what is due.
-    for _ in 0..200 {
-        if bao.live_tokens() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(bao.live_tokens(), 0, "the gateway tried again");
-    let mut status = String::new();
-    for _ in 0..50 {
+    // The gateway looks every 15 s for what is due. Should one look only revoke it, a later one
+    // sees it dead.
+    let started = Instant::now();
+    loop {
         let answer = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
-        status = answer.body["credentials"][0]["status"].to_string();
-        if status.contains("verified") {
+        let status = &answer.body["credentials"][0]["status"];
+        if status == "revoked (verified)" {
             break;
         }
+        assert!(started.elapsed() < Duration::from_secs(90), "{status}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(status.contains("revoked (verified)"), "{status}");
+    assert_eq!(bao.live_tokens(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -336,6 +336,20 @@ fn a_grant_the_log_names_although_recording_it_failed_can_still_be_revoked() {
     assert_eq!(receipts(&fixture), 1);
 }
 
+/// Waits until GitHub was asked to revoke a token: whoever asked has read the grants by then, and
+/// holds the broker's lock.
+fn a_token_is_revoked(fixture: &Fixture) {
+    let started = Instant::now();
+    let revoked = || {
+        let state = fixture.github.state.lock().unwrap();
+        state.tokens.values().any(|token| token.revoked)
+    };
+    while !revoked() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Exposes the session while GitHub mints it a credential, and lets the first `failing` tries to
 /// revoke that fail. Returns the refusal and the grant's id.
 fn refused_after_minting(fixture: &Arc<Fixture>, failing: usize) -> (String, String) {
@@ -422,12 +436,13 @@ fn a_credential_another_broker_process_saw_before_it_was_refused_stays_pending()
     let old = issue_to(&fixture, SESSION, "shop-read");
     fixture.github.state.lock().unwrap().lag = 0;
     let working = std::cell::Cell::new(None);
+    let watched = fixture.clone();
     let meanwhile = || {
         let (fixture, old) = (fixture.clone(), old.clone());
         working.set(Some(std::thread::spawn(move || {
             broker(&fixture).revoke(&[old], Duration::from_secs(20))
         })));
-        std::thread::sleep(Duration::from_millis(600));
+        a_token_is_revoked(&watched);
     };
     broker(&fixture)
         .issue_in(
@@ -461,7 +476,7 @@ fn a_credential_refused_while_another_broker_process_works_stays_pending() {
     let long = Duration::from_secs(20);
     let id = std::thread::scope(|scope| {
         let working = scope.spawn(|| broker(&fixture).revoke(std::slice::from_ref(&old), long));
-        std::thread::sleep(Duration::from_millis(300));
+        a_token_is_revoked(&fixture);
         let (refusal, id) = refused_after_minting(&fixture, 0);
         assert!(!working.is_finished());
         assert!(refusal.contains("not proven revoked yet"), "{refusal}");
