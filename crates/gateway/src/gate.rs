@@ -12,10 +12,7 @@ use std::{
 };
 
 use sanitaire_broker::ledger::{self as broker_ledger, Issue, Issuing};
-use sanitaire_guard::{
-    engine::BROKER_CREDENTIALS,
-    ops::{Closing, Probe, RECORDS_APART, SealedLog},
-};
+use sanitaire_guard::ops::{Closing, Probe, RECORDS_APART, SealedLog};
 use sanitaire_kernel::label;
 use sanitaire_schema::{
     Argument, Confidentiality, DelegationFacts, EdgeKind, EventBody, GateAction, GateRequest,
@@ -333,32 +330,6 @@ impl Gate {
     /// Fails once the log could not be written.
     pub fn revoked(&self, node: &NodeId) -> Result<bool, String> {
         Ok(self.lock()?.ledger.kernel()?.revoked().contains(node))
-    }
-
-    /// Credentials the broker issued whose revocation the log requests, in the order requested.
-    ///
-    /// # Errors
-    /// Fails once the log could not be written.
-    pub fn requested_revocations(&self) -> Result<Vec<String>, String> {
-        let inner = self.lock()?;
-        let mut requested: Vec<String> = Vec::new();
-        for entry in inner.ledger.kernel()?.log() {
-            if let EventBody::RevocationRequested { credential, .. } = &entry.event.body
-                && credential.0.starts_with(BROKER_CREDENTIALS)
-                && !requested.contains(&credential.0)
-            {
-                requested.push(credential.0.clone());
-            }
-        }
-        Ok(requested)
-    }
-
-    /// Queues credentials for the broker to revoke, as a change that requests them would.
-    ///
-    /// # Errors
-    /// Fails if the queue cannot be written.
-    pub fn queue_revocations(&self, credentials: &[String]) -> Result<(), String> {
-        self.lock()?.ledger.queue_revocations(credentials)
     }
 
     /// The configuration's servers.

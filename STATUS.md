@@ -4,7 +4,7 @@ The single source of truth for where the project stands and where it is going. W
 work, any agent or any person, starts here, then reads `AGENTS.md` for how to work in this
 repository. Update this file at the end of every working session.
 
-**Last updated:** 2026-12-22, while making revocation receipts say only what was proven (ADR-0024).
+**Last updated:** 2026-12-22, while making the broker finish every revocation and the launcher renew credentials (ADR-0024).
 
 ## What Sanitaire is
 
@@ -162,7 +162,18 @@ Never committed; ask the owner before any new download or paid API call.
     part of it is refused.
   - `broker revoke` and `broker verify` exit by what is recorded.
   - Tested against fakes for GitHub. CI tests OpenBao against a real server.
-  - Next: the second half of this work, on renewing credentials and finishing revocations.
+  - The log decides which revocations are owed. Later hook calls of any session finish what a killed
+    hook or an ended session left. Nothing runs in the background.
+  - The launcher renews credentials before they expire, revokes the ones it replaces, and revokes on
+    `SIGHUP`, `SIGINT` and `SIGTERM`. Renewal was tried in Claude Code 2.1.355, with a stand-in for the
+    model and a fake OpenBao, not with a real issuer.
+  - Left as it is: stopped during a renewal at a slow server, the launcher leaves the credential being
+    issued. It works until it expires, and nothing says so.
+  - Not fixed: a credential rotated by hand and read again after a release raises no second alarm. The
+    guard should give it a new id after each release.
+  - Left as it is: a credential the broker refuses before it is on record gets one try to revoke it.
+    If that fails, the error says to do it by hand, and `broker verify` does not know about it.
+  - Not fixed: the gateway does not revoke a credential it replaces when it renews.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.

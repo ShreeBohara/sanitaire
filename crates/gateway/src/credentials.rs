@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::http::HeaderValue;
@@ -31,6 +31,9 @@ use crate::{config::Config, gate::Gate, server::Upstream};
 
 /// How often the worker retries revocations that are not verified yet.
 const RETRY: Duration = Duration::from_secs(15);
+
+/// How often the worker looks for old secrets to erase while no credential is issued.
+const ERASE: Duration = Duration::from_secs(3600);
 
 /// The most a cached credential is reused before it expires: it is replaced this long before.
 const RENEW_MS: u64 = 60_000;
@@ -60,6 +63,8 @@ pub struct Credentials {
     /// One lock per caller and server, held while its credential is issued.
     issuing: Mutex<IssueLocks>,
     wake: Arc<Notify>,
+    /// Told when a caller is issued a credential.
+    issued: Notify,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -141,6 +146,7 @@ impl Credentials {
             held: Mutex::new(BTreeMap::new()),
             issuing: Mutex::new(BTreeMap::new()),
             wake,
+            issued: Notify::new(),
         })
     }
 
@@ -206,6 +212,7 @@ impl Credentials {
                     upstream.name
                 )
             })?;
+        self.issued.notify_one();
         let value = Zeroizing::new(format!("{}{}", source.prefix, issued.secret.as_str()));
         if HeaderValue::from_str(&value).is_err() {
             // Unusable, so revoked at once rather than left to expire.
@@ -265,7 +272,9 @@ impl Credentials {
     }
 
     /// Carries out the revocations the gateway's fence queues, as soon as they are queued, and
-    /// retries those not verified yet, until `stop` changes.
+    /// retries those not verified yet, until `stop` changes. Also erases the secrets of its
+    /// callers' credentials a day after they expired: nobody else can, as only the gateway knows
+    /// what is queued here.
     pub async fn revocations(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let Some(broker) = self.broker.clone() else {
             if !self
@@ -280,13 +289,27 @@ impl Credentials {
             }
             return;
         };
-        self.reconcile(&broker);
+        // Until a run has read the log, look even if nothing is queued: the log may hold requests
+        // that the gateway stopped before queueing.
+        let mut log_read = false;
+        let mut named = Vec::new();
+        name_unreadable(&broker, &mut named);
+        // The first run erases what is old by then.
+        let mut looked = Instant::now();
+        let mut look = false;
         loop {
-            if broker.has_work(&*self.gate) {
+            let old_secrets = look && self.has_old_secrets(&broker).await;
+            if look {
+                name_unreadable(&broker, &mut named);
+                looked = Instant::now();
+                look = false;
+            }
+            if !log_read || old_secrets || broker.has_work(&*self.gate) {
                 let (broker, gate) = (broker.clone(), self.gate.clone());
                 let budget = Duration::from_millis(broker.config().budget_ms());
                 match tokio::task::spawn_blocking(move || broker.cascade_in(&*gate, budget)).await {
                     Ok(report) => {
+                        log_read |= report.log_read;
                         if let Some(notice) = notice(&report) {
                             eprintln!("{notice}");
                         }
@@ -296,36 +319,18 @@ impl Credentials {
             }
             tokio::select! {
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(RETRY) => {}
+                () = self.issued.notified() => look = true,
+                () = tokio::time::sleep(RETRY) => look |= looked.elapsed() >= ERASE,
                 _ = stop.changed() => break,
             }
         }
     }
 
-    /// Queues revocations the log requests but the queue lost (the gateway stopped between writing
-    /// one and the other), unless the broker has already settled them.
-    fn reconcile(&self, broker: &Broker) {
-        let (Ok(requested), Ok(queued)) = (
-            self.gate.requested_revocations(),
-            self.gate.queued_revocations(),
-        ) else {
-            return;
-        };
-        let missing: Vec<String> = requested
-            .into_iter()
-            .filter(|node| !queued.contains(node))
-            .filter(|node| match broker.store().grant_for_node(node) {
-                Ok(Some(grant)) => !grant
-                    .revocation
-                    .as_ref()
-                    .is_some_and(sanitaire_broker::store::Revocation::settled),
-                Ok(None) => false,
-                Err(_) => true,
-            })
-            .collect();
-        if let Err(error) = self.gate.queue_revocations(&missing) {
-            eprintln!("sanitaire gateway: could not queue revocations: {error}");
-        }
+    async fn has_old_secrets(&self, broker: &Arc<Broker>) -> bool {
+        let (broker, gate) = (broker.clone(), self.gate.clone());
+        tokio::task::spawn_blocking(move || broker.has_old_secrets(&*gate))
+            .await
+            .unwrap_or_default()
     }
 
     /// The credentials the broker issued through the gateway, for operators.
@@ -335,9 +340,8 @@ impl Credentials {
             return Value::Null;
         };
         let now = now_ms();
-        let grants: Vec<Value> = broker
-            .store()
-            .session_grants(self.gate.id())
+        let (grants, unreadable) = broker.store().session_grants(self.gate.id());
+        let grants: Vec<Value> = grants
             .iter()
             .map(|grant| {
                 json!({
@@ -349,8 +353,26 @@ impl Credentials {
                     "zombie_ms": grant.zombie_ms(),
                 })
             })
+            .chain(
+                unreadable
+                    .iter()
+                    .map(|file| json!({ "cannot_be_read": file })),
+            )
             .collect();
         Value::Array(grants)
+    }
+}
+
+/// Says which grants' files cannot be read, each once. They may be of any session on the machine.
+fn name_unreadable(broker: &Broker, named: &mut Vec<String>) {
+    for file in broker.store().read_grants().1 {
+        if !named.contains(&file) {
+            eprintln!(
+                "sanitaire gateway: cannot read {file}. {}.",
+                sanitaire_broker::UNREADABLE_HELP
+            );
+            named.push(file);
+        }
     }
 }
 

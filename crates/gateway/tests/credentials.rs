@@ -11,7 +11,11 @@ mod common;
 #[path = "../../broker/tests/support/mod.rs"]
 mod broker_support;
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use broker_support::{BROKER_TOKEN, MockBao};
 use common::harness::{Harness, MAILER, OPERATOR, OTHER, RESEARCHER};
@@ -227,6 +231,45 @@ async fn each_caller_gets_its_own_credential_and_loses_it_when_exposed() {
         .map(|revoked| revoked.credential.as_str())
         .collect();
     assert_eq!(revoked_nodes.len(), 1, "{revoked_nodes:?}");
+}
+
+/// The gate then refuses the credential, and one try to revoke it is not enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_refused_after_it_was_minted_is_revoked_until_a_probe_shows_it_dead() {
+    let (gateway, bao) = start(&[]).await;
+    let (minting, is_minting) = tokio::sync::oneshot::channel();
+    let (exposed, is_exposed) = std::sync::mpsc::channel();
+    *bao.at_mint.lock().unwrap() = Some(Box::new(move || {
+        minting.send(()).unwrap();
+        is_exposed.recv().unwrap();
+    }));
+    bao.state.lock().unwrap().fail_revokes = 1;
+    let (refused, ()) = tokio::join!(
+        gateway.tool("vault", MAILER, "read_note", json!({})),
+        async {
+            is_minting.await.unwrap();
+            gateway.tool("web", MAILER, "fetch_page", json!({})).await;
+            exposed.send(()).unwrap();
+        }
+    );
+    assert!(refused.is_tool_error(), "{:?}", refused.body);
+    let text = refused.tool_text();
+    assert!(text.contains("not proven revoked yet"), "{text}");
+    assert_eq!(bao.live_tokens(), 1);
+
+    // The gateway looks every 15 s for what is due. Should one look only revoke it, a later one
+    // sees it dead.
+    let started = Instant::now();
+    loop {
+        let answer = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
+        let status = &answer.body["credentials"][0]["status"];
+        if status == "revoked (verified)" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(90), "{status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(bao.live_tokens(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -492,6 +535,41 @@ async fn a_caller_trades_a_delegation_token_for_its_own_credential() {
         again.body
     );
     assert_eq!(bao.live_tokens(), 0);
+}
+
+/// Only the gateway can erase them, and it may run for months with nothing to revoke. Seals stand in
+/// for a GitHub App's: OpenBao needs none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_gateway_erases_the_secrets_of_credentials_that_expired_a_day_ago() {
+    let (gateway, _bao) = start(&[]).await;
+    let home = gateway.home.path().to_path_buf();
+    let grants = |holder: &str| {
+        std::fs::read_dir(home.join("broker/grants"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| {
+                let grant = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                Some((path, grant))
+            })
+            .find(|(_, grant): &(_, Value)| grant["holder"] == holder)
+            .unwrap()
+    };
+    let now = sanitaire_guard::engine::now_ms();
+    for (caller, hours_ago) in [(MAILER, 25), (OTHER, 23)] {
+        gateway.tool("vault", caller, "read_note", json!({})).await;
+        let (path, mut grant) = grants(caller);
+        grant["sealed"] = json!("AAAA");
+        grant["expires_ms"] = json!(now - hours_ago * 3_600_000);
+        std::fs::write(path, grant.to_string()).unwrap();
+    }
+    gateway
+        .tool("vault", RESEARCHER, "read_note", json!({}))
+        .await;
+    eventually("the older secret is erased", || {
+        grants(MAILER).1.get("sealed").is_none()
+    })
+    .await;
+    assert_eq!(grants(OTHER).1["sealed"], "AAAA", "not a day old yet");
 }
 
 #[tokio::test(flavor = "multi_thread")]

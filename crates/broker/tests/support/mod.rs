@@ -71,9 +71,9 @@ impl Server {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                if let Some(request) = serve(stream, &*handler) {
-                    requests.lock().unwrap().push(request);
-                }
+                // Each on its own, so that one slow answer holds up no other.
+                let (handler, requests) = (handler.clone(), requests.clone());
+                std::thread::spawn(move || serve(stream, &*handler, &requests));
             }
         });
         Self {
@@ -106,7 +106,7 @@ impl Drop for Server {
     }
 }
 
-fn serve(stream: TcpStream, handler: &Handler) -> Option<Request> {
+fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) -> Option<()> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -137,6 +137,7 @@ fn serve(stream: TcpStream, handler: &Handler) -> Option<Request> {
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     let (status, value) = handler(&request);
+    log.lock().unwrap().push(request);
     let text = if status == 204 {
         String::new()
     } else {
@@ -148,8 +149,7 @@ fn serve(stream: TcpStream, handler: &Handler) -> Option<Request> {
         "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
-    let _ = stream.flush();
-    Some(request)
+    stream.flush().ok()
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -210,7 +210,7 @@ pub struct GitHubState {
     pub ignore_revoke: bool,
     /// Grant `administration = write` on top of what was asked.
     pub grant_extra: bool,
-    /// Answer every probe with this status, whatever the token.
+    /// Answer every probe with this status and words that are not GitHub's own for a dead token.
     pub probe_status: Option<u16>,
     /// Answer every request with this, as a proxy in front of GitHub does.
     pub intercepted: Option<(u16, Value)>,
@@ -218,11 +218,18 @@ pub struct GitHubState {
     pub hide_installation: bool,
     /// JWTs that failed verification.
     pub bad_jwts: usize,
+    /// Answer this many revocations with `503`.
+    pub fail_revokes: usize,
 }
+
+/// Something that happens once.
+pub type Once = Box<dyn FnOnce() + Send>;
 
 pub struct MockGitHub {
     pub server: Server,
     pub state: Arc<Mutex<GitHubState>>,
+    /// What happens while GitHub mints the next token.
+    pub at_mint: Arc<Mutex<Option<Once>>>,
 }
 
 impl MockGitHub {
@@ -230,13 +237,26 @@ impl MockGitHub {
         let public = jwt::AppKey::from_pem(TEST_KEY).unwrap().public_der();
         let state = Arc::new(Mutex::new(GitHubState::default()));
         let shared = state.clone();
+        let at_mint: Arc<Mutex<Option<Once>>> = Arc::default();
+        let minting = at_mint.clone();
         let handler: Arc<Handler> = Arc::new(move |request: &Request| {
+            if request.path.ends_with("/access_tokens") {
+                let happens = minting.lock().unwrap().take();
+                if let Some(happens) = happens {
+                    happens();
+                }
+            }
             let mut state = shared.lock().unwrap();
+            if request.method == "DELETE" && state.fail_revokes > 0 {
+                state.fail_revokes -= 1;
+                return (503, json!({ "message": "unavailable" }));
+            }
             github(&mut state, &public, request)
         });
         Self {
             server: Server::start(handler),
             state,
+            at_mint,
         }
     }
 
@@ -465,24 +485,43 @@ pub struct BaoState {
     pub lease: Option<u64>,
     /// Answer every request with this, as something in front of OpenBao could.
     pub intercepted: Option<(u16, Value)>,
+    /// Answer every lookup by accessor with this.
+    pub probe_answer: Option<(u16, Value)>,
+    /// Answer this many revocations with `503`.
+    pub fail_revokes: usize,
 }
 
 pub struct MockBao {
     pub server: Server,
     pub state: Arc<Mutex<BaoState>>,
+    /// What happens while OpenBao mints the next token.
+    pub at_mint: Arc<Mutex<Option<Once>>>,
 }
 
 impl MockBao {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(BaoState::default()));
         let shared = state.clone();
+        let at_mint: Arc<Mutex<Option<Once>>> = Arc::default();
+        let minting = at_mint.clone();
         let handler: Arc<Handler> = Arc::new(move |request: &Request| {
+            if request.path.contains("/token/create/") {
+                let happens = minting.lock().unwrap().take();
+                if let Some(happens) = happens {
+                    happens();
+                }
+            }
             let mut state = shared.lock().unwrap();
+            if request.path.ends_with("/revoke-accessor") && state.fail_revokes > 0 {
+                state.fail_revokes -= 1;
+                return (503, json!({ "errors": ["unavailable"] }));
+            }
             bao(&mut state, request)
         });
         Self {
             server: Server::start(handler),
             state,
+            at_mint,
         }
     }
 
@@ -510,6 +549,11 @@ fn bao(state: &mut BaoState, request: &Request) -> (u16, Value) {
     }
     if request.headers.get("x-vault-token").map(String::as_str) != Some(BROKER_TOKEN) {
         return (403, json!({ "errors": ["permission denied"] }));
+    }
+    if let Some(answer) = &state.probe_answer
+        && request.path.ends_with("/lookup-accessor")
+    {
+        return answer.clone();
     }
     let body = request.json();
     if request.path.ends_with("-accessor")

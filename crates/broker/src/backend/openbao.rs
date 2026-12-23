@@ -10,6 +10,8 @@
 //! revokes with `revoke-accessor` and probes with `lookup-accessor`, both under its own token,
 //! so no copy of the secret is kept.
 
+use std::time::Instant;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -74,18 +76,29 @@ impl OpenBao {
         headers
     }
 
-    fn post(&self, path: &str, body: &Value) -> Result<Response, String> {
-        self.http
-            .send("POST", &self.url(path), &self.headers(), Some(body))
+    fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<Response, String> {
+        self.http.send(
+            "POST",
+            &self.url(path),
+            &self.headers(),
+            Some(body),
+            deadline,
+        )
     }
 
     /// Looks up the broker's own token.
-    fn lookup_self(&self) -> Result<Response, String> {
+    fn lookup_self(&self, deadline: Option<Instant>) -> Result<Response, String> {
         self.http.send(
             "GET",
             &self.url("auth/token/lookup-self"),
             &self.headers(),
             None,
+            deadline,
         )
     }
 
@@ -124,9 +137,9 @@ impl Backend for OpenBao {
         })
     }
 
-    fn control(&self) -> Result<(), String> {
+    fn control(&self, deadline: Option<Instant>) -> Result<(), String> {
         let asked = format!("GET {}", self.url("auth/token/lookup-self"));
-        let response = self.lookup_self().map_err(|error| {
+        let response = self.lookup_self(deadline).map_err(|error| {
             format!("a lookup of the broker's own token got no answer ({error})")
         })?;
         if response.status == 200 && response.json()["data"].is_object() {
@@ -180,6 +193,7 @@ impl Backend for OpenBao {
                 "display_name": format!("sanitaire-{}", scope.grant),
                 "meta": meta,
             }),
+            None,
         )?;
         if response.status != 200 {
             return Err(format!(
@@ -210,6 +224,7 @@ impl Backend for OpenBao {
             let _ = self.revoke(Held {
                 handle: &handle,
                 secret: None,
+                deadline: None,
             });
             return Err(format!(
                 "OpenBao granted policy {extra}, which was not asked for"
@@ -233,6 +248,7 @@ impl Backend for OpenBao {
         let response = self.post(
             "auth/token/revoke-accessor",
             &json!({ "accessor": accessor }),
+            held.deadline,
         )?;
         if matches!(response.status, 200 | 204) {
             return Ok("revoked by accessor".to_owned());
@@ -241,13 +257,13 @@ impl Backend for OpenBao {
         if !unknown_accessor(&response) {
             return Err(refused);
         }
-        self.control()
+        self.control(held.deadline)
             .map(|()| "already revoked or expired".to_owned())
             .map_err(|error| format!("{refused}, but {error}"))
     }
 
     fn check(&self) -> Result<String, String> {
-        let response = self.lookup_self()?;
+        let response = self.lookup_self(None)?;
         if response.status != 200 {
             return Err(format!(
                 "the broker's token does not work: {}",
@@ -300,6 +316,7 @@ impl Backend for OpenBao {
         match self.post(
             "auth/token/lookup-accessor",
             &json!({ "accessor": accessor }),
+            held.deadline,
         ) {
             Ok(response) => Probe {
                 sight: match response.status {

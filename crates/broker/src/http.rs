@@ -4,7 +4,10 @@
 //! Redirects are never followed: a request carries the broker's authority (a token, a signed
 //! JWT), and a redirect could carry it to another host.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
 use ureq::{
@@ -107,7 +110,8 @@ impl Http {
         })
     }
 
-    /// Sends a request. A response with any status is `Ok`; only failing to get one is `Err`.
+    /// Sends a request, taking no longer than until `deadline`. A response with any status is `Ok`;
+    /// only failing to get one is `Err`.
     ///
     /// # Errors
     /// Fails if the request cannot be sent or no response arrives in time.
@@ -117,7 +121,13 @@ impl Http {
         url: &str,
         headers: &[(&str, &str)],
         body: Option<&Value>,
+        deadline: Option<Instant>,
     ) -> Result<Response, String> {
+        let timeout = deadline.map_or(REQUEST_TIMEOUT, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(1), REQUEST_TIMEOUT)
+        });
         let describe = |error: ureq::Error| format!("{method} {}: {error}", without_query(url));
         let mut response = match method {
             "GET" | "DELETE" => {
@@ -129,7 +139,12 @@ impl Http {
                 for (name, value) in headers {
                     request = request.header(*name, *value);
                 }
-                request.call().map_err(describe)?
+                request
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .call()
+                    .map_err(describe)?
             }
             "POST" | "PUT" => {
                 let mut request = if method == "POST" {
@@ -143,6 +158,9 @@ impl Http {
                 let text = body.map_or_else(String::new, Value::to_string);
                 request
                     .header("Content-Type", "application/json")
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
                     .send(text.as_bytes())
                     .map_err(describe)?
             }
