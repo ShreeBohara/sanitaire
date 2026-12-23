@@ -210,7 +210,7 @@ pub struct GitHubState {
     pub ignore_revoke: bool,
     /// Grant `administration = write` on top of what was asked.
     pub grant_extra: bool,
-    /// Answer every probe with this status, whatever the token.
+    /// Answer every probe with this status and words that are not GitHub's own for a dead token.
     pub probe_status: Option<u16>,
     /// Answer every request with this, as a proxy in front of GitHub does.
     pub intercepted: Option<(u16, Value)>,
@@ -465,6 +465,8 @@ pub struct BaoState {
     pub lease: Option<u64>,
     /// Answer every request with this, as something in front of OpenBao could.
     pub intercepted: Option<(u16, Value)>,
+    /// Answer every lookup by accessor with this.
+    pub probe_answer: Option<(u16, Value)>,
 }
 
 pub struct MockBao {
@@ -510,6 +512,11 @@ fn bao(state: &mut BaoState, request: &Request) -> (u16, Value) {
     }
     if request.headers.get("x-vault-token").map(String::as_str) != Some(BROKER_TOKEN) {
         return (403, json!({ "errors": ["permission denied"] }));
+    }
+    if let Some(answer) = &state.probe_answer
+        && request.path.ends_with("/lookup-accessor")
+    {
+        return answer.clone();
     }
     let body = request.json();
     if request.path.ends_with("-accessor")
