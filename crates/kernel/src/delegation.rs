@@ -25,6 +25,7 @@ use biscuit_auth::{
     Biscuit, BlockBuilder, KeyPair, PublicKey,
     builder::{fact, int, string},
     datalog::SymbolTable,
+    format::schema,
 };
 use sanitaire_schema::{
     ActorClaim, Binding, DelegationFacts, DelegationHop, Grant, Hlc, NodeId, Seiqr,
@@ -32,10 +33,10 @@ use sanitaire_schema::{
 
 use crate::{
     KernelError,
-    blocks::{self, Block, Term},
+    blocks::{Block, Envelope, MAX_TEXT, Term, unreadable, writable},
     gate::compartment_name,
     spiffe,
-    token::{crypto, hlc_terms, open, root_key_id, wide},
+    token::{Opened, crypto, hlc_terms, open, root_key_id, wide},
     value,
 };
 
@@ -45,6 +46,10 @@ pub const VERSION: &str = "0.1";
 /// Most grants one block may carry.
 pub const MAX_GRANTS: usize = 64;
 
+/// Most grants that may be left after a hop: eight blocks' worth. Every later hop is compared with
+/// each of them, so without a limit a short token could take long to read.
+const MAX_GRANTS_LEFT: usize = 8 * MAX_GRANTS;
+
 /// Most bound values an authority block may carry, counted one per value.
 pub const MAX_BOUND_VALUES: usize = 256;
 
@@ -53,6 +58,10 @@ pub const MAX_ARGUMENT: usize = 128;
 
 /// Highest depth limit a block may set: how many times authority may be handed on after it.
 pub const MAX_DEPTH: u32 = 16;
+
+/// Most blocks a delegation token may have: its authority block and one for each time it may be
+/// handed on.
+const MAX_BLOCKS: usize = 1 + MAX_DEPTH as usize;
 
 /// Longest lifetime a block may give a delegation: seven days, in milliseconds.
 pub const MAX_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -89,6 +98,16 @@ pub struct Trust<'a> {
     pub kernels: &'a [PublicKey],
     /// Keys that may co-sign hops, and mint delegations, for each SPIFFE trust domain.
     pub domains: &'a BTreeMap<String, Vec<PublicKey>>,
+}
+
+impl Trust<'_> {
+    /// Whether `key` may co-sign a hop for anyone at all.
+    fn names(&self, key: &schema::PublicKey) -> bool {
+        self.kernels
+            .iter()
+            .chain(self.domains.values().flatten())
+            .any(|trusted| trusted.to_proto() == *key)
+    }
 }
 
 /// What a principal delegates to its first actor.
@@ -233,21 +252,25 @@ fn bind_fact(binding: &Binding, reference: &str) -> biscuit_auth::builder::Fact 
     )
 }
 
-/// Whether `bindings` bind `argument` of `action` on `resource` to the value `reference`.
+/// The references of the values that `bindings` bind each argument of `action` on `resource` to.
 #[must_use]
-pub fn binds(
-    bindings: &[Binding],
+pub fn bound<'a>(
+    bindings: &'a [Binding],
     action: &str,
     resource: &str,
-    argument: &str,
-    reference: &str,
-) -> bool {
-    bindings.iter().any(|binding| {
-        (binding.action == "*" || binding.action == action)
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut bound: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for binding in bindings {
+        if (binding.action == "*" || binding.action == action)
             && pattern_covers(&binding.resource, resource)
-            && binding.argument == argument
-            && binding.values.iter().any(|bound| bound == reference)
-    })
+        {
+            bound
+                .entry(&binding.argument)
+                .or_default()
+                .extend(binding.values.iter().map(String::as_str));
+        }
+    }
+    bound
 }
 
 fn check_node(node: &NodeId) -> Result<(), KernelError> {
@@ -276,7 +299,8 @@ fn grant_fact(grant: &Grant) -> biscuit_auth::builder::Fact {
 /// tokens.
 ///
 /// # Errors
-/// Fails if a node identifier, grant or limit is invalid, or the token cannot be built.
+/// Fails if a node identifier, grant or limit is invalid, or the token cannot be built or is one
+/// that no kernel would read.
 pub fn mint(key: &KeyPair, next: &KeyPair, root: &Root<'_>) -> Result<String, KernelError> {
     check_node(root.principal)?;
     check_node(root.actor)?;
@@ -307,11 +331,19 @@ pub fn mint(key: &KeyPair, next: &KeyPair, root: &Root<'_>) -> Result<String, Ke
                 .map_err(crypto)?;
         }
     }
-    builder
+    let token = builder
         .build_with_key_pair(key, SymbolTable::new(), next)
         .map_err(crypto)?
         .to_base64()
-        .map_err(crypto)
+        .map_err(crypto)?;
+    // Any kernel that trusts this key reads it as this one does, however soon it expires.
+    let trust = Trust {
+        roots: &[key.public()],
+        kernels: &[],
+        domains: &BTreeMap::new(),
+    };
+    verify(&token, &trust, 0, &BTreeSet::new()).map_err(unreadable)?;
+    Ok(token)
 }
 
 /// Appends a hop to a valid token: its current actor hands the authority on to `hop.actor`. The
@@ -319,8 +351,8 @@ pub fn mint(key: &KeyPair, next: &KeyPair, root: &Root<'_>) -> Result<String, Ke
 /// and its facts.
 ///
 /// # Errors
-/// Fails if the token does not verify at `now_ms`, its depth is used up, the hop is invalid, or
-/// `trust` does not accept `key` for the delegator.
+/// Fails if the token does not verify at `now_ms`, its depth is used up, the hop is invalid,
+/// `trust` does not accept `key` for the delegator, or no kernel would read the new token.
 pub fn delegate(
     token: &str,
     trust: &Trust<'_>,
@@ -386,6 +418,7 @@ pub fn delegate(
         .map_err(crypto)?
         .to_base64()
         .map_err(crypto)?;
+    let token = writable(token, MAX_BLOCKS)?;
     // Read the result back, so the caller gets exactly what any verifier will see.
     let facts = verify(&token, trust, now_ms, revoked)?;
     Ok((token, facts))
@@ -412,8 +445,22 @@ fn read(
     now_ms: u64,
     revoked: &BTreeSet<String>,
 ) -> Result<(Biscuit, DelegationFacts), KernelError> {
-    let (biscuit, root) = open(token, trust.roots)?;
-    let blocks = blocks::read(&biscuit)?;
+    let envelope = Envelope::decode(token, MAX_BLOCKS)?;
+    // Whoever holds the token can append blocks to it. They are refused for whom they name as their
+    // signer, before any signature is checked and whatever they hold.
+    for (index, signer) in envelope.signers() {
+        let signer = signer.ok_or_else(|| unsigned(index))?;
+        if !trust.names(signer) {
+            return Err(refused(format!(
+                "block {index} names a co-signer that is not trusted"
+            )));
+        }
+    }
+    let Opened {
+        biscuit,
+        root,
+        blocks,
+    } = open(envelope, trust.roots)?;
     let revocation_ids = biscuit
         .revocation_identifiers()
         .iter()
@@ -446,7 +493,7 @@ fn read(
     let issued = authority.hlc("issued")?;
     let mut expires_ms = authority.millis("expires")?;
     let mut limits = vec![(0, authority.depth("max_depth")?)];
-    let mut grants = authority.grants()?;
+    let mut grants = simplify(&authority.grants()?);
     if grants.is_empty() {
         return Err(refused("the delegation grants nothing"));
     }
@@ -456,11 +503,7 @@ fn read(
     let mut latest = issued.clone();
 
     for (index, block) in blocks.iter().enumerate().skip(1) {
-        let Some(signer) = block.external_key else {
-            return Err(refused(format!(
-                "block {index} of the delegation was not co-signed by a kernel"
-            )));
-        };
+        let signer = block.external_key.ok_or_else(|| unsigned(index))?;
         let hop = Facts::of(block, index, &HOP)?;
         let delegator = NodeId(hop.text("delegator")?);
         let current = chain.last().unwrap_or(&principal);
@@ -491,9 +534,16 @@ fn read(
         if let Some(depth) = hop.optional_depth("max_depth")? {
             limits.push((index, depth));
         }
-        let narrower = hop.grants()?;
+        // Both sides simplified at every hop, or the grants that add nothing would multiply.
+        let narrower = simplify(&hop.grants()?);
         if !narrower.is_empty() {
-            grants = meet(&grants, &narrower);
+            grants = simplify(&meet(&grants, &narrower));
+        }
+        if grants.len() > MAX_GRANTS_LEFT {
+            return Err(refused(format!(
+                "block {index} leaves {} grants; at most {MAX_GRANTS_LEFT} are read",
+                grants.len()
+            )));
         }
         let actor = NodeId(hop.text("actor")?);
         hops.push(DelegationHop {
@@ -537,36 +587,14 @@ fn read(
             })
         })
         .ok_or_else(|| refused("the delegation names no actor"))?;
-    // A binding lasts only where the remaining grants still reach: narrowed to each of them.
-    let bindings = bindings
-        .into_iter()
-        .flat_map(|binding| {
-            let within = Grant {
-                action: binding.action.clone(),
-                resource: binding.resource.clone(),
-            };
-            grants
-                .iter()
-                .filter_map(|grant| meet_one(grant, &within))
-                .map(|narrowed| Binding {
-                    action: narrowed.action,
-                    resource: narrowed.resource,
-                    argument: binding.argument.clone(),
-                    values: binding.values.clone(),
-                })
-                .collect::<BTreeSet<_>>()
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
     let facts = DelegationFacts {
         issuer: root.to_bytes_hex(),
         principal,
         actor: chain.last().cloned().unwrap_or_else(|| act.sub.clone()),
         chain,
         hops,
-        grants: simplify(grants.into_iter().collect()),
-        bindings,
+        bindings: narrow(&bindings, &grants)?,
+        grants: grants.into_iter().collect(),
         issued,
         expires_ms,
         depth_left,
@@ -575,6 +603,12 @@ fn read(
         act,
     };
     Ok((biscuit, facts))
+}
+
+fn unsigned(index: usize) -> KernelError {
+    refused(format!(
+        "block {index} of the delegation was not co-signed by a kernel"
+    ))
 }
 
 /// Whether `key` may sign for `node`: one of the keys listed for its SPIFFE trust domain if the
@@ -847,22 +881,79 @@ fn subsumes(a: &Grant, b: &Grant) -> bool {
         }
 }
 
-/// `grants` without those another grant already allows, sorted.
-fn simplify(grants: BTreeSet<Grant>) -> Vec<Grant> {
-    grants
+/// `bindings` where the remaining `grants` still reach: each narrowed to every grant it meets.
+///
+/// # Errors
+/// Fails if that makes more text of them than the facts of a token may name.
+fn narrow(bindings: &[Binding], grants: &BTreeSet<Grant>) -> Result<Vec<Binding>, KernelError> {
+    let mut narrowed = BTreeSet::new();
+    let mut text = 0_u64;
+    for binding in bindings {
+        let within = Grant {
+            action: binding.action.clone(),
+            resource: binding.resource.clone(),
+        };
+        for grant in grants.iter().filter_map(|grant| meet_one(grant, &within)) {
+            let binding = Binding {
+                action: grant.action,
+                resource: grant.resource,
+                argument: binding.argument.clone(),
+                values: binding.values.clone(),
+            };
+            text += [&binding.action, &binding.resource, &binding.argument]
+                .into_iter()
+                .chain(&binding.values)
+                .map(|part| part.len() as u64)
+                .sum::<u64>();
+            if text > MAX_TEXT {
+                return Err(refused(format!(
+                    "the delegation's bindings, narrowed to its grants, hold more than {MAX_TEXT} bytes of text"
+                )));
+            }
+            narrowed.insert(binding);
+        }
+    }
+    Ok(narrowed.into_iter().collect())
+}
+
+/// `grants` without those that another of them already allows.
+fn simplify(grants: &BTreeSet<Grant>) -> BTreeSet<Grant> {
+    // Sorted by the text before any `*`, a pattern is followed by everything it covers, without a
+    // gap. So whatever covers a grant's resource is still open when the grant's turn comes, each
+    // within the one before it.
+    let mut sorted = grants
         .iter()
-        .filter(|grant| {
-            !grants
-                .iter()
-                .any(|other| other != *grant && subsumes(other, grant))
+        .map(|grant| match prefix(&grant.resource) {
+            Some(start) => (start, false, grant),
+            None => (grant.resource.as_str(), true, grant),
         })
-        .cloned()
-        .collect()
+        .collect::<Vec<_>>();
+    sorted.sort_unstable();
+    let mut open: Vec<&Grant> = Vec::new();
+    let mut kept = BTreeSet::new();
+    for (_, _, grant) in sorted {
+        while open
+            .last()
+            .is_some_and(|outer| !pattern_covers(&outer.resource, &grant.resource))
+        {
+            open.pop();
+        }
+        if !open
+            .iter()
+            .any(|outer| outer.action == "*" || outer.action == grant.action)
+        {
+            open.push(grant);
+            kept.insert(grant.clone());
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use std::iter;
 
     use biscuit_auth::Algorithm;
     use proptest::prelude::*;
@@ -1095,7 +1186,6 @@ mod tests {
         assert!(world.verify(&later, 3_000).unwrap().exposed);
         // Dropping the tainted block breaks the signature chain: Biscuit binds each block to the
         // one before it, so the token without it does not verify.
-        use biscuit_auth::format::schema;
         use prost::Message;
         let bytes = Biscuit::from_base64(&later, world.kernel.public())
             .unwrap()
@@ -1162,6 +1252,276 @@ mod tests {
             world
                 .verify(&other.mint(&[grant("*", "*")], 1), 1_500)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_block_that_no_trusted_kernel_signed_is_refused_unread() {
+        let world = World::new();
+        let root = world.mint(&[grant("*", "*")], 4);
+        let token = Biscuit::from_base64(&root, world.kernel.public()).unwrap();
+        // Read, either block would be refused for its rule.
+        let rule = || {
+            BlockBuilder::new()
+                .rule(biscuit_auth::builder::rule(
+                    "may",
+                    &[string("*"), string("*")],
+                    &[biscuit_auth::builder::pred("actor", &[string("x")])],
+                ))
+                .unwrap()
+        };
+        let appended = token.append(rule()).unwrap().to_base64().unwrap();
+        let error = world.verify(&appended, 1_500).unwrap_err().to_string();
+        assert!(
+            error.contains("block 1") && error.contains("not co-signed"),
+            "{error}"
+        );
+        let mallory = key(9);
+        let response = token
+            .third_party_request()
+            .unwrap()
+            .create_block(&mallory.private(), rule())
+            .unwrap();
+        let signed = token
+            .append_third_party(mallory.public(), response)
+            .unwrap()
+            .to_base64()
+            .unwrap();
+        let error = world.verify(&signed, 1_500).unwrap_err().to_string();
+        assert!(
+            error.contains("block 1") && error.contains("not trusted"),
+            "{error}"
+        );
+        // A kernel's own signature on it does not make the rule acceptable.
+        let response = token
+            .third_party_request()
+            .unwrap()
+            .create_block(&world.kernel.private(), rule())
+            .unwrap();
+        let cosigned = token
+            .append_third_party(world.kernel.public(), response)
+            .unwrap()
+            .to_base64()
+            .unwrap();
+        let error = world.verify(&cosigned, 1_500).unwrap_err().to_string();
+        assert!(error.contains("facts only"), "{error}");
+    }
+
+    #[test]
+    fn a_delegation_has_a_block_for_each_hop_and_is_issued_only_if_it_reads_back() {
+        let world = World::new();
+        let root = world.mint(&[grant("*", "*")], 4);
+        let mut appended = Biscuit::from_base64(&root, world.kernel.public()).unwrap();
+        for _ in 0..=MAX_DEPTH {
+            appended = appended.append(BlockBuilder::new()).unwrap();
+        }
+        let error = world
+            .verify(&appended.to_base64().unwrap(), 1_500)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("18 blocks; at most 17"), "{error}");
+
+        let long = [grant("*", &format!("tool://{}", "x".repeat(512 * 1024)))];
+        let minted = mint(
+            &world.kernel,
+            &key(113),
+            &Root {
+                principal: &node("principal://alice"),
+                actor: &node("agent://a"),
+                grants: &long,
+                bindings: &[],
+                issued: &hlc(1_000),
+                expires_ms: 10_000,
+                max_depth: 4,
+            },
+        );
+        for issued in [minted, world.hop(&root, "agent://b", 2_000, &long)] {
+            let error = issued.unwrap_err();
+            assert!(
+                matches!(&error, KernelError::InvalidRequest(message) if message.contains("characters long")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn grants_that_no_longer_matter_do_not_add_up_along_a_chain() {
+        let world = World::new();
+        // Every hop grants two actions on everything, and all three on a few resources of its own.
+        // What another hop leaves of the latter adds nothing to the former.
+        let grants = |hop: u32| {
+            ["call_tool", "request_credential"]
+                .iter()
+                .map(|action| grant(action, "tool://*"))
+                .chain((0..8).map(|i| grant("*", &format!("tool://{hop}/{i}"))))
+                .collect::<Vec<_>>()
+        };
+        let binding = Binding {
+            action: "call_tool".to_owned(),
+            resource: "tool://*".to_owned(),
+            argument: "to".to_owned(),
+            values: vec![crate::value::reference(&serde_json::json!("boss@example.com")).unwrap()],
+        };
+        let mut token = mint(
+            &world.kernel,
+            &key(111),
+            &Root {
+                principal: &node("principal://alice"),
+                actor: &node("agent://0"),
+                grants: &grants(0),
+                bindings: std::slice::from_ref(&binding),
+                issued: &hlc(1_000),
+                expires_ms: 10_000,
+                max_depth: MAX_DEPTH,
+            },
+        )
+        .unwrap();
+        for hop in 1..=MAX_DEPTH {
+            let at = 1_000 + u64::from(hop);
+            token = world
+                .hop(&token, &format!("agent://{hop}"), at, &grants(hop))
+                .unwrap();
+        }
+        let facts = world.verify(&token, 5_000).unwrap();
+        assert_eq!(facts.hops.len(), 16);
+        let left = ["call_tool", "request_credential"].map(|action| grant(action, "tool://*"));
+        assert_eq!(facts.grants, left);
+        assert_eq!(facts.bindings, vec![binding]);
+    }
+
+    #[test]
+    fn a_hop_leaves_only_as_many_grants_as_a_verifier_reads() {
+        let world = World::new();
+        // `whole` patterns for every action, and `single` for one, each in the hop's own area.
+        let own = |area: &str, whole: usize, single: usize| {
+            (0..whole + single)
+                .map(|n| {
+                    let action = if n < whole { "*" } else { "call_tool" };
+                    grant(action, &format!("tool://{area}/{n}"))
+                })
+                .chain(
+                    ["a", "b", "c"]
+                        .iter()
+                        .filter(|other| **other != area)
+                        .map(|other| grant("*", &format!("tool://{other}/*"))),
+                )
+                .collect::<Vec<_>>()
+        };
+        // The three actions one by one, so that each pattern a hop adds leaves three grants.
+        let actions = ACTIONS[..3]
+            .iter()
+            .map(|action| grant(action, "tool://*"))
+            .collect::<Vec<_>>();
+        let token = world.mint(&actions, 4);
+        let token = world
+            .hop(&token, "agent://1", 2_000, &own("a", 62, 0))
+            .unwrap();
+        let token = world
+            .hop(&token, "agent://2", 2_001, &own("b", 62, 0))
+            .unwrap();
+        assert_eq!(world.verify(&token, 2_001).unwrap().grants.len(), 375);
+        let full = world
+            .hop(&token, "agent://3", 2_002, &own("c", 46, 2))
+            .unwrap();
+        assert_eq!(world.verify(&full, 2_002).unwrap().grants.len(), 512);
+        let error = world
+            .hop(&token, "agent://3", 2_002, &own("c", 46, 3))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("block 3 leaves 513 grants"), "{error}");
+    }
+
+    #[test]
+    fn bindings_are_narrowed_only_as_far_as_a_verifier_reads() {
+        let world = World::new();
+        let binding = Binding {
+            action: "*".to_owned(),
+            resource: "tool://*".to_owned(),
+            argument: "to".to_owned(),
+            values: (0..MAX_BOUND_VALUES)
+                .map(|n| crate::value::reference(&serde_json::json!(n)).unwrap())
+                .collect(),
+        };
+        let root = mint(
+            &world.kernel,
+            &key(112),
+            &Root {
+                principal: &node("principal://alice"),
+                actor: &node("agent://0"),
+                grants: &[grant("*", "tool://*")],
+                bindings: &[binding],
+                issued: &hlc(1_000),
+                expires_ms: 10_000,
+                max_depth: MAX_DEPTH,
+            },
+        )
+        .unwrap();
+        let each = |area: &str| {
+            (0..48)
+                .map(|n| grant("*", &format!("tool://{area}/{n}")))
+                .collect::<Vec<_>>()
+        };
+        let actions = ACTIONS[..3]
+            .iter()
+            .map(|action| grant(action, "tool://*"))
+            .collect::<Vec<_>>();
+        let token = world.hop(&root, "agent://1", 1_001, &actions).unwrap();
+        // 49 resources for each of the three actions, and every value bound for each of them.
+        let mut grants = each("a");
+        grants.push(grant("*", "tool://b/*"));
+        let token = world.hop(&token, "agent://2", 1_002, &grants).unwrap();
+        let facts = world.verify(&token, 1_002).unwrap();
+        assert_eq!((facts.grants.len(), facts.bindings.len()), (147, 147));
+        // With 96 resources the bindings would hold 5 MiB, so no kernel signs that hop.
+        let mut grants = each("b");
+        grants.push(grant("*", "tool://a/*"));
+        let error = world
+            .hop(&token, "agent://3", 1_003, &grants)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bindings") && error.contains("4194304 bytes"),
+            "{error}"
+        );
+
+        // Nor does a kernel mint such a token. One grant covers the bindings, and the others, for
+        // every action, each lie within it.
+        let area = format!("tool://{}", "x".repeat(400));
+        let grants = iter::once(grant("call_tool", &format!("{area}*")))
+            .chain((1..MAX_GRANTS).map(|n| grant("*", &format!("{area}/{n}/*"))))
+            .collect::<Vec<_>>();
+        let bindings = (0..MAX_BOUND_VALUES)
+            .map(|n| Binding {
+                action: "call_tool".to_owned(),
+                resource: format!("{area}*"),
+                argument: format!("argument-{n}"),
+                values: vec![crate::value::reference(&serde_json::json!(n)).unwrap()],
+            })
+            .collect::<Vec<_>>();
+        let minted = |bindings: &[Binding]| {
+            mint(
+                &world.kernel,
+                &key(114),
+                &Root {
+                    principal: &node("principal://alice"),
+                    actor: &node("agent://0"),
+                    grants: &grants,
+                    bindings,
+                    issued: &hlc(1_000),
+                    expires_ms: 10_000,
+                    max_depth: MAX_DEPTH,
+                },
+            )
+        };
+        let half = minted(&bindings[..128]).unwrap();
+        assert_eq!(
+            world.verify(&half, 1_000).unwrap().bindings.len(),
+            128 * MAX_GRANTS
+        );
+        let error = minted(&bindings).unwrap_err();
+        assert!(
+            matches!(&error, KernelError::InvalidRequest(message) if message.contains("4194304 bytes")),
+            "{error}"
         );
     }
 
@@ -1419,14 +1779,31 @@ mod tests {
             rest in "[ab]{0,4}",
         ) {
             let resource = format!("tool://{rest}");
-            let both = simplify(meet(&a, &b));
+            let both = simplify(&meet(&a, &b)).into_iter().collect::<Vec<_>>();
+            // Simplified before they meet or not, the result is the same.
+            let simple = simplify(&a);
+            prop_assert_eq!(&simplify(&meet(&simple, &simplify(&b))).into_iter().collect::<Vec<_>>(), &both);
+            let simple = simple.into_iter().collect::<Vec<_>>();
             let a = a.into_iter().collect::<Vec<_>>();
             let b = b.into_iter().collect::<Vec<_>>();
             prop_assert_eq!(
                 covers(&both, action, &resource),
                 covers(&a, action, &resource) && covers(&b, action, &resource)
             );
-            prop_assert_eq!(covers(&simplify(a.iter().cloned().collect()), action, &resource), covers(&a, action, &resource));
+            prop_assert_eq!(covers(&simple, action, &resource), covers(&a, action, &resource));
+        }
+
+        /// Simplifying keeps exactly the grants that no other grant covers.
+        #[test]
+        fn simplifying_drops_only_what_another_grant_covers(
+            grants in prop::collection::btree_set(arb_grant(), 0..12),
+        ) {
+            let kept = grants
+                .iter()
+                .filter(|grant| !grants.iter().any(|other| other != *grant && subsumes(other, grant)))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            prop_assert_eq!(simplify(&grants), kept);
         }
 
         /// However hops narrow it, a chain never allows what its root did not.

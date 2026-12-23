@@ -17,8 +17,11 @@ Section numbers (§) refer to [semantics v0.1](/docs/specs/semantics/semantics-v
 | `label` | The label lattice and the endorsement check | §5 |
 | `value` | Value references, and the low-capacity types an untrusted value may be declassified by | §5.3 |
 | `gate` | Facts, the Cedar baseline, the reference sink rule, the narrowing check | §6 |
+| `policy_text` | Holds the text of added policies to its limits, before Cedar reads it | §6.6 |
 | `evidence` | RFC 8785 hash chain and Ed25519 checkpoints | §10 |
-| `token` | Biscuit provenance tokens carrying facts only (a block with rules or checks is refused before evaluation), at most 900 facts per block and 64 blocks, with a 250 ms wall-clock backstop | §5.4 |
+| `blocks` | Decodes a token's blocks, and refuses one that is over a limit or carries anything but facts, before any signature | §5.4 |
+| `token` | Biscuit provenance tokens: labels that cross a process boundary | §5.4 |
+| `delegation` | Biscuit delegation tokens: authority narrowed at every hop | §5.5 |
 | `kernel` | Compartment transitions T1–T4, the fence, the JSON API | §4 |
 | `conformance` | Vectors that pin observable behavior across runtimes | — |
 
@@ -100,6 +103,38 @@ Two checks keep the policies honest:
   policy can only distinguish entities it names, and one fresh entity stands for all the others.
   If the schema ever gains entity attributes, the check must move to SMT-based analysis
   (`cedar-policy-symcc`).
+
+### Limits on added policies
+
+Cedar works through a policy recursively. So the kernel limits what is added to the baseline, before Cedar
+reads it:
+
+| Limit | Value |
+|---|---|
+| Length of all added policies together | 32,768 bytes |
+| Length of a name or a string | 1,024 bytes |
+| Length of an entity's id, as in `Sanitaire::Agent::"…"` | 2,048 bytes |
+| Brackets open at once: `(`, `[` and `{` | 32 |
+| Opening brackets and `if`s in one policy, each `{` and `if` counted twice | 64 |
+| Operators, opening brackets and `if`s in one policy | 200 |
+
+The operators are `&&`, `||`, `!`, `+`, `-`, `*`, `.` and `is`. What stands to the left of an `is` counts
+twice in the operators and in the length, because Cedar reads `a is T in E` as `a is T && a in E`. What
+strings and comments hold does not count as brackets or operators.
+
+Brackets and `if`s have a limit of their own as well. After a syntax error, Cedar's parser goes on: for each
+further token, it tries every place where an expression could begin. Only brackets and `if`s add such places,
+and a bracket does so even when it is closed.
+
+If anything exceeds a limit, the kernel accepts none of the added policies. The error names the limit, and
+the line unless the whole text is too long. A long condition can be made shorter:
+- Split it at `||`: two `forbid` policies mean the same as one.
+- Use a set: `resource in [Sanitaire::Tool::"tool://a", Sanitaire::Tool::"tool://b"]`.
+
+Policies load on a thread with a stack of its own. Decisions run on the caller's: an optimized build decided
+every policy we tried at the limits with 1.6 MiB of stack, an unoptimized one with 14 MiB. With less, the
+kernel may return an error instead of a decision, and nothing is allowed
+([ADR-0028](/docs/adr/0028-limit-how-deeply-an-added-policy-may-nest)).
 
 ## Resuming from the log
 
@@ -218,13 +253,30 @@ forwarding kernel appends its own facts as a third-party block signed with its k
 reads facts only from the authority block and from third-party blocks signed by trusted kernels.
 Anyone holding a token can append ordinary blocks, and their facts are ignored. That is safe: the
 facts that matter cannot be removed, and an appended block could otherwise forge an endorsement.
-A block that carries rules or checks makes the whole token invalid, and so do more than 64 blocks.
-Building Biscuit's authorizer runs every block's rules, so before it is built the kernel decodes each
-block from the token's protobuf encoding and refuses anything but facts. No Datalog from a token's
-holder ever runs. An automated review caught that the time budget had been the only thing bounding
-it. The first fix read blocks back through Biscuit's printer, which does not escape names or strings,
-so a rule named `ok(1); //` printed as a fact and a comment and got through. Reading the encoding
-closes that.
+A block that carries rules, checks, scopes or public keys makes the whole token invalid. The kernel
+decodes each block from the token's protobuf encoding and reads the facts from there. It never runs
+Biscuit's Datalog engine, so no Datalog from a token's holder ever runs.
+
+What a token holds is checked before its signatures, because a holder can append validly signed blocks:
+
+| Limit | Value |
+|---|---|
+| Length of the token as text | 524,288 characters |
+| Blocks | 64, and 17 in a delegation |
+| Keys that the blocks name | Ed25519 only |
+| Facts in one block | 900 |
+| Strings in one symbol table | 4,096 |
+| Text the facts name | 4 MiB |
+
+A delegation has limits on its grants and bindings too: 64 grants in a block and 256 bound values, at most
+512 grants left after a hop, and at most 4 MiB of text in the bindings once they are narrowed to those
+grants. The kernel holds the tokens it issues to all of these limits
+([ADR-0027](/docs/adr/0027-limit-what-a-token-may-hold-before-verifying-it-and-run-no-datalog)).
+
+An automated review caught that a time budget had once been the only thing bounding a holder's
+Datalog. The first fix read blocks back through Biscuit's printer, which does not escape names or
+strings, so a rule named `ok(1); //` printed as a fact and a comment and got through. Reading the
+encoding closes that. Tokens are read only in their binary form, and a test keeps it so.
 
 ## Bindings: one JSON boundary
 
@@ -257,7 +309,7 @@ response = kernel.call({"op": "exposure"})
 | Property tests | Lattice laws; incremental = single pass = Datalog; the forensic trace = maintained exposure; monotone exposure (INV-6); under random operation sequences: the fence (INV-1), gate soundness (INV-2), only §4.2 transitions, failed operations change nothing, `evaluate` predicts `decide`, the log verifies, replay is byte-identical, and a kernel resumed from the log or from a snapshot behaves like the original |
 | Non-vacuity witnesses | Random operations really reach every transition, revocations, and allowed high-sensitivity actions, so the properties are not passing vacuously |
 | Conformance vectors | `conformance/vectors/*.json`: the Rust, Python and Node runtimes reproduce every response exactly |
-| Fuzzing | `fuzz/`: API requests, tokens, policies and log entries (`just fuzz <target>`), started by hand; CI checks that the targets compile |
+| Fuzzing | `fuzz/`: API requests, policies, log entries, whole tokens, and blocks signed by a token's holder, a stranger or a trusted kernel (`just fuzz <target>`), started by hand; CI checks that the targets compile |
 | TLA+ | The cascade protocol itself (`specs/tla`) |
 
 ## Performance
@@ -280,8 +332,8 @@ Measured on an Apple M3 Pro with `just latency`. CI does not gate on these numbe
 - The kernel only *requests* revocations; the fence's name the backend `unassigned`. The
   [broker](/docs/authority) performs them and checks the result. Only credentials obtained through
   `request_credential` count as held.
-- Provenance tokens are bearer tokens that grow with every hop. Proof-of-possession binding and
-  size limits are Phase 4 design work.
+- Provenance tokens are bearer tokens that grow with every hop, up to the limits above.
+  Proof-of-possession binding is Phase 4 design work.
 - The narrowing check refuses updates that would need more than two million evaluations; such an
   update has to be split.
 - The in-process evidence log grows without bound, and resuming replays all of it. Shipping it to

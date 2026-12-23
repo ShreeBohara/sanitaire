@@ -4,7 +4,7 @@ The single source of truth for where the project stands and where it is going. W
 work, any agent or any person, starts here, then reads `AGENTS.md` for how to work in this
 repository. Update this file at the end of every working session.
 
-**Last updated:** 2026-12-22, while making the broker finish every revocation and the launcher renew credentials (ADR-0024).
+**Last updated:** 2026-12-23, while limiting how deeply an added policy may nest (ADR-0028).
 
 ## What Sanitaire is
 
@@ -83,7 +83,7 @@ A suggested order; decide again with fresh information.
   first tries since 30 November, and nearly half of those on 22 December. So a run asks for at most
   one, and `CI OK` fails if it gets none (`.github/scripts/ci_ok.py`): re-run the failed jobs.
 - **Triage Dependabot's first ten pull requests.** Don't merge `prost` 0.10 → 0.14 (#7, #8): 0.10
-  matches `biscuit-auth`'s. Most of the others are routine.
+  matches `biscuit-auth`'s, and so does the kernel's `base64` 0.13. Most of the others are routine.
 - **Finish the paused work** above.
 - **Start the UI track** (below): choose the first deliverable and build it.
 - **First public release** (Phase 3): release binaries, the GitHub Action, the pre-commit hook,
@@ -158,6 +158,34 @@ Never committed; ask the owner before any new download or paid API call.
 
 ## Session log
 
+- **2026-12-23, policies (ADR-0028):**
+  - Policies added to the baseline are limited before Cedar reads them: their length together, the length
+    of each name and string, and the brackets, `if`s and operators in each policy. Brackets and `if`s have
+    a limit of their own: after a syntax error, Cedar's parser tries every place where an expression could
+    begin, and they add such places. What stands to the left of an `is` counts twice among the operators
+    and in the length, because Cedar reads it twice. The error names the limit. Two new conformance
+    vectors, `policy-limits.json` and `policy-lengths.json`, hold every binding to the same limits.
+  - The limits fit the parser of Cedar 4.14.1. After an update of Cedar, measure the costliest texts again.
+  - Cedar parses and validates on a thread of its own, so the caller's stack makes no difference.
+    Decisions stay on the caller's thread.
+  - The error does not say which file a policy came from: the kernel gets text, not files. The guard joins
+    the user's policies and the project's, so naming the file is up to the guard.
+- **2026-12-23, tokens (ADR-0027):**
+  - What a token may hold is limited before its signatures are checked: its length, its blocks, its keys
+    (Ed25519 only), the facts in a block, the strings in a table, and the text the facts name. Kernels
+    hold the tokens they issue to the same limits, and a new conformance vector, `token-limits.json`,
+    holds every binding to them.
+  - The kernel reads a provenance token's facts itself. No Datalog engine runs, so there is no time
+    budget any more. No older conformance vector changed.
+  - Grants that add nothing are dropped at every hop, at most 512 may be left, and bindings are narrowed
+    up to a limit. An endorsement covers the fields that its own block lists, not those of other blocks.
+  - Tokens are read only in their binary form. Two tests check a built program for that, on macOS and
+    Linux, not on Windows.
+  - The fuzz targets `verify_token` and `verify_delegation` now take encoded blocks, signed by the
+    token's holder, a stranger or a trusted kernel.
+  - `biscuit-auth` 7 came out on 2026-12-10. It brings limits of its own, and narrows the clock switch that
+    keeps the WebAssembly build waiting (`docs/kernel.md`). It also changes the interfaces the kernel reads
+    blocks through. We did not try it.
 - **2026-12-22, claims in the README and docs:**
   - The README, the docs home page, the roadmap and this file now say only what is built and measured.
     Containment across agents, and recovery, are called planned.
