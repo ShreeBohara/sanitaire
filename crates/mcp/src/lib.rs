@@ -5,7 +5,7 @@
 //! child and relays the stdio transport between them. The child gets only an allowlisted
 //! environment, plus credentials the broker issues for the session once two sources agree on which
 //! session that is. Every `tools/call` is gated: once any agent in the session is exposed,
-//! infected or quarantined, calls are refused and the server's credentials are revoked with proof;
+//! infected or quarantined, calls are refused and the server's credentials are revoked and probed;
 //! once the session is clean again, or before they expire, the server is restarted with fresh ones.
 //! See `docs/authority.md`.
 

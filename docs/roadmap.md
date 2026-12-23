@@ -7,7 +7,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 
 | # | Phase | Ships | Status |
 |---|---|---|---|
-| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done locally; CI and docs need the public repository |
+| 1 | **Foundations** | Semantics v0.1, the TLA+ model, threat model, control crosswalk, ADRs, monorepo with schema codegen, CI | Done, except the docs site (needs a Cloudflare account) |
 | 2 | **Provenance kernel** | Rust kernel: contact graph with HLC, SEIQR, labels, Cedar sink policies, Biscuit tokens, receipts; Python, Node and WASM bindings | Done, except the WebAssembly build and publishing |
 | 3 | **Coding agents and CI** | `sanitaire scan` (attack paths, SARIF, GitHub Action) and `sanitaire guard` (provenance guard for coding agents); executable incident replays | **In progress** (first public release) |
 | 4 | **Authority plane** | MCP launcher, gateway and gateway plugins; taint-conditioned broker; Biscuit delegation; cascading **verified** revocation; typed declassification | **In progress**: the broker, verified revocation, the MCP launcher, delegation, the gateway with credentials per caller, the agentgateway and ContextForge plugins, and typed declassification with value binding |
@@ -25,7 +25,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
 - [x] Schema single source of truth with round-trip tests in Rust, Python and TypeScript
 - [x] Threat model and control crosswalk published
 - [x] ADR-0001 to ADR-0010
-- [ ] CI green on Linux, macOS and Windows (needs the public repository)
+- [x] CI green on Linux, macOS and Windows
 - [ ] Docs site live (needs a Cloudflare account)
 
 ## Phase 2 exit criteria
@@ -67,12 +67,13 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   for you with approve and release, what the guard stopped, the evidence log, and the files and
   credentials exposure touched ([guide](/docs/guard#watching-sessions))
 - [x] Executable incident replays in containers: Clinejection, PocketOS, GitHub MCP, Supabase MCP.
-  All four land without the guard and are blocked with it, judged from the mock services' state;
-  they run nightly ([incident replays](/docs/replays))
-- [x] Evaluation harness v0: AgentDojo with Sanitaire as the defense against an agent that obeys
-  every injection (worst-case attack success 99.5% → 7.7%, utility 100% → 66%, or 100% with
-  approvals), a bring-your-own-key runner for real models with replayable cassettes, and a nightly
-  regression run that calls no model ([evaluation](/docs/eval))
+  The scripted damaging steps take effect without the guard and are refused or held with it, judged
+  from the mock services' state; they run nightly ([incident replays](/docs/replays))
+- [x] Evaluation harness v0: AgentDojo with Sanitaire as the defense against a script that obeys
+  every injection (attack success 99.5% → 3.3–7.7% and utility 100% → 47–68%, depending on the
+  configuration; 8.2% and 100% with a simulated person who approves), a bring-your-own-key runner
+  for real models with replayable cassettes, and a nightly regression run that calls no model
+  ([evaluation](/docs/eval))
 - [ ] Real-model AgentDojo runs on one open-weight and one API model (need a key and a budget)
 - [ ] One-command install through Homebrew, cargo, npm and pip
 
@@ -133,7 +134,7 @@ Every phase ends with something you can run or read, and each phase keeps the pr
   more, 8 of them by trusting ids from untrusted results, for 24 more attacks
   ([evaluation](/docs/eval#the-utility-delta-against-agent-level-taint))
 - [x] Measured on MCPHunt: its 3,615 published traces replayed through the gateway's AuthZEN API.
-  The credential scanner cuts policy-violating propagation from 26.0% to 20.3%, interrupting 0.6%
+  The credential scanner cuts policy-violating propagation from 26.0% to 20.4%, interrupting 0.3%
   of clean runs; declaring the servers secret stops all of it but interrupts 96% of clean runs.
   Value-level confidentiality would close the gap and is not built
   ([evaluation](/docs/eval#mcphunt-replay))

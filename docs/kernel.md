@@ -277,8 +277,9 @@ Measured on an Apple M3 Pro with `just latency`. CI does not gate on these numbe
 
 - The graph handles out-of-order edges, but the API has no way yet to ingest events from another
   kernel. Merging logs arrives with the control plane (Phase 7).
-- Revocations are *requested* with backend `unassigned`; the broker that performs and verifies
-  them arrives in Phase 4. Only credentials obtained through `request_credential` count as held.
+- The kernel only *requests* revocations; the fence's name the backend `unassigned`. The
+  [broker](/docs/authority) performs them and checks the result. Only credentials obtained through
+  `request_credential` count as held.
 - Provenance tokens are bearer tokens that grow with every hop. Proof-of-possession binding and
   size limits are Phase 4 design work.
 - The narrowing check refuses updates that would need more than two million evaluations; such an

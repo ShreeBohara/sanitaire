@@ -14,11 +14,12 @@ By late 2026, most individual parts of an agent-security stack have strong incum
 - **sandboxes:** Vercel, E2B, Cloudflare, microsandbox;
 - **signed audit logs:** Pipelock, Microsoft's Agent Governance Toolkit.
 
-No one, commercial or open source, ships the combination of taint-conditioned credential issuance,
-cascading verified revocation along delegation and shared-resource edges, and recovery.
+As of December 2026, we found no one, commercial or open source, who ships the combination of
+taint-conditioned credential issuance, cascading verified revocation along delegation and
+shared-resource edges, and recovery.
 
 ## Decision
-Build the parts no one ships: the provenance kernel, the gate, containment with verified
+Build the parts we found nowhere else: the provenance kernel, the gate, containment with verified
 revocation, recovery, and the containment benchmark. Integrate everything else behind narrow
 interfaces:
 

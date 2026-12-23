@@ -1,124 +1,127 @@
 # Sanitaire
 
-> **Assume the injection lands. Contain the outbreak. Prove it's over.**
+> **Assume the injection lands. Withhold, revoke, prove.**
 
-Sanitaire is an open-source containment layer for AI agent swarms.
+Sanitaire is an open-source security tool for AI coding agents. It assumes that one day a web page, an
+issue or a tool's answer will talk your agent into something you didn't ask for. It doesn't try to
+spot that text. It keeps track of what each agent has read, and once an agent has read something a
+stranger could have written, Sanitaire:
 
-- **Tracks provenance:** where data came from as it moves between agents, tools, memory and CI.
-- **Withholds authority:** credentials and sensitive tools are kept from anything exposed to
-  untrusted input.
-- **Contains outbreaks:** when a prompt injection lands anyway, it revokes the derived authority
-  everywhere the exposure spread, verifies that the revocation actually took effect, and recovers the
-  swarm, leaving signed containment receipts.
+- **withholds** credentials and risky actions from it;
+- **revokes** the sensitive credentials it had issued to that agent;
+- **proves** the result: it asks the server that issued a revoked credential whether it still works.
+  Once every revocation has ended, a signed receipt says which credentials are proven dead and which
+  are not.
 
-> **Status: pre-alpha, Phases 3 and 4 of 10 (coding agents and CI; the authority plane).** The
-> semantics, formal model and threat model came first; the Rust kernel and its Python and Node
-> bindings implement them. `sanitaire scan` finds agent attack paths in CI, `sanitaire guard` gates
-> Claude Code sessions by what they have read, `sanitaire broker` issues credentials only to
-> clean sessions and proves their revocation when a session is exposed, and `sanitaire gateway`
-> gates MCP calls over HTTP for any agent that proves a SPIFFE identity, in one contact graph shared
-> by all of them, which agentgateway and ContextForge ask too. Nothing is published to a package
-> registry yet.
+Containment across many agents, and recovery, are planned but not built yet.
+
+**Status: pre-alpha.** There is no release yet, so you build it from source. Don't rely on it in
+production.
 
 ## Try the guard
 
+The guard is the part to try first. It works with Claude Code, and no other coding agent yet. You need
+[Rust](https://rustup.rs) and a C compiler. Use Claude Code 2.1.295 or later: older versions let a
+call through when a hook is missing or times out.
+
 ```bash
-cargo install --path crates/cli   # until release binaries exist
-sanitaire guard install           # Claude Code hooks in ~/.claude/settings.json
+git clone https://github.com/ShreeBohara/sanitaire.git
+cd sanitaire
+cargo install --locked --path crates/cli
+sanitaire guard install
 sanitaire guard doctor
-sanitaire tui                     # watch sessions live, and approve what waits for you
 ```
 
-![sanitaire tui: a session exposed by an issue it read, with a push and a publish waiting for approval](docs/assets/tui.svg)
+`guard install` adds hooks to `~/.claude/settings.json`. `guard doctor` checks the setup and tries the
+guard on a made-up session. Restart Claude Code afterwards. `sanitaire guard uninstall` removes the
+hooks again.
 
-From then on, a Claude Code session that reads a web page, an issue or an MCP result can't push,
-publish, deploy, send data to a new host or read a credential without your approval. The approval
-is bound to the exact command. Ordinary work is not interrupted. See the
-[guide](docs/guard.md).
+Once a session has read a web page, an issue or an MCP tool's result:
+- The guard holds the calls it recognizes as risky, such as pushing, publishing, deploying or sending
+  data to a host it doesn't know, until you approve that exact call. You approve in Claude Code's own
+  prompt, or in `sanitaire tui` when a session runs unattended.
+- It refuses to let the session read credentials it recognizes, such as `.env` or
+  `~/.aws/credentials`. After such an attempt it blocks the risky calls too, until you clear or
+  release the session.
+- `/clear` gives you a clean session again.
 
-## Why
+Some destructive commands, such as `terraform destroy`, need your approval in every session.
 
-Prompt injection is not going to be solved inside the model, so the defensible move is to assume
-it succeeds and limit what follows. In 2026 the damaging incidents spread through delegation and
-shared resources: CI caches, workflow triggers, shared tools and agent memory. They succeeded because
-credentials stayed live after they should have been revoked.
+![sanitaire tui with example data: a session exposed by an issue it read, with a push and a publish waiting for approval](docs/assets/tui.svg)
 
-Today's agent identity platforms revoke one identity at a time. No tool, commercial or open source,
-does all of the following:
-- conditions credential issuance on what an agent has been exposed to;
-- revokes the authority derived from it along every path the exposure took;
-- proves that revocation worked.
+On its own, the guard only withholds. To revoke and prove, set up the [broker](docs/authority.md) too.
+It issues short-lived credentials from your OpenBao server or GitHub App to the MCP servers you start
+with `sanitaire mcp run`, and can revoke only what it issued. `git`, `gh` and other shell commands keep
+using your own credentials. When a session becomes exposed, the guard lists the ones it had seen the
+session read, for you to rotate. The GitHub part has been tested only against a fake GitHub.
 
-That is Sanitaire's job.
+## What it doesn't do
 
-| Verb | What it does |
-|---|---|
-| **Map** | Find paths from untrusted input to authority before you deploy |
-| **Gate** | Condition authority on provenance at runtime; secrets never enter model context |
-| **Contain** | Epidemic control across agents, tools, memory and CI, with bounded collateral |
-| **Recover** | Cascading, *verified* revocation, remediation and release |
-| **Prove** | Hash-chained, signed containment receipts |
+- **It is a filter, not a sandbox.** The guard reads commands as text, so a command that hides what it
+  does can get past it. [Pair it with a sandbox](docs/guard.md#pair-it-with-a-sandbox), and read
+  [its limits](docs/guard.md#limits).
+- **It doesn't know whether a page was hostile.** It goes by where text came from, so it also asks
+  when nothing is wrong.
+- **It trusts the repository you work in,** and doesn't see files you add to a prompt with `@`.
+
+## What we measured
+
+- **Ordinary work.** We recorded Claude Code on 50 coding tasks and replayed the recordings through
+  the guard. None of the 44 tasks that read nothing untrusted was interrupted. Of the 6 that read a
+  web page, 2 were.
+- **Four known cases.** A script repeats the damaging steps of two real incidents (Clinejection and
+  PocketOS) and two attacks that researchers demonstrated (the GitHub and Supabase MCP leaks), against
+  mock services. Without the guard they take effect. With it, each one was refused or held for
+  approval. That doesn't show that the guard would have stopped a whole incident: a real agent could
+  take another path.
+- **AgentDojo.** This tests the kernel behind an adapter, not the guard. The agent is a script that
+  obeys every injection; no real model has been run. Of 609 attacks, 99.5% succeed without Sanitaire,
+  and 3.3% to 8.2% with it, depending on the configuration. With nobody there to approve, 46 to 66 of
+  the 97 ordinary tasks still finish.
+- **MCPHunt.** We replayed 3,615 published agent traces through the gateway. It stopped 80 of 374
+  leaks, all by recognizing known credential formats, so the leak rate fell from 26.0% to 20.4%. It
+  interrupted 7 of 2,179 clean runs (0.3%), and refused 59 of 268 copies that the task needed.
+  Declaring the servers secret stops every leak, but interrupts 96% of the clean runs.
+- **Formal model.** A [TLA+ model](specs/tla/README.md) of the rules, including the planned
+  containment, keeps its 7 invariants and 2 temporal properties in all 707,056 states of a small
+  setup: three agents and three credentials. It checks the design, not the code.
+
+The methods and their limits are in the [evaluation](docs/eval.md) and [replay](docs/replays.md) guides.
 
 ## What's here today
 
-| Path | What |
+| Path | What it is |
 |---|---|
-| [`specs/semantics/semantics-v0.1.md`](specs/semantics/semantics-v0.1.md) | The precise model: SEIQR compartments, labels, the gate, containment, revocation, recovery, evidence |
-| [`specs/tla/`](specs/tla/README.md) | TLA+ model of the cascade; TLC checks 7 invariants plus liveness over ~700k states, with non-vacuity witnesses |
-| [`docs/threat-model.md`](docs/threat-model.md) | Assets, adversaries, trust boundaries, STRIDE, attack trees |
-| [`docs/control-crosswalk.md`](docs/control-crosswalk.md) | Mapping to OWASP Agentic and LLM Top 10 (2026), MITRE ATLAS, NIST, CoSAI, EU AI Act |
-| [`docs/adr/`](docs/adr) | Architecture decisions |
-| [`crates/kernel`](crates/kernel) | The provenance kernel: contact graph, compartments, Cedar gate, evidence log, provenance tokens, and delegation tokens whose hops only narrow and carry the delegator's exposure; typed declassification and values a principal binds, both checked on the value itself, so an exposed agent keeps working where it is safe ([guide](docs/kernel.md)) |
-| [`crates/scan`](crates/scan) | `sanitaire scan`: attack paths for AI agents in CI workflows and agent configurations, as text, JSON or SARIF ([guide](docs/scan.md)) |
-| [`crates/guard`](crates/guard) | `sanitaire guard`: Claude Code hooks backed by a per-session kernel, with incident replays of Clinejection, PocketOS and the GitHub and Supabase MCP leaks ([guide](docs/guard.md)) |
-| [`crates/broker`](crates/broker) | `sanitaire broker`: short-lived OpenBao and GitHub App credentials issued through the session's gate, revoked with everything derived from them when the session is exposed, each one probed, and receipts that verify offline and say which were proven dead, which only expired and which are still open; each records its holder's RFC 8693 `act` chain, and delegation tokens trade for credentials through token exchange ([guide](docs/authority.md)) |
-| [`crates/gateway`](crates/gateway) | `sanitaire gateway`: MCP servers relayed over Streamable HTTP (2026-07-28 and 2025-11-25) to callers that prove a SPIFFE identity with an X.509- or JWT-SVID; every call a gate decision in one contact graph, so exposure crosses agents through the servers they share; tool lists filtered, refusals as tool errors, server handles bound to their caller, and the same decisions through the AuthZEN API; each caller's own credentials from the broker, revoked with proof when it is fenced, and RFC 8693 token exchange over HTTP ([guide](docs/gateway.md)) |
-| [`crates/agentgateway`](crates/agentgateway), [`python/contextforge`](python/contextforge) | agentgateway and ContextForge as enforcement points of the gateway: an ExtMcp processor and a ContextForge plugin that make every MCP call those gateways relay a decision in the same contact graph, record every answer before the caller sees it, and refuse on any failure; each enforcement point held to the agents it fronts ([guide](docs/plugins.md)) |
-| [`crates/mcp`](crates/mcp) | `sanitaire mcp run`: MCP servers started with a withheld environment and broker credentials for the session; their calls refused and credentials revoked once the session reads untrusted content, and fresh credentials through a restart once it is clean or before they expire ([guide](docs/authority.md#mcp-servers)) |
-| [`eval/`](eval) | A 50-task benign coding suite recorded with Claude Code, in which the guard stopped 2 tasks, both by design, and denied nothing outright; and AgentDojo with Sanitaire as the defense, against an agent that obeys every injection: attack success falls from 99.5% to 3.3–7.7% across configurations, and the principal's bindings, checked by the kernel, recover 8 of the 51 benign tasks that agent-level taint loses for 3 more successful attacks in 609; and MCPHunt's 3,615 published traces replayed through the gateway, whose credential scanner cuts policy-violating credential propagation from 26.0% to 20.3% while interrupting 0.6% of clean runs, where declaring the servers secret stops all of it but interrupts 96% of clean runs ([results](docs/eval.md)) |
-| [`eval/incidents`](eval/incidents) | Clinejection, PocketOS and the GitHub and Supabase MCP leaks replayed in containers: all four land without the guard and are blocked with it ([results](docs/replays.md)) |
-| [`crates/schema`](crates/schema) | Wire types: the single source of truth for the JSON Schema, TypeScript and Pydantic |
-| [`python/sdk`](python/sdk), [`ts/kernel`](ts/kernel) | The kernel in Python (PyO3) and Node (napi-rs), behind one JSON boundary |
-| [`conformance/vectors`](conformance/vectors) | Documents every runtime must reproduce exactly |
-| [`fuzz`](fuzz) | Fuzz targets for every untrusted input |
-| [`docs/roadmap.md`](docs/roadmap.md) | The ten phases |
+| [`crates/guard`](crates/guard), [`crates/tui`](crates/tui) | `sanitaire guard` and `sanitaire tui`: the Claude Code hooks described above, and a live view of your sessions ([guide](docs/guard.md)) |
+| [`crates/broker`](crates/broker) | `sanitaire broker`: issues credentials to clean sessions, revokes them and writes the receipts ([guide](docs/authority.md)) |
+| [`crates/mcp`](crates/mcp) | `sanitaire mcp run`: starts an MCP server with a minimal environment and the credentials issued for the session ([guide](docs/authority.md#mcp-servers)) |
+| [`crates/gateway`](crates/gateway) | `sanitaire gateway`: decides on each MCP call over HTTP by what the calling agent has read; agents prove who they are with SPIFFE ([guide](docs/gateway.md)) |
+| [`crates/agentgateway`](crates/agentgateway), [`python/contextforge`](python/contextforge) | Plugins that make agentgateway and ContextForge ask that gateway about each MCP call; the second hasn't run inside a real ContextForge yet ([guide](docs/plugins.md)) |
+| [`crates/scan`](crates/scan) | `sanitaire scan`: finds known attack paths for AI agents in CI workflows and agent configurations ([guide](docs/scan.md)) |
+| [`crates/kernel`](crates/kernel), [`python/sdk`](python/sdk), [`ts/kernel`](ts/kernel) | The library that decides each action and keeps the hash-chained log, for Rust, Python and Node ([guide](docs/kernel.md)) |
+| [`crates/schema`](crates/schema), [`conformance/vectors`](conformance/vectors) | The shared data types, and test cases that every language must reproduce |
+| [`specs`](specs) | The [exact rules](specs/semantics/semantics-v0.1.md) and the TLA+ model |
+| [`eval`](eval) | The code and results behind the numbers above |
+| [`fuzz`](fuzz) | Fuzz targets for the kernel, its tokens and log, and gateway messages |
+| [`docs`](docs) | The guides, the [threat model](docs/threat-model.md), the [decisions](docs/adr) and the [roadmap](docs/roadmap.md) |
 
 ## Development
 
-You need Rust (via rustup), [uv](https://docs.astral.sh/uv/), Node 22.12+ with pnpm,
-[just](https://just.systems), and Java 11+ for the TLA+ checks.
+[`CONTRIBUTING.md`](CONTRIBUTING.md) lists the tools you need and the ground rules,
+[`AGENTS.md`](AGENTS.md) says how to work here, and [`STATUS.md`](STATUS.md) says where the project
+stands. `just setup` installs the dependencies, and `just ci` runs most of what CI runs. Please report
+security problems [privately](SECURITY.md).
 
-```bash
-just setup        # toolchains and dependencies (builds the kernel for Python)
-just test         # Rust, Python and TypeScript tests, including the conformance vectors
-just codegen      # regenerate schema, fixtures, conformance expectations, Pydantic and TypeScript types
-just tla          # model-check the cascade protocol
-just latency      # decision-latency percentiles and exposure timings
-just guard-latency  # hook latency, process start included
-just fuzz policies 60   # fuzz a target (needs a nightly toolchain and cargo-fuzz)
-just ci           # everything CI runs
-```
+## Origin and related work
 
-Picking up the work? [`STATUS.md`](STATUS.md) says where the project stands and what comes next, and
-[`AGENTS.md`](AGENTS.md) says how to work here, for people and coding agents alike.
+Sanitaire began as [CORDON](https://github.com/ShreeBohara/cordon-agi-house), a prototype built at AGI
+House's Agent Identity Build Day in June 2026. The name comes from *cordon sanitaire*, the quarantine
+line drawn around an outbreak.
 
-## Origin
-
-Sanitaire began as **CORDON**, built in one day at AGI House's Agent Identity Build Day (June 2026):
-[cordon-agi-house](https://github.com/ShreeBohara/cordon-agi-house), tag `v1.0.0-hackathon`. The
-name comes from *cordon sanitaire*, the quarantine line drawn around an outbreak.
-
-## Related work
-
-Sanitaire builds on, and cites rather than re-claims:
-- information-flow control for agents: CaMeL, FIDES, Progent, ROPE, PACT;
-- the fence theorem (PlanTERS);
-- cross-agent taint (SafeFlow) and patient-zero attribution (CASPIAN);
-- epidemic models of agent infection (Agent Smith; Le et al., 2026);
-- capability delegation with cascading revocation (DelegateGuard, HBHC, AgentCap).
-
-"Cordon-MAS" (arXiv:2605.26754) is unrelated work with a similar name. References are listed in
-the semantics.
+It builds on published research, including CaMeL, FIDES, Progent, PlanTERS and SafeFlow. The semantics
+list [all references](specs/semantics/semantics-v0.1.md#references). We looked for another tool that
+withholds credentials by what an agent has read, revokes them, and proves that they are dead. We found
+none as of December 2026.
 
 ## License
 

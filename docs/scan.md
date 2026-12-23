@@ -11,10 +11,13 @@ targets the configurations behind this year's agent incidents:
 - credentials that "don't ask again" saved into a committed settings file (Apiiro).
 
 ```bash
-sanitaire scan .                                   # text report
-sanitaire scan . --format sarif --output scan.sarif  # for GitHub code scanning
-sanitaire scan . --format json                     # findings plus a merged attack graph
+sanitaire scan .
+sanitaire scan . --format sarif --output scan.sarif
+sanitaire scan . --format json
 ```
+
+The first prints a text report. The second writes SARIF for GitHub code scanning. The third prints the
+findings plus a merged attack graph.
 
 | Option | Meaning |
 |---|---|
