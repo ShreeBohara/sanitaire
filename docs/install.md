@@ -16,8 +16,13 @@ description: Get the sanitaire program, and check who built it before you run it
 
 ## The recommended way
 
-You need [`gh`](https://cli.github.com), GitHub's program for the terminal, in version 2.93.0 or
-later. Log in with `gh auth login`. On Windows, use Git Bash.
+You need [`gh`](https://cli.github.com), GitHub's program for the terminal. **Before you use it here,
+`gh --version` has to say 2.93.0 or later:** during the check below, older ones
+[sent your GitHub token to a server that should not get it](https://github.com/cli/cli/security/advisories/GHSA-8xvp-7hj6-mcj9).
+Ubuntu 24.04 and Debian 13 come with an older one, and GitHub has
+[newer packages for Linux](https://github.com/cli/cli/blob/trunk/docs/install_linux.md).
+
+Then log in with `gh auth login`, and run this. On Windows, use Git Bash.
 
 ```sh
 (folder=$(mktemp -d) && cd "$folder" &&
@@ -34,11 +39,6 @@ any other, so that one check covers the program as well.
 
 The download goes to a new temporary folder, so it replaces none of your files. The installer puts
 one file in `~/.local/bin`, and tells you if your terminal does not look there.
-
-**If your `gh` is older:** before 2.49.0 it has no such check, and before 2.93.0 the check
-[sent your GitHub token to a server that should not get it](https://github.com/cli/cli/security/advisories/GHSA-8xvp-7hj6-mcj9).
-Ubuntu 24.04 comes with 2.45.0 and Debian 13 with 2.46.0. GitHub has
-[newer packages for Linux](https://github.com/cli/cli/blob/trunk/docs/install_linux.md).
 
 ## Without a logged-in gh
 
@@ -72,13 +72,15 @@ newest.
 
 ## Update or remove it
 
-To update, install it again, in either way. The new program takes the old one's place in one step,
-so Claude Code's hooks always find a complete one. On Windows, end your Claude Code sessions first:
-a program that is in use cannot be replaced in one step there.
+To update:
 
-Claude Code runs the copy that you ran `guard install` with. If that was another one, such as one
-from `cargo install`, run `~/.local/bin/sanitaire guard install` once. `~/.local/bin/sanitaire guard
-doctor` warns you if that is needed.
+1. **On Windows, end your Claude Code sessions first.** A program that is in use cannot be replaced
+   in one step there.
+2. **Install it again,** in either way. The new program takes the old one's place in one step, so
+   Claude Code's hooks always find a complete one.
+3. **Run `~/.local/bin/sanitaire guard install` again,** and restart Claude Code. Its hooks run the
+   copy that you last ran `guard install` with. That may be an older one somewhere else, such as one
+   from `cargo install`.
 
 An installer that is older than your version stops, because an old release is as validly signed as a
 new one. If you do want version 0.1.0 back, add `--version 0.1.0` after `sh install.sh`, and

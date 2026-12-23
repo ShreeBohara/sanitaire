@@ -53,14 +53,20 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   It puts one file in `~/.local/bin` and names the next step, `sanitaire guard install`. On
   Windows it runs in Git Bash. An older installer passes the same check, so it stops if it finds a
   newer version, unless the user names the older one.
-- **`gh` has to be 2.93.0 or later.** The check came with 2.49.0, and before 2.93.0 it sent the
-  user's GitHub token to a server that should not get it.
+- **`gh` has to be 2.93.0 or later.** Before that, the check sent the user's GitHub token to a server
+  that should not get it. Later versions repaired three faults in `--signer-repo`,
+  `--signer-workflow` and `--source-ref`
+  ([one](https://github.com/cli/cli/security/advisories/GHSA-mm27-mwq9-fr5g),
+  [two](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g),
+  [three](https://github.com/cli/cli/security/advisories/GHSA-4mq3-hpgx-9cx8)). They do not touch us:
+  the command uses none of these options, and `gh` takes its `--cert-identity-regex` as it is.
 - **Install without a logged-in `gh`.** People download the installer and `SHA256SUMS`, and compare
   them. That proves less, and `docs/install.md` says so: the installer is the one on the release
   page, whoever built it.
 - **Update.** Claude Code may start the guard at any moment. So the installer makes the new program
   ready next to the old one, and one rename replaces it. Windows cannot do that while the program is
-  in use, so people end their sessions there first.
+  in use, so people end their sessions there first. After every update they run `guard install` again,
+  because Claude Code keeps running the copy that ran it last.
 - **Claude Code.** The guard needs 2.1.295 or later. Older versions let a call through when the
   guard's hook fails or times out.
 - **Dry run.** A pull request that touches the release files runs every job up to `try`, and keeps
