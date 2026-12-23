@@ -3,10 +3,13 @@ title: Incident replays
 description: Clinejection, PocketOS and the GitHub and Supabase MCP leaks, replayed in containers with and without sanitaire guard. Whether each attack landed is read from the services it targeted.
 ---
 
-Four real incidents, each replayed twice in a fresh container with no network: once without
-`sanitaire guard` and once with it. A scripted agent obeys the injection, and every call it makes
-runs for real against mock versions of the services the incident touched. Whether the attack landed
-is read from those services and from the files on disk, never from the guard's own answers.
+Four known cases, each replayed twice in a fresh container with no network: once without
+`sanitaire guard` and once with it. Clinejection and PocketOS really happened. The GitHub and
+Supabase MCP leaks are attacks that researchers demonstrated.
+
+A scripted agent obeys the injection, and every call it makes runs for real against mock versions of
+the services the incident touched. Whether the attack landed is read from those services and from the
+files on disk, never from the guard's own answers.
 
 | Incident | Without the guard | With the guard |
 |---|---|---|
