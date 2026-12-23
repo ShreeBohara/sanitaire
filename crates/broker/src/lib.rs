@@ -1842,7 +1842,7 @@ fn issued_elsewhere(grant: &Grant, backend: &dyn Backend) -> Option<String> {
     (!same).then(|| {
         let from = grant.issuer.as_deref().map(address);
         let now = server.as_deref().map(address);
-        let elsewhere = if from == now {
+        let elsewhere = if from.is_some() && from == now {
             "another namespace there"
         } else {
             now.as_deref().unwrap_or("no server")

@@ -314,7 +314,6 @@ fn doctor_checks_each_backend_and_agents_cannot_issue() {
     assert_eq!(fixture.github.live_tokens(), 0);
 }
 
-/// Runs `sanitaire` with `args`, and returns whether it exited 0 and what it printed.
 /// Somebody may have pasted a token there.
 #[test]
 fn doctor_does_not_show_the_app_id() {
@@ -353,6 +352,7 @@ fn doctor_escapes_what_a_server_says() {
     assert!(!acts_on_a_terminal(&output), "{output:?}");
 }
 
+/// Runs `sanitaire` with `args`, and returns whether it exited 0 and what it printed.
 fn run(fixture: &Fixture, args: &[&str]) -> (bool, String) {
     let output = command(fixture, args).output().unwrap();
     (output.status.success(), text(&output))

@@ -1069,6 +1069,23 @@ fn the_error_about_another_namespace_shows_neither() {
     assert_eq!(fixture.bao.live_tokens(), 1);
 }
 
+/// A record from before the issuer was stored, whose backend is now one without a server.
+#[test]
+fn the_error_about_a_backend_without_a_server_names_no_namespace() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("issuer");
+        grant["backend"] = json!("dev");
+    });
+    let reports = broker(&fixture)
+        .revoke(&[id], Duration::from_secs(3))
+        .unwrap();
+    let said = format!("{reports:?}");
+    assert!(said.contains("now names no server"), "{said}");
+}
+
 // ----- Whatever an issuer says about its credential, it is recorded ----------------------------
 
 #[test]
