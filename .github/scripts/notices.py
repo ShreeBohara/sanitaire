@@ -27,6 +27,9 @@ from release import ROOT, TARGETS
 # What libraries call these files. Some keep them in a folder, as in .licenses/Somebody-MIT.
 FILE = re.compile(r"(?i)((un)?licen[cs]es?|copying|copyright|notices?|third[-_]party)([-._].*)?")
 FOLDER = re.compile(r"(?i)\.?licen[cs]es")
+# Microsoft's terms for the C runtime inside the Windows program ask for a notice of our own:
+# https://learn.microsoft.com/en-us/legal/windows-sdk/license, "Distribution Requirements"
+OURS = "Sanitaire, Copyright 2026 Sanitaire contributors, under the Apache License 2.0 in LICENSE."
 # The C library inside the programs for Linux. Rust brings its own copy, but without a notice.
 MUSL = Path("/usr/share/doc/musl/copyright")
 
@@ -72,7 +75,8 @@ def notices(packages: list[dict], others: dict[str, bytes]) -> bytes:
         for text in found:
             if name not in texts.setdefault(text, []):
                 texts[text].append(name)
-    head = ["This program contains the libraries below. Their licenses follow, each text once."]
+    head = [OURS, ""]
+    head.append("This program contains the libraries below. Their licenses follow, each text once.")
     head.append("RUST-NOTICES.html has those of Rust's standard library, which is in it as well.")
     if without:
         applies = "These have no text of their own, and the Apache License 2.0 in LICENSE applies: "

@@ -38,6 +38,7 @@ class Notices(unittest.TestCase):
             ],
             {"musl": b"A C library\n"},
         ).decode()
+        self.assertRegex(text, r"\ASanitaire, Copyright 20\d\d ")
         for once in ("The same text, by Ä", "Another text", "A C library"):
             self.assertEqual(text.count(once), 1, once)
         self.assertIn("From one 1.0.0, three 1.0.0:\n\nThe same text, by Ä\n", text)
