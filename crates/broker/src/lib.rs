@@ -973,19 +973,35 @@ impl Broker {
                 // The log may keep this process waiting for longer than it lives.
                 let ids: Vec<&str> = recorded.iter().map(|grant| grant.id.as_str()).collect();
                 let noted = self.note_request(session, &ids, backend);
-                let logged = ledger
-                    .revoke_credentials(&nodes, backend)
-                    .map(|requested| self.forget_logged(&ledger, &requested));
-                requests.push(logged.or_else(|error| {
-                    noted.map_err(|record| {
+                let ask = |nodes: &[String]| {
+                    let requested = ledger.revoke_credentials(nodes, backend)?;
+                    self.forget_logged(&ledger, &requested);
+                    Ok::<_, String>(())
+                };
+                let mut refused: Vec<(&[String], String)> = ask(&nodes)
+                    .err()
+                    .map(|error| (&nodes[..], error))
+                    .into_iter()
+                    .collect();
+                // If another process holds the session's lock, each look at the log would wait for it.
+                let look = !refused.is_empty() && !ledger.busy();
+                if look && nodes.len() > 1 {
+                    // A log made anew may know only some of them.
+                    let one_by_one = nodes.chunks(1);
+                    refused = one_by_one
+                        .filter_map(|one| ask(one).err().map(|error| (one, error)))
+                        .collect();
+                }
+                let log = look.then(|| ledger.entries().ok()).flatten();
+                requests.push(Ok(()));
+                requests.extend(refused.into_iter().map(|(nodes, error)| {
+                    noted.clone().map_err(|record| {
                         format!("{error}; and the broker could not record the request: {record}")
                     })?;
-                    // A log made anew does not know the credential, and never will. If another process
-                    // holds the session's lock, a look at the log would wait for it once more.
-                    let anew = !ledger.busy()
-                        && ledger.entries().is_ok_and(|log| {
-                            !nodes.iter().any(|node| shows_issue(&log, node))
-                        });
+                    // A log made anew does not know the credential, and never will.
+                    let anew = log
+                        .as_ref()
+                        .is_some_and(|log| !nodes.iter().any(|node| shows_issue(log, node)));
                     if anew || self.ended(session) {
                         Ok(())
                     } else {
@@ -1008,7 +1024,10 @@ impl Broker {
             for request in requests {
                 if let Err(error) = request.and_then(|()| self.store.set_pending(session, Some(0)))
                 {
-                    errors.push(format!("session {session}: {error}"));
+                    let error = format!("session {session}: {error}");
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
                 }
             }
         }

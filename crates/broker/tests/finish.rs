@@ -2168,6 +2168,33 @@ fn a_person_waits_no_longer_than_needed_for_a_session_that_is_in_use() {
     });
 }
 
+/// A new log knows nothing of what was issued before it. That does not keep the rest out of it.
+#[test]
+fn a_log_made_anew_takes_the_requests_it_can() {
+    for old_first in [true, false] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let old = issue_to(&fixture, SESSION, "shop-push");
+        std::fs::remove_dir_all(fixture.env.store().session_dir(SESSION)).unwrap();
+        fixture.start(SESSION);
+        let new = issue_to(&fixture, SESSION, "shop-push");
+        let mut ids = [old, new.clone()];
+        if !old_first {
+            ids.reverse();
+        }
+        let broker = broker(&fixture);
+        let reports = broker.revoke(&ids, Duration::from_secs(5)).unwrap();
+        assert!(ids.iter().all(|id| verified(&fixture, id)), "{reports:?}");
+        assert_eq!(reports[0].errors, [""; 0], "old first: {old_first}");
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 1, "old first: {old_first}");
+        assert!(standing[0].credential.ends_with(&new));
+        assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+        assert_eq!(receipts(&fixture), 1, "old first: {old_first}");
+        assert_eq!(broker.still_open().0, []);
+    }
+}
+
 /// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
 /// has to get the outcome.
 #[test]
