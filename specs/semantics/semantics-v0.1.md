@@ -495,8 +495,12 @@ probe recorded later still does.
 - A revocation still unverified after `N` attempts escalates: rotate the parent and alert.
 - **Containment is complete only when every revocation has a `revocation_probed` event with
   `verified: true`.**
-- The **zombie window**, the time from revocation request to verification, is reported. If the clock
-  did not move on in between, the window is reported as not measured, never as zero.
+- The **zombie window**, the time from the first revocation request to verification, is reported. If
+  the clock did not move on in between, the window is reported as not measured, never as zero.
+- If the log took the request later than the broker did, the `revocation_probed` and
+  `revocation_closed` events carry `asked_ms`: when the broker was first asked, by its own record.
+  Every reported duration then counts from there. If that time is before the credential was
+  registered, or after the log's request, it is wrong, and no duration is reported.
 
 ### 8.4 Delegation revocation
 

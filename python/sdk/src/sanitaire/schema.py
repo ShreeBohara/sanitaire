@@ -551,6 +551,11 @@ class RevocationProbed(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    asked_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    When it was first asked for, in milliseconds since the Unix epoch, if the log took the
+    request only later. The broker says so by its own record, which nobody signs.
+    """
     credential: str
     """
     Credential probed.
@@ -1359,6 +1364,11 @@ class RevocationClosed(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    asked_ms: Annotated[int | None, Field(ge=0)] = None
+    """
+    When it was first asked for, in milliseconds since the Unix epoch, if the log took the
+    request only later. The broker says so by its own record, which nobody signs.
+    """
     credential: str
     """
     The credential, whose revocation was requested.

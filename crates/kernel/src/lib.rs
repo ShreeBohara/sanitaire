@@ -31,4 +31,4 @@ pub mod token;
 pub mod value;
 
 pub use error::KernelError;
-pub use kernel::{Evaluation, Kernel, KernelBuilder, Ruling, Snapshot};
+pub use kernel::{Evaluation, Kernel, KernelBuilder, Ruling, Snapshot, Times};

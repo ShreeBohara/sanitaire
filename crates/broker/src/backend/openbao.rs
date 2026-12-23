@@ -154,6 +154,16 @@ impl Backend for OpenBao {
 
     fn mint(&self, scope: &Scope<'_>, now_ms: u64) -> Result<Minted, String> {
         let policies = &scope.credential.policies;
+        // OpenBao changes such a name, and grants what the new one stands for.
+        if let Some(policy) = policies
+            .iter()
+            .find(|policy| policy.trim().to_lowercase() != **policy)
+        {
+            return Err(format!(
+                "OpenBao keeps the names of policies in lower case and without spaces around them, so write {:?} instead of {policy:?} in broker.toml",
+                policy.trim().to_lowercase()
+            ));
+        }
         if let Some(parent) = scope.parent {
             let allowed: Vec<&str> = parent["policies"]
                 .as_array()

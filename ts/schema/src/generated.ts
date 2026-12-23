@@ -556,6 +556,11 @@ export interface RevocationRequested {
  */
 export interface RevocationProbed {
   /**
+   * When it was first asked for, in milliseconds since the Unix epoch, if the log took the
+   * request only later. The broker says so by its own record, which nobody signs.
+   */
+  asked_ms?: number | null;
+  /**
    * Credential probed.
    */
   credential: string;
@@ -588,6 +593,11 @@ export interface RevocationProbed {
  * proof, and changes no state: containment stays incomplete.
  */
 export interface RevocationClosed {
+  /**
+   * When it was first asked for, in milliseconds since the Unix epoch, if the log took the
+   * request only later. The broker says so by its own record, which nobody signs.
+   */
+  asked_ms?: number | null;
   /**
    * The credential, whose revocation was requested.
    */

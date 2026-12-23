@@ -29,7 +29,7 @@ use std::{
 };
 
 use serde::{Deserialize, de::IgnoredAny};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 /// How long a restart waits for calls in flight to finish.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -186,28 +186,47 @@ struct Relay<'a> {
     restarted: Option<Option<String>>,
 }
 
-/// What of an answer to `initialize` a client goes by for as long as it is connected. The rest of the
-/// answer, such as the server's instructions, may be what [`Value`] does not take.
-fn description(answer: &str) -> Option<Value> {
-    let Handshake { result } = serde_json::from_str(answer).ok()?;
-    Some(json!({
-        "name": result.server["name"],
-        "version": result.server["version"],
-        "capabilities": result.capabilities,
-    }))
+/// What of an answer to `initialize` a client goes by for as long as it is connected. What [`Value`]
+/// does not take, such as half an emoji, is compared by its text.
+fn description(answer: &str) -> Value {
+    let about = serde_json::from_str::<Handshake>(answer)
+        .unwrap_or_default()
+        .result;
+    let server = about
+        .server
+        .and_then(|server| serde_json::from_str::<ServerInfo>(server.get()).ok())
+        .unwrap_or_default();
+    json!({
+        "name": part(server.name.as_deref()),
+        "version": part(server.version.as_deref()),
+        "capabilities": part(about.capabilities.as_deref()),
+    })
 }
 
-#[derive(Deserialize)]
+fn part(raw: Option<&RawValue>) -> Value {
+    raw.map_or(Value::Null, |raw| {
+        serde_json::from_str(raw.get()).unwrap_or_else(|_| raw.get().into())
+    })
+}
+
+#[derive(Default, Deserialize)]
 struct Handshake {
+    /// None in an error.
+    #[serde(default)]
     result: Described,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Described {
-    #[serde(default, rename = "serverInfo")]
-    server: Value,
-    #[serde(default)]
-    capabilities: Value,
+    #[serde(rename = "serverInfo")]
+    server: Option<Box<RawValue>>,
+    capabilities: Option<Box<RawValue>>,
+}
+
+#[derive(Default, Deserialize)]
+struct ServerInfo {
+    name: Option<Box<RawValue>>,
+    version: Option<Box<RawValue>>,
 }
 
 /// How `new` differs from `old`, both from [`description`].
@@ -547,7 +566,21 @@ impl Relay<'_> {
                     "sanitaire: JSON-RPC batches are not part of MCP; send one message per line",
                 );
             }
-            _ => return self.reject(-32700, "sanitaire: a line that is not a JSON-RPC message"),
+            _ => {
+                // The client waits for the answer to a request, and knows it by its id.
+                let id = match serde_json::from_str(line) {
+                    Ok(Envelope {
+                        id: Some(id),
+                        method: Some(_),
+                    }) => id,
+                    _ => Value::Null,
+                };
+                return self.write_error(
+                    &id,
+                    -32700,
+                    "sanitaire: a line that cannot be read as a JSON-RPC message",
+                );
+            }
         };
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id");
@@ -739,7 +772,7 @@ impl Relay<'_> {
         let id = key(id);
         if self.describing.as_ref() == Some(&id) {
             self.describing = None;
-            self.described = description(line);
+            self.described = Some(description(line));
         }
         self.in_flight.remove(&id);
     }
@@ -904,8 +937,8 @@ impl Relay<'_> {
                             message.method.is_none() && message.id.as_ref() == Some(&replay)
                         });
                         if answers {
-                            if let (Some(old), Some(new)) = (&self.described, &description(&line)) {
-                                self.restarted = Some(difference(old, new));
+                            if let Some(old) = &self.described {
+                                self.restarted = Some(difference(old, &description(&line)));
                             }
                             break;
                         }

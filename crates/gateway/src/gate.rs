@@ -13,7 +13,7 @@ use std::{
 
 use sanitaire_broker::ledger::{self as broker_ledger, Issue, Issuing};
 use sanitaire_guard::ops::{Closing, Probe, RECORDS_APART, SealedLog};
-use sanitaire_kernel::label;
+use sanitaire_kernel::{Times, label};
 use sanitaire_schema::{
     Argument, Confidentiality, DelegationFacts, EdgeKind, EventBody, GateAction, GateRequest,
     Integrity, KernelConfig, Label, LogEntry, NodeId, NodeKind, Outcome as ActuatorOutcome, Rung,
@@ -918,7 +918,10 @@ impl broker_ledger::Ledger for Gate {
                     probe.observed.clone(),
                     probe.verified,
                     probe.live,
-                    probe.expires_ms,
+                    Times {
+                        expires_ms: probe.expires_ms,
+                        asked_ms: probe.asked_ms,
+                    },
                 )
             })?;
         }
@@ -933,7 +936,10 @@ impl broker_ledger::Ledger for Gate {
                 kernel.close_revocation(
                     &NodeId(closing.credential.clone()),
                     closing.outcome,
-                    closing.expires_ms,
+                    Times {
+                        expires_ms: closing.expires_ms,
+                        asked_ms: closing.asked_ms,
+                    },
                     closing.detail.clone(),
                 )
             })?;

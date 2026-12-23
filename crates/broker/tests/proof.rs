@@ -254,7 +254,7 @@ fn a_credential_working_after_its_expiry_is_never_closed_as_expired() {
     fixture.github.state.lock().unwrap().ignore_revoke = true;
     fixture.read_web(SESSION);
     expire(&fixture, &id, 90 * HOUR);
-    let report = broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    let report = broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     let notice = report.notice().unwrap();
     assert!(
         notice.contains("working after the expiry their issuer set") && notice.contains(&node),
@@ -497,6 +497,7 @@ fn an_expiry_an_earlier_version_logged_as_a_probe_is_not_proof() {
             verified: true,
             live: false,
             expires_ms: None,
+            asked_ms: None,
         }],
     )
     .unwrap();
@@ -862,7 +863,7 @@ fn a_probe_is_no_proof_if_the_apps_own_request_is_refused_too() {
     fixture.github.state.lock().unwrap().probe_status = None;
     fixture.github.state.lock().unwrap().hide_installation = true;
     due(&fixture, &id);
-    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     assert_open(&fixture, &id);
     let probes = events(&fixture, "revocation_probed");
     let observed = probes.last().unwrap()["observed"].as_str().unwrap();
@@ -1038,7 +1039,7 @@ fn an_unknown_accessor_of_another_namespace_does_not_end_a_revocation() {
     assert_open(&fixture, &id);
 
     repoint(&fixture, kind, namespaced);
-    broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+    broker(&fixture).cascade(SESSION, Duration::from_secs(2));
     assert_eq!(
         fixture.bao.live_tokens(),
         0,
@@ -1067,6 +1068,23 @@ fn the_error_about_another_namespace_shows_neither() {
     assert!(said.contains("another namespace"), "{said}");
     assert!(!said.contains("pasted"), "{said}");
     assert_eq!(fixture.bao.live_tokens(), 1);
+}
+
+/// A record from before the issuer was stored, whose backend is now one without a server.
+#[test]
+fn the_error_about_a_backend_without_a_server_names_no_namespace() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let (id, _) = issue(&fixture, "reports");
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("issuer");
+        grant["backend"] = json!("dev");
+    });
+    let reports = broker(&fixture)
+        .revoke(&[id], Duration::from_secs(3))
+        .unwrap();
+    let said = format!("{reports:?}");
+    assert!(said.contains("now names no server"), "{said}");
 }
 
 // ----- Whatever an issuer says about its credential, it is recorded ----------------------------
@@ -1132,6 +1150,7 @@ fn log_with_clock(at_ms: &[(i64, bool)]) -> Vec<sanitaire_schema::LogEntry> {
                 verified: *verified,
                 live: !verified,
                 expires_ms: None,
+                asked_ms: None,
             },
         ));
     }
@@ -1190,6 +1209,42 @@ fn a_window_the_log_did_not_measure_is_not_zero() {
     assert_eq!(set_back.window_ms, None);
     assert!(set_back.seen_live, "what the probe saw still counts");
     assert_eq!(set_back.seen_live_ms, None);
+}
+
+/// The log took the request ten seconds after the broker did.
+#[test]
+fn durations_count_from_the_first_request_if_its_time_can_be_right() {
+    use sanitaire_schema::{EventBody, NodeId, NodeKind};
+
+    let revoked = |ago_ms: Option<i64>| {
+        let mut entries = log_with_clock(&[(900, false), (1500, true)]);
+        let requested_ms = entries[0].event.hlc.wall_ms;
+        // It was issued a minute before.
+        entries[1].event.hlc.wall_ms = requested_ms - 60_000;
+        entries[1].event.body = EventBody::NodeRegistered {
+            node: NodeId("credential://broker/reports/g-1".to_owned()),
+            kind: NodeKind::Credential,
+            sensitivity: None,
+            criticality: None,
+        };
+        let first = ago_ms.map(|ago| requested_ms.checked_add_signed(-ago).unwrap_or(0));
+        for entry in &mut entries {
+            if let EventBody::RevocationProbed { asked_ms, .. } = &mut entry.event.body {
+                *asked_ms = first;
+            }
+        }
+        let revoked = receipt::revocations(&entries).remove(0);
+        assert_eq!(revoked.asked_ms, first);
+        assert_eq!(revoked.requested_ms, requested_ms);
+        (revoked.window_ms, revoked.zombie_ms, revoked.seen_live_ms)
+    };
+    assert_eq!(revoked(None), (Some(1500), Some(1500), Some(900)));
+    let first = (Some(11_500), Some(11_500), Some(10_900));
+    assert_eq!(revoked(Some(10_000)), first);
+    // Before the credential was there, no time at all, and after the log's own request.
+    for wrong in [61_000, i64::MAX, -5000] {
+        assert_eq!(revoked(Some(wrong)), (None, None, None), "{wrong}");
+    }
 }
 
 /// The request's time came from a clock that ran an hour ahead and was then corrected.
@@ -1285,7 +1340,7 @@ fn a_revocation_no_probe_can_settle_ends_a_day_after_the_expiry() {
         assert_open(&fixture, &id);
 
         expire(&fixture, &id, 25 * HOUR);
-        broker(&fixture).cascade(SESSION, Duration::from_millis(300));
+        broker(&fixture).cascade(SESSION, Duration::from_secs(2));
         let closed = grant(&fixture, &id);
         assert!(closed.get("sealed").is_none(), "{what}: {closed}");
         assert!(

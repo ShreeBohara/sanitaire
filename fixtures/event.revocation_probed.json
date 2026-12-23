@@ -1,6 +1,7 @@
 {
   "actor": "spiffe://example.org/sanitaire/kernel",
   "body": {
+    "asked_ms": 1794000000000,
     "credential": "credential://github/actions-cache-token",
     "expires_ms": 1794003600000,
     "observed": "401 Bad credentials",

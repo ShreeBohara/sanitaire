@@ -870,3 +870,80 @@ fn a_handshake_the_relay_cannot_read_whole_is_still_one() {
         assert_eq!(*restarts.lock().unwrap(), [Some(change)]);
     }
 }
+
+/// Odd text in what the comparison goes by does not hide a change, nor make one up.
+#[test]
+fn a_changed_server_is_reported_whatever_its_handshake_holds() {
+    let version = "its version was \"1\" and is now \"2\"";
+    let cases = [
+        ("<half>", vec![], None, Some(version)),
+        ("<deep>", vec![], None, Some(version)),
+        ("", vec!["<half>", "<half>"], None, Some(version)),
+        ("<half>", vec!["<deep>", "<deep>"], Some("1"), None),
+        (
+            "",
+            vec!["<half>", "<deep>"],
+            Some("1"),
+            Some("its capabilities was"),
+        ),
+        (
+            "",
+            vec!["known", "<half>"],
+            Some("1"),
+            Some("its capabilities was"),
+        ),
+    ];
+    for (title, abilities, version, expected) in cases {
+        let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+        let policy = Scripted::new(env("ghs_one"), verdicts);
+        let restarts = policy.restarts.clone();
+        let spawner = FakeSpawner {
+            title: title.to_owned(),
+            abilities: abilities.clone(),
+            version: version.map(str::to_owned),
+            ..FakeSpawner::default()
+        };
+        let mut client = Client::start(policy, spawner);
+        let id = client.request("initialize", json!({ "protocolVersion": "2025-11-25" }));
+        // As a text if the client's own parser does not take it.
+        while !matches!(client.recv(), answer if answer.is_string() || answer["id"] == id) {}
+        client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        let call = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+        assert!(text(client.until(call).last().unwrap()).contains("generation=2"));
+        client.close();
+        let restarts = restarts.lock().unwrap();
+        let [change] = restarts.as_slice() else {
+            panic!("{restarts:?}");
+        };
+        match (change, expected) {
+            (Some(change), Some(expected)) => assert!(change.starts_with(expected), "{change}"),
+            (change, expected) => assert!(change.is_none() && expected.is_none(), "{change:?}"),
+        }
+    }
+}
+
+/// Without its id, the client would wait for the answer until it gives up.
+#[test]
+fn a_request_the_relay_cannot_read_whole_is_refused_by_its_id() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let mut client = Client::start(Scripted::new(env("ghs_one"), VecDeque::new()), spawner);
+    client.handshake();
+    let half = r#""\ud83d""#.to_owned();
+    for (id, odd) in [("77", half), (r#""a""#, "[".repeat(200) + &"]".repeat(200))] {
+        client.send_raw(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"whoami","arguments":{{"x":{odd}}}}}}}"#
+        ));
+        let answer = client.recv();
+        assert_eq!(answer["error"]["code"], -32700, "{answer}");
+        assert_eq!(answer["id"].to_string(), id, "{answer}");
+    }
+    let answer = client.call("whoami");
+    assert!(text(&answer).contains("generation=1"), "{answer}");
+    client.close();
+    assert_eq!(
+        record.lock().unwrap().calls,
+        ["whoami"],
+        "it saw none of them"
+    );
+}
