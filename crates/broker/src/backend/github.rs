@@ -148,8 +148,8 @@ impl Backend for GitHubApp {
                 return Err(problem);
             }
             let allowed = strings(&parent["repositories"]);
-            if let Some(extra) = repositories.iter().find(|repo| !allowed.contains(repo)) {
-                return Err(format!("repository {extra} is not one of the parent's"));
+            if repositories.iter().any(|repo| !allowed.contains(repo)) {
+                return Err("its repositories are not all among the parent's".to_owned());
             }
         }
         let jwt = self.key.app_jwt(&self.app_id, now_ms / 1000)?;

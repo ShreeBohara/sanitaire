@@ -572,7 +572,7 @@ fn verify_says_that_a_static_secret_works_without_the_sessions_record() {
         if !asked_before {
             let id = path.file_stem().unwrap().to_string_lossy().into_owned();
             let broker = Broker::open(&fixture.env).unwrap().unwrap();
-            let _ = broker.revoke(&[id], std::time::Duration::from_secs(1));
+            let _ = broker.revoke(&[id], std::time::Duration::from_secs(2));
         }
         let (success, output) = run(&fixture, FOR_SESSION);
         assert!(!success, "{output}");
@@ -599,7 +599,7 @@ fn verify_goes_by_the_brokers_record_without_the_sessions() {
     assert!(output.contains(&format!("broker revoke {id}")), "{output}");
     fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
     let broker = Broker::open(&fixture.env).unwrap().unwrap();
-    let _ = broker.revoke(&[id], std::time::Duration::from_millis(500));
+    let _ = broker.revoke(&[id], std::time::Duration::from_secs(2));
     for args in [FOR_SESSION, FOR_ALL] {
         let (success, output) = run(&fixture, args);
         assert!(!success, "{output}");

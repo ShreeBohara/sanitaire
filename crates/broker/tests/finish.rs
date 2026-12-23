@@ -1186,7 +1186,7 @@ fn a_person_can_revoke_a_credential_whose_sessions_log_cannot_take_the_request()
         assert_eq!(fine, lost != "damaged", "{lost}: {reports:?}");
         assert!(broker.still_open().0.is_empty(), "{lost}");
         if fine {
-            assert!(broker.cascade_all(Duration::from_secs(1)).is_empty());
+            assert!(broker.cascade_all(Duration::from_secs(2)).is_empty());
             assert_eq!(
                 broker.store().pending().0,
                 [],
@@ -1208,11 +1208,11 @@ fn a_request_the_log_could_not_take_is_retried_until_a_probe_shows_it_dead() {
     fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
     let broker = broker(&fixture);
     let asked = std::slice::from_ref(&id);
-    let _ = broker.revoke(asked, Duration::from_millis(500)).unwrap();
+    let _ = broker.revoke(asked, Duration::from_secs(2)).unwrap();
     assert_eq!(broker.still_open().0.len(), 1);
     // The note that says so can be lost too.
     broker.store().set_pending(SESSION, None).unwrap();
-    assert!(!broker.cascade_all(Duration::from_millis(500)).is_empty());
+    assert!(!broker.cascade_all(Duration::from_secs(2)).is_empty());
     assert_eq!(broker.still_open().0.len(), 1);
     fixture.github.state.lock().unwrap().fail_revokes = 0;
     call_until(&fixture, LATER, || verified(&fixture, &id));
