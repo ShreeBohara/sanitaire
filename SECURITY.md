@@ -5,8 +5,8 @@ production.
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities **privately** through GitHub's *Report a vulnerability* button (the
-repository's Security tab, then Advisories). Do not open public issues, pull requests or discussions
+Please report vulnerabilities **privately**: open this repository's **Security and quality** tab on
+GitHub and click **Report a vulnerability**. Do not open public issues, pull requests or discussions
 about security problems.
 
 We aim to acknowledge reports within five working days and to agree on a disclosure timeline with
