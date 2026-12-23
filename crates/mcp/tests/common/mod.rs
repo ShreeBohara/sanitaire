@@ -224,6 +224,8 @@ pub struct Scripted {
     pub verdicts: VecDeque<Verdict>,
     /// How many ticks it was told about.
     pub ticks: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of them had come at each of its questions.
+    pub ticks_by_question: Arc<Mutex<Vec<usize>>>,
     /// How many of them came before the last restart was done.
     pub ticks_by_restart: Arc<std::sync::atomic::AtomicUsize>,
     /// What it was told about each restart.
@@ -238,6 +240,7 @@ impl Scripted {
             first,
             verdicts,
             ticks: Arc::default(),
+            ticks_by_question: Arc::default(),
             ticks_by_restart: Arc::default(),
             restarts: Arc::default(),
             finished: Arc::default(),
@@ -251,6 +254,8 @@ impl Policy for Scripted {
     }
 
     fn check(&mut self, _message: &Value, _busy: bool) -> Verdict {
+        let ticks = self.ticks.load(std::sync::atomic::Ordering::SeqCst);
+        self.ticks_by_question.lock().unwrap().push(ticks);
         self.verdicts.pop_front().unwrap_or(Verdict::Forward)
     }
 

@@ -33,9 +33,11 @@ class Skip(NamedTuple):
 # A skipped job checked nothing, so add one only if its reason says what covers it instead.
 MAY_SKIP: tuple[Skip, ...] = ()
 
-# What ci.yml leaves out of pull requests, because Macs are scarce. GitHub does not list a job that
-# a matrix leaves out, so without this nobody would notice if it were missing from other runs too.
-NOT_IN_PULL_REQUESTS = ("Python (macos-latest)", "TypeScript (macos-latest)")
+# The jobs on a Mac. ci.yml starts others for pull requests, because GitHub is short of the newer
+# Macs. GitHub does not list a job that a matrix leaves out, so without this nobody would notice if
+# one were missing.
+MACS = ("Python (macos-latest)", "Rust (macos-latest)", "TypeScript (macos-latest)")
+MACS_IN_PULL_REQUESTS = ("Rust (macos-15-intel)",)
 
 
 def problems(
@@ -44,9 +46,9 @@ def problems(
     """Why this run is not a success, a line for each job. Empty if every job ran and succeeded."""
     others = sorted((job for job in jobs if job["name"] != SELF), key=lambda job: job["name"])
     found = [] if needs and others else ["no jobs are listed, so nothing was checked"]
-    if event != "pull_request":
-        missing = set(NOT_IN_PULL_REQUESTS) - {job["name"] for job in others}
-        found += [f"{name}: missing. Only pull requests leave it out" for name in sorted(missing)]
+    macs = MACS_IN_PULL_REQUESTS if event == "pull_request" else MACS
+    missing = set(macs) - {job["name"] for job in others}
+    found += [f"{name}: missing. ci.yml has to start it on {event}" for name in sorted(missing)]
     for job_id, need in sorted(needs.items()):
         result = need["result"]
         if result == "skipped" and any(skip.job == job_id for skip in may_skip):

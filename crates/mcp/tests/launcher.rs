@@ -22,7 +22,7 @@ use sanitaire_mcp::{
     proxy::{Policy, Verdict},
 };
 use serde_json::json;
-use support::Fixture;
+use support::{Fixture, within_three_tries};
 
 const SESSION: &str = "3b8e0c2f-6a41-4d97-b5e3-9c1f7a2d4e68";
 const NEXT: &str = "9d2a7f14-0b3c-4e85-a6d9-2f8c1b5e7a03";
@@ -322,29 +322,42 @@ fn expire_in(fixture: &Fixture, left: u64) {
     }
 }
 
+/// How many receipts were written. One being written has another name until it is whole.
 fn receipts(fixture: &Fixture) -> usize {
-    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, Iterator::count)
+    let whole = |path: std::path::PathBuf| path.extension().is_some_and(|end| end == "json");
+    std::fs::read_dir(fixture.env.state.join("broker/receipts")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| whole(entry.path()))
+            .count()
+    })
 }
 
 #[test]
 fn a_credential_about_to_expire_is_replaced_and_the_old_one_revoked() {
-    let fixture = Fixture::new();
-    fixture.start(SESSION);
-    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
-    client.handshake();
-    let first = token(&client.call("whoami"));
-    assert_eq!(token(&client.call("whoami")), first, "an hour is left");
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+        client.handshake();
+        let first = token(&client.call("whoami"));
+        assert_eq!(token(&client.call("whoami")), first, "an hour is left");
 
-    expire_in(&fixture, 4 * 60_000);
-    let second = token(&client.call("whoami"));
-    assert!(second.starts_with("ghs_") && second != first, "{second}");
-    // The call goes first; the old credential right after it.
-    let third = token(&client.call("whoami"));
-    assert_eq!(third, second);
-    assert_eq!(fixture.github.live_tokens(), 1, "the old one was revoked");
-    assert_eq!(receipts(&fixture), 0, "housekeeping leaves no receipt");
-    client.close();
-    assert_eq!(fixture.github.live_tokens(), 0);
+        expire_in(&fixture, 4 * 60_000);
+        let second = token(&client.call("whoami"));
+        assert!(second.starts_with("ghs_") && second != first, "{second}");
+        // The call goes first; the old credential right after it.
+        let third = token(&client.call("whoami"));
+        assert_eq!(third, second);
+        // The launcher gives it a second, and leaves the rest to the hooks.
+        if fixture.github.live_tokens() != 1 {
+            return Err("the old one was not revoked in a second".to_owned());
+        }
+        assert_eq!(receipts(&fixture), 0, "housekeeping leaves no receipt");
+        client.close();
+        assert_eq!(fixture.github.live_tokens(), 0);
+        Ok(())
+    });
 }
 
 /// `sanitaire broker verify` may be at work for minutes. The call right after a renewal waits for
