@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -133,7 +134,7 @@ class Files(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
+        self.folder = Path(folder.name).resolve()
         self.dist = self.folder / "dist"
         self.dist.mkdir()
         self.version = current_version()
@@ -158,7 +159,13 @@ class Files(unittest.TestCase):
             tar.add(program, program.name)
 
     def install(
-        self, system: str = "Linux x86_64", path: str = "", version: str = ""
+        self,
+        system: str = "Linux x86_64",
+        path: str = "",
+        version: str = "",
+        to: str = "",
+        source: str = "",
+        **environment: str,
     ) -> tuple[int, str]:
         """Runs the installer as if on `system`. The program would go to self.folder/home."""
         commands = self.folder / "commands"
@@ -171,16 +178,20 @@ class Files(unittest.TestCase):
         for command in commands.iterdir():
             command.chmod(0o755)
         done = subprocess.run(
-            ["sh", self.dist / "install.sh", "--from", self.dist.as_uri()]
-            + (["--version", version] if version else []),
+            ["sh", self.dist / "install.sh", "--from", source or self.dist.as_uri()]
+            + (["--version", version] if version else [])
+            + (["--to", to] if to else []),
             # Only the system's own commands: this machine may have a sanitaire of its own.
             env={
                 "HOME": str(self.folder / "home"),
                 "PATH": f"{path}{commands}:/usr/bin:/bin:/usr/sbin:/sbin",
-            },
+            }
+            | environment,
+            cwd=self.folder,
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
         return done.returncode, done.stdout + done.stderr
 
@@ -219,6 +230,19 @@ class Files(unittest.TestCase):
         (folder / "sanitaire").rename(other / "sanitaire")
         said = self.install(path=f"{other}:{folder}:")[1]
         self.assertIn(f"Another one comes first on your PATH: {other}/sanitaire", said)
+
+    def test_to_may_be_relative_or_end_in_a_slash(self) -> None:
+        package(self.dist, self.version)
+        # `cd bin` would go here, for people who use CDPATH.
+        (self.folder / "elsewhere/bin").mkdir(parents=True)
+        for to in ("bin", "./bin", f"{self.folder}/bin/", "-x"):
+            with self.subTest(to):
+                folder = self.folder / to
+                elsewhere = str(self.folder / "elsewhere")
+                code, said = self.install(to=to, path=f"{folder}:", CDPATH=elsewhere)
+                self.assertEqual(code, 0, said)
+                self.assertIn(f"as {folder}/sanitaire.", said)
+                self.assertNotIn("PATH", said)
 
     def test_refuses_a_changed_archive_and_keeps_the_old_program(self) -> None:
         package(self.dist, self.version)
@@ -341,6 +365,30 @@ class Files(unittest.TestCase):
         code, said = self.install()
         self.assertEqual(code, 1)
         self.assertIn("could not download", said)
+
+    def test_gives_up_on_a_server_that_sends_nothing(self) -> None:
+        package(self.dist, self.version)
+        installer = self.dist / "install.sh"
+        patient = installer.read_text()
+        installer.write_text(patient.replace(" --speed-time 30 ", " --speed-time 1 "))
+        self.assertNotEqual(installer.read_text(), patient)
+        # It takes connections, but nobody ever answers.
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            code, said = self.install(source=f"http://127.0.0.1:{server.getsockname()[1]}")
+        self.assertEqual(code, 1)
+        self.assertIn("could not download", said)
+        self.assertEqual(self.installed(), [])
+
+    def test_says_that_it_needs_curl(self) -> None:
+        package(self.dist, self.version)
+        tools = self.folder / "tools"
+        tools.mkdir()
+        for tool in ("sh", "mktemp", "rm"):
+            (tools / tool).symlink_to(shutil.which(tool, path="/bin:/usr/bin") or tool)
+        code, said = self.install(PATH=f"{self.folder}/commands:{tools}")
+        self.assertEqual(code, 1)
+        self.assertIn("needs curl", said)
+        self.assertEqual(self.installed(), [])
 
     def test_the_template_alone_installs_nothing(self) -> None:
         self.dist.joinpath("install.sh").write_text(

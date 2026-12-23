@@ -74,12 +74,15 @@ main() {
             "If you want the older one, add: --version $version"
     fi
 
+    command -v curl >/dev/null || stop "needs curl to download the program. Nothing was installed."
     archive=sanitaire-$target.tar.gz
     temporary=$(mktemp -d)
     trap 'rm -rf "$temporary"' EXIT
     trap 'exit 1' HUP INT TERM
-    # No --retry: with it, curl 8.14.1 on macOS returns 0 even if every try failed.
-    curl -fsSL -o "$temporary/$archive" "$address/$archive" ||
+    # Gives up on a server that sends nothing for half a minute. No --retry: with it, curl 8.14.1 on
+    # macOS returns 0 even if every try failed.
+    curl -fsSL --connect-timeout 30 --speed-limit 1000 --speed-time 30 \
+        -o "$temporary/$archive" "$address/$archive" ||
         stop "could not download $address/$archive"
 
     if command -v sha256sum >/dev/null; then
@@ -98,7 +101,9 @@ main() {
     # Then one step replaces it, so whoever starts it meanwhile, such as Claude Code, always finds a
     # complete one. Windows cannot do that in one step while the program is in use.
     tar -xzf "$temporary/$archive" -C "$temporary" "$program"
-    mkdir -p "$folder"
+    mkdir -p -- "$folder"
+    # The whole path, as the PATH has it, even if --to was relative or ended in a slash.
+    folder=$(CDPATH='' cd -- "$folder" && pwd)
     new=$(mktemp -d "$folder/.sanitaire-XXXXXX")
     trap 'rm -rf "$temporary" "$new"' EXIT
     cp "$temporary/$program" "$new/$program"
