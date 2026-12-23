@@ -124,7 +124,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # check out the repository, and look up main and the tag
-      checks: read # see whether CI OK passed
+      actions: read # see whether CI passed
     outputs:
       files: ${{ steps.files.outputs.files }}
     steps:

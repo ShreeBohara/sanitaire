@@ -17,9 +17,9 @@ from release import ROOT, TARGETS, current_version, package, problems, replace, 
 COMMIT = "c" * 40
 SIGNED = {
     f"compare/main...{COMMIT}": {"status": "behind"},
-    f"commits/{COMMIT}/check-runs?check_name=CI%20OK": {
-        "check_runs": [
-            {"app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success"}
+    f"actions/workflows/ci.yml/runs?branch=main&head_sha={COMMIT}": {
+        "workflow_runs": [
+            {"run_number": 7, "event": "push", "status": "completed", "conclusion": "success"}
         ]
     },
     "git/ref/tags/v0.1.0": {"object": {"type": "tag", "sha": "t"}},
@@ -54,13 +54,27 @@ class Check(unittest.TestCase):
             self.assert_refused(checked(main={"status": status}), "not on main")
 
     def test_ci_has_to_have_passed(self) -> None:
-        def run(conclusion: str | None, app: str = "github-actions") -> dict:
-            return {"app": {"slug": app}, "status": "in_progress", "conclusion": conclusion}
+        def run(number: int, conclusion: str | None, event: str = "push") -> dict:
+            return {
+                "run_number": number,
+                "event": event,
+                "status": "queued",
+                "conclusion": conclusion,
+            }
 
-        for runs in ([], [run("failure")], [run(None)], [run("success"), run("failure")]):
-            self.assert_refused(checked(ci={"check_runs": runs}), "CI OK has not passed")
-        # Another app could report a check by the same name.
-        self.assert_refused(checked(ci={"check_runs": [run("success", "other")]}), "never ran")
+        for why, runs in {
+            "it never ran": [],
+            "cancelled": [run(1, "cancelled")],
+            "queued": [run(1, None)],
+            # The newest run counts, in whatever order GitHub lists them.
+            "failure": [run(2, "failure"), run(1, "success")],
+        }.items():
+            self.assert_refused(checked(ci={"workflow_runs": runs}), f"passed on main .*: {why}")
+        passed_later = [run(1, "failure"), run(2, "success", "workflow_dispatch")]
+        self.assertEqual(checked(ci={"workflow_runs": passed_later}), [])
+        # A pull request's run tests less, even if its branch is called main, as in some forks.
+        only_there = [run(1, "success", "pull_request")]
+        self.assert_refused(checked(ci={"workflow_runs": only_there}), "it never ran")
 
     def test_the_tag_has_to_match_and_be_signed(self) -> None:
         self.assert_refused(checked(version="0.2.0"), "tag is v0.1.0, but Cargo.toml says 0.2.0")

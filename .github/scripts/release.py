@@ -75,12 +75,14 @@ def problems(
         found.append("the version is still 0.0.0. Change it with `just release-version`")
     if ask(f"compare/main...{commit}")["status"] not in ("identical", "behind"):
         found.append(f"{commit} is not on main")
-    runs = ask(f"commits/{commit}/check-runs?check_name=CI%20OK")["check_runs"]
-    results = {
-        run["conclusion"] or run["status"] for run in runs if run["app"]["slug"] == "github-actions"
-    }
-    if results != {"success"}:
-        found.append(f"CI OK has not passed for {commit}: {', '.join(results) or 'it never ran'}")
+    # Only main's own runs count: a pull request's run may leave out tests on a Mac.
+    runs = ask(f"actions/workflows/ci.yml/runs?branch=main&head_sha={commit}")["workflow_runs"]
+    result = "it never ran"
+    for run in sorted(runs, key=lambda run: run["run_number"]):
+        if run["event"] in ("push", "workflow_dispatch"):
+            result = run["conclusion"] or run["status"]
+    if result != "success":
+        found.append(f"CI has not passed on main for {commit}: {result}")
     if tag is None:
         return found
     if tag != f"v{version}":
