@@ -148,8 +148,8 @@ impl Backend for GitHubApp {
                 return Err(problem);
             }
             let allowed = strings(&parent["repositories"]);
-            if let Some(extra) = repositories.iter().find(|repo| !allowed.contains(repo)) {
-                return Err(format!("repository {extra} is not one of the parent's"));
+            if repositories.iter().any(|repo| !allowed.contains(repo)) {
+                return Err("its repositories are not all among the parent's".to_owned());
             }
         }
         let jwt = self.key.app_jwt(&self.app_id, now_ms / 1000)?;
@@ -235,8 +235,7 @@ impl Backend for GitHubApp {
                 let body = response.json();
                 let granted = permissions(&body["permissions"]);
                 Ok(format!(
-                    "App {} can act for installation {} ({}); it may grant {}",
-                    self.app_id,
+                    "the App can act for installation {} ({}); it may grant {}",
                     self.installation_id,
                     body["account"]["login"]
                         .as_str()
@@ -253,8 +252,8 @@ impl Backend for GitHubApp {
                 response.summary()
             )),
             404 => Err(format!(
-                "installation {} was not found for App {}",
-                self.installation_id, self.app_id
+                "installation {} was not found for this App: check installation_id and app_id",
+                self.installation_id
             )),
             _ => Err(format!("GitHub answered {}", response.summary())),
         }

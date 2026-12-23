@@ -201,6 +201,10 @@ pub struct Revocation {
     /// holder's evidence log, if that names the credential at all. Until then it stays queued.
     #[serde(default)]
     pub logged: bool,
+    /// Who asked for it, if the holder's log could not take the request: this record alone has it
+    /// then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<String>,
 }
 
 impl Revocation {
@@ -228,6 +232,15 @@ impl Revocation {
 }
 
 impl Grant {
+    /// Whether the holder's log may not name the request to revoke it: it was refused after it was
+    /// minted, or the log could not take the request.
+    #[must_use]
+    pub fn asked_off_the_log(&self) -> bool {
+        self.revocation
+            .as_ref()
+            .is_some_and(|revocation| self.failed.is_some() || revocation.asked_by.is_some())
+    }
+
     /// When there is next something to do about its revocation, or `None` if nothing is left.
     #[must_use]
     pub fn next_due(&self, now_ms: u64) -> Option<u64> {

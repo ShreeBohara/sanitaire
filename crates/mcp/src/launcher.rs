@@ -467,8 +467,13 @@ impl Launcher {
         }
         if !self.outstanding().is_empty() {
             let outcome = self.revoke_held(RETIRE_BUDGET);
+            let when = if self.renewing {
+                " while it was being replaced"
+            } else {
+                ""
+            };
             log(&format!(
-                "an operator revoked a credential of {} while it was being replaced, so the server's credentials{outcome}",
+                "an operator revoked a credential of {}{when}, so the server's credentials{outcome}",
                 self.name
             ));
         }

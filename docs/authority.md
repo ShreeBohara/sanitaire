@@ -39,7 +39,9 @@ and [ADR-0024](/docs/adr/0024-say-only-what-was-proven-about-a-revocation-and-fi
 
 The broker reads `~/.sanitaire/broker.toml` (or `$SANITAIRE_HOME/broker.toml`). The file sits in
 the guard's state directory, which agents may not read or write, so an agent cannot add a
-credential, widen one or point the broker elsewhere.
+credential, widen one or point the broker elsewhere. Paths of files start with `/` or `~/`, and an
+address is a server and a path at most. An error about the file names the line or the setting, never
+the value, as somebody may have pasted a token there.
 
 ```toml
 [backends.bao]
@@ -237,22 +239,28 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 ### Who finishes what is left open
 
 Nothing runs in the background. What a call could not finish within its budget is retried by:
-- **any later hook call of any session on the machine.** A session's own work comes first. While it
-  is clean, a call spends at most about a second on it: what is open then is mostly a credential the
-  launcher replaced. If it has none, a call spends as long on what other sessions left open, and says
-  how it came out. A session whose files another process is using right now is left for a later call. This is
-  how a session that has ended still gets its credentials revoked;
+- **any later hook call of any session on the machine.** A session's own work comes first, with
+  the whole budget. Only if the session is clean, and nothing is due but credentials the launcher
+  replaced, does a call spend at most about a second on it. If it has none, a call spends as long on
+  what other sessions left open, and says how it came out. A session whose files another process is
+  using right now is left for a later call. This is how a session that has ended still gets its
+  credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
 If neither runs, nobody retries, and the credential works until it expires. One proof takes two
 answers, to the revocation and to the probe. So a server that needs more than about half a second for
-each is only waited for by an exposed session's hooks and by `broker verify`. The launcher does not
+each is only waited for by `broker verify`, and by the session's own hooks if a fence or a person asked
+for the revocation. The launcher does not
 get that far either: Claude Code gives it half a second as it leaves.
 
-If a session's `session.json` is gone, nothing can be added to its log. Only what was requested
-before that is still revoked and probed. The outcome is then in the broker's own record, which
-`broker status` shows, and `broker verify` goes by that. There is no receipt. If the file comes back,
-`broker verify` adds the outcome to the log.
+If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
+What was requested before that is still revoked and probed. `broker revoke` still works too, also on
+what was derived from the grant: the broker keeps the request in its own record. The outcome is then
+in that record, which `broker status` shows, and `broker verify` goes by that. If the file comes back,
+`broker verify` adds the outcome of every request the log has. A request may have been lost with the
+file, so `broker verify --session` also names each credential that may still work without a recorded
+request, and exits 1. If the log cannot take a request for another reason, such as a damaged file, the
+credential is revoked all the same. The command then says so and exits 1.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
@@ -328,7 +336,8 @@ The launcher starts the real server as its child and relays MCP between them:
   what the server still holds, issues credentials for the session now running, and restarts the
   server with them, replaying the MCP handshake. A credential an operator revoked while the session
   stayed clean is not reissued. If that happens while it is being replaced, its replacement is
-  revoked too.
+  revoked too. If the server was given several credentials, the others are also revoked, as its calls
+  are refused from then on.
 - **It renews credentials before they expire.** Renewing is issuing: the session's gate is asked
   again, and the server is restarted with the new credential. This happens when a call arrives with
   less than five minutes left, or a quarter of the credential's life, and no other call is running.

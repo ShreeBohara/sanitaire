@@ -224,6 +224,37 @@ fn derived_credentials_are_revoked_with_their_parent_even_where_the_backend_woul
     );
 }
 
+/// Somebody may have pasted a token there.
+#[test]
+fn a_child_that_asks_for_too_much_is_refused_without_showing_what() {
+    let fixture = Fixture::new();
+    let path = fixture.env.state.join("broker.toml");
+    let mut config = std::fs::read_to_string(&path).unwrap();
+    config.push_str(
+        r#"
+[credentials.other-repository]
+backend = "github"
+repositories = ["pasted"]
+permissions = { contents = "read" }
+
+[credentials.other-policy]
+backend = "bao"
+policies = ["pasted"]
+"#,
+    );
+    std::fs::write(&path, config).unwrap();
+    fixture.start(SESSION);
+    for (parent, child, field) in [
+        ("shop-push", "other-repository", "repositories"),
+        ("reports", "other-policy", "policies"),
+    ] {
+        let parent = issue(&fixture, parent, None).unwrap().grant;
+        let error = issue(&fixture, child, Some(&parent.id)).unwrap_err();
+        assert!(!error.contains("pasted"), "{error}");
+        assert!(error.contains(field), "{error}");
+    }
+}
+
 /// Recomputes sequence numbers and hashes, as a forger with the log (but not the key) could.
 fn rechain(mut entries: Vec<sanitaire_schema::LogEntry>) -> Vec<sanitaire_schema::LogEntry> {
     let mut prev = "0".repeat(64);

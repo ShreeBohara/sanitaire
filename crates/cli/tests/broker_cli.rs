@@ -293,7 +293,7 @@ fn doctor_checks_each_backend_and_agents_cannot_issue() {
     assert!(doctor.status.success(), "{output}");
     assert!(output.contains("ok    bao: broker token works"), "{output}");
     assert!(
-        output.contains("ok    github: App 123456 can act for installation 7 (acme)"),
+        output.contains("ok    github: the App can act for installation 7 (acme)"),
         "{output}"
     );
     assert!(output.contains("ok    dev: development only"), "{output}");
@@ -315,6 +315,44 @@ fn doctor_checks_each_backend_and_agents_cannot_issue() {
 }
 
 /// Runs `sanitaire` with `args`, and returns whether it exited 0 and what it printed.
+/// Somebody may have pasted a token there.
+#[test]
+fn doctor_does_not_show_the_app_id() {
+    let fixture = Fixture::new();
+    let path = fixture.env.state.join("broker.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let pasted = config.replace("app_id = \"123456\"", "app_id = \"pasted\"");
+    assert_ne!(pasted, config);
+    std::fs::write(&path, pasted).unwrap();
+    for status in [200, 401, 404, 500] {
+        fixture.github.state.lock().unwrap().intercepted = Some((status, json!({})));
+        let (success, output) = run(&fixture, &["broker", "doctor"]);
+        assert_eq!(success, status == 200, "{output}");
+        assert!(output.contains("  github: "), "{output}");
+        assert!(!output.contains("pasted"), "{output}");
+    }
+}
+
+/// It prints what each server answers, whether that is good or bad.
+#[test]
+fn doctor_escapes_what_a_server_says() {
+    let hostile = "\u{1b}[2J\u{1b}[1;1Hok\u{202e}";
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().intercepted =
+        Some((200, json!({ "account": { "login": hostile } })));
+    fixture.bao.state.lock().unwrap().intercepted = Some((502, json!({ "errors": [hostile] })));
+    let (success, output) = run(&fixture, &["broker", "doctor"]);
+    assert!(!success, "{output}");
+    for line in ["  ok    github: ", "  FAIL  bao: "] {
+        let line = output.lines().find(|found| found.starts_with(line));
+        assert!(
+            line.is_some_and(|line| line.contains("\\u{1b}[2J")),
+            "{output:?}"
+        );
+    }
+    assert!(!acts_on_a_terminal(&output), "{output:?}");
+}
+
 fn run(fixture: &Fixture, args: &[&str]) -> (bool, String) {
     let output = command(fixture, args).output().unwrap();
     (output.status.success(), text(&output))
@@ -535,6 +573,67 @@ fn verify_finds_a_request_without_the_sessions_record() {
     assert!(!success, "{output}");
     assert!(output.contains(SESSION), "{output}");
     assert!(!output.contains("no revocation is open"), "{output}");
+}
+
+/// Nobody can revoke it, whether a fence asked for that before the file went or a person after.
+#[test]
+fn verify_says_that_a_static_secret_works_without_the_sessions_record() {
+    for asked_before in [true, false] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let path = issue(&fixture, "manifest");
+        if asked_before {
+            fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+        }
+        let dir = fixture.env.store().session_dir(SESSION);
+        std::fs::remove_file(dir.join("session.json")).unwrap();
+        if !asked_before {
+            let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let broker = Broker::open(&fixture.env).unwrap().unwrap();
+            let _ = broker.revoke(&[id], std::time::Duration::from_secs(2));
+        }
+        let (success, output) = run(&fixture, FOR_SESSION);
+        assert!(!success, "{output}");
+        assert!(output.contains("rotate it: cannot be revoked"), "{output}");
+        let (success, output) = run(&fixture, FOR_ALL);
+        assert!(success, "{output}");
+        assert!(output.contains("1 closed without proof"), "{output}");
+    }
+}
+
+/// The broker's own record says then what became of them. A session nobody knows is still an error.
+#[test]
+fn verify_goes_by_the_brokers_record_without_the_sessions() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let path = issue(&fixture, "shop-push");
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    // It still works, and a request for it may have been lost with the file.
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success, "{output}");
+    assert!(!output.contains("nothing left to prove"), "{output}");
+    assert!(output.contains(&format!("broker revoke {id}")), "{output}");
+    fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let _ = broker.revoke(&[id], std::time::Duration::from_secs(2));
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        assert!(
+            output.contains("credential://broker/shop-push/"),
+            "{output}"
+        );
+    }
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    let (success, output) = run(&fixture, &["broker", "verify", "--session", SESSION]);
+    assert!(success, "{output}");
+    assert!(output.contains("no receipt"), "{output}");
+    assert_eq!(fixture.github.live_tokens(), 0);
+    let (success, output) = run(&fixture, &["broker", "verify", "--session", "nobodys"]);
+    assert!(!success, "{output}");
+    assert!(output.contains("no session"), "{output}");
 }
 
 /// The log never names a credential that was refused after it was minted.

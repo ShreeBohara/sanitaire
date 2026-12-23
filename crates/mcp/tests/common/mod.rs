@@ -50,6 +50,7 @@ fn fake_server(
     env: Vec<(String, String)>,
     generation: usize,
     version: String,
+    instructions: String,
     record: Arc<Mutex<Record>>,
 ) -> i32 {
     let mut send = |message: Value| {
@@ -95,6 +96,7 @@ fn fake_server(
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": message["params"]["protocolVersion"],
                     "capabilities": { "tools": {} },
+                    "instructions": instructions,
                     "serverInfo": { "name": "fake", "version": version } } }));
             }
             Some("tools/list") => send(json!({ "jsonrpc": "2.0", "id": id, "result": {
@@ -125,6 +127,13 @@ fn fake_server(
                         send(json!({ "jsonrpc": "2.0", "id": asked.len(),
                             "method": "elicitation/create",
                             "params": { "message": format!("question of server {generation}") } }));
+                        asked.push(id);
+                    }
+                    "ask-half" | "ask-deep" => {
+                        let odd = name.replace("ask-", "");
+                        send(json!({ "jsonrpc": "2.0", "id": asked.len(),
+                            "method": "elicitation/create",
+                            "params": { "message": format!("<{odd}>") } }));
                         asked.push(id);
                     }
                     "slow" => {
@@ -178,6 +187,8 @@ pub struct FakeSpawner {
     pub record: Arc<Mutex<Record>>,
     /// The version every server gives, instead of its place among them.
     pub version: Option<String>,
+    /// What every server says about its use.
+    pub instructions: String,
     /// How many servers can be started, if not any number.
     pub limit: Option<usize>,
     /// How many servers after the first exit as soon as they start.
@@ -197,6 +208,7 @@ impl Spawner for FakeSpawner {
             record.environments.len()
         };
         let (env, record) = (env.to_vec(), self.record.clone());
+        let instructions = self.instructions.clone();
         let version = self
             .version
             .clone()
@@ -214,7 +226,15 @@ impl Spawner for FakeSpawner {
             if broken {
                 return 1;
             }
-            fake_server(server_in, server_out, env, generation, version, record)
+            fake_server(
+                server_in,
+                server_out,
+                env,
+                generation,
+                version,
+                instructions,
+                record,
+            )
         });
         Ok(Started {
             stdin: Box::new(client_to_server),

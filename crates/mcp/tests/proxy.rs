@@ -830,3 +830,43 @@ fn an_answer_the_relay_cannot_read_whole_still_answers_the_call() {
         client.close();
     }
 }
+
+/// The client could not answer it, as only the server knows the question by its id.
+#[test]
+fn a_question_the_relay_cannot_read_whole_gets_an_error() {
+    for tool in ["ask-half", "ask-deep"] {
+        let spawner = FakeSpawner::default();
+        let record = spawner.record.clone();
+        let mut client = Client::start(Scripted::new(env("ghs_one"), VecDeque::new()), spawner);
+        client.handshake();
+        let id = call(&mut client, tool);
+        // The call ends, and nothing else reaches the client.
+        let answer = client.recv();
+        assert_eq!(answer["id"], id, "{answer}");
+        assert_eq!(record.lock().unwrap().answers, [(1, json!(null))]);
+        client.close();
+    }
+}
+
+/// Its instructions can hold anything. Neither the restart nor the comparison needs them.
+#[test]
+fn a_handshake_the_relay_cannot_read_whole_is_still_one() {
+    for instructions in ["<half>", "<deep>"] {
+        let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+        let policy = Scripted::new(env("ghs_one"), verdicts);
+        let restarts = policy.restarts.clone();
+        let spawner = FakeSpawner {
+            instructions: instructions.to_owned(),
+            ..FakeSpawner::default()
+        };
+        let mut client = Client::start(policy, spawner);
+        client.request("initialize", json!({ "protocolVersion": "2025-11-25" }));
+        while !client.recv().is_string() {}
+        client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        let answer = client.call("whoami");
+        assert!(text(&answer).contains("generation=2"), "{answer}");
+        client.close();
+        let change = "its version was \"1\" and is now \"2\"".to_owned();
+        assert_eq!(*restarts.lock().unwrap(), [Some(change)]);
+    }
+}
