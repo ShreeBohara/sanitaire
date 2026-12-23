@@ -155,9 +155,10 @@ against that rule, we found places where it does not hold:
   So it is if the log was lost and made anew: a new log does not know the credential.
 - **Whoever asks for a revocation gets it, even if the log cannot take the request.** The broker then
   keeps the request in its own record, with who asked, and requests what was derived from the
-  credential as well. The price is evidence: the log does not show the request, and no receipt is
-  written. Refusing would keep the evidence whole and leave the credential working. If only
-  `session.json` is gone, nothing can be repaired, so that is no error. Anything else is one.
+  credential as well. The price is evidence: unless the log can take the request by the time it is
+  finished, the log does not show it, and no receipt is written. Refusing would keep the evidence
+  whole and leave the credential working. If only `session.json` is gone, nothing can be repaired, so
+  that is no error. Anything else is one.
 - **A request is on the broker's record before it waits for the session's log.** Another process may
   hold the session's lock for longer than Claude Code lets a launcher live. The note is a file of
   its own, so it waits for no lock. Once the log has the request, the note is removed, unless it is

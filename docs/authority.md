@@ -230,11 +230,11 @@ outside the session's lock, within the configured budget:
    The **zombie window** is the time from the first request to the probe that saw the credential
    dead. If the log did not take that request, or took one only later, the time comes from the
    broker's own record, and the receipt says so. So it is if `broker revoke` was stopped while it
-   waited, and somebody asked again. If the machine's clock was set back in between, or that time
-   cannot be right, the notice and the receipt say that the window cannot be measured. A smaller
-   correction, by less than the time that passed, only makes the window look shorter, and nothing
-   shows it. As soon as one probe sees the credential live, the notice and `status` say it is still
-   working. After twelve such probes they add the advice to rotate whatever minted it.
+   waited. If the machine's clock was set back in between, or that time cannot be right, the notice
+   and the receipt say that the window cannot be measured. A smaller correction, by less than the
+   time that passed, only makes the window look shorter, and nothing shows it. As soon as one probe
+   sees the credential live, the notice and `status` say it is still working. After twelve such
+   probes they add the advice to rotate whatever minted it.
 
 Every revocation ends in one of these ways, and only the first is proof:
 
@@ -244,10 +244,11 @@ Every revocation ends in one of these ways, and only the first is proof:
 | Expired | Its expiry passed, and no probe saw it dead. The log records `revocation_closed`, not a probe |
 | Cannot be revoked | The backend has no way to revoke it: rotate it |
 
-An expired credential is still probed for a day, and once more before the broker gives up its secret,
-however late that is. If that last probe cannot run, because the backend, its key or the secret is
-gone, the revocation ends as expired, and the log says why. If a probe sees one working *after* its
-expiry, the revocation stays open, the broker keeps probing, and the notice says so.
+If the revocation of a credential was requested, it is still probed for a day after it expires, and
+once more before the broker gives up its secret, however late that is. If that last probe cannot run,
+because the backend, its key or the secret is gone, the revocation ends as expired, and the log says
+why. If a probe sees one working *after* its expiry, the revocation stays open, the broker keeps
+probing, and the notice says so.
 
 ### Who finishes what is left open
 
