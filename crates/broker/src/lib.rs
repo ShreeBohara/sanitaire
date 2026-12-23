@@ -34,9 +34,10 @@ use sanitaire_guard::{
     Env, Revoker,
     engine::{BROKER_CREDENTIALS, now_ms},
     ops,
+    session::State,
 };
 use sanitaire_scan::text::escape;
-use sanitaire_schema::{EventBody, NodeId, Unproven};
+use sanitaire_schema::{EventBody, LogEntry, NodeId, Sensitivity, Unproven, Verdict};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -80,6 +81,10 @@ const OPERATOR: &str = "sanitaire-broker";
 /// What the log calls one that whoever was issued the credential asked for, as the launcher does for
 /// a fenced session's server.
 const WITHDRAWN: &str = "sanitaire-broker (withdrawn)";
+
+/// Who the broker's record says asked for one that a fence asked for, or could not, and the log does
+/// not show it.
+const FENCED: &str = "sanitaire-broker (fenced)";
 
 /// What a user can do about a grant's file that cannot be read.
 pub const UNREADABLE_HELP: &str = "Such a file may belong to any session, and its credential may still work. Restore the file if you can. If not, revoke its credential at the issuer, or wait until it has expired, and then delete the file";
@@ -367,8 +372,11 @@ impl Broker {
     #[must_use]
     pub fn cascade_all(&self, budget: Duration) -> Vec<CascadeReport> {
         let guard = self.env.store();
-        let (pending, mut errors) = self.store.pending();
         let (holding, unreadable) = self.store.holding();
+        for session in &holding {
+            ask_for_lost(&self.env, &self.store, session);
+        }
+        let (pending, mut errors) = self.store.pending();
         errors.extend(unreadable);
         let mut sessions: Vec<String> = pending.into_iter().map(|(session, _)| session).collect();
         sessions.extend(
@@ -625,9 +633,12 @@ impl Broker {
             principal,
             act,
         };
-        if let Err(error) = self.store.save(&grant) {
-            return undo(format!("could not save the grant ({error})"));
-        }
+        // Held until this returns: by then the log shows the issue, or the grant its refusal.
+        let listed = self.store.begin_issuing(ledger.id(), &id);
+        let _being_issued = match listed.and_then(|held| self.store.save(&grant).map(|()| held)) {
+            Ok(held) => held,
+            Err(error) => return undo(format!("could not save the grant ({error})")),
+        };
         let journal = json!({
             "at_ms": now,
             "event": "broker-issue",
@@ -810,6 +821,48 @@ impl Broker {
         (open, errors)
     }
 
+    /// Credentials that may still work although no request to revoke them is on record, of one
+    /// session or of all, each with whether a request may have been lost: what the guard kept about
+    /// the session is gone or cannot be read, or its log does not show all that it has to.
+    #[must_use]
+    pub fn unasked(&self, session: Option<&str>) -> Vec<(Grant, bool)> {
+        let mut grants = self.store.read_grants().0;
+        grants.retain(|grant| {
+            session.is_none_or(|session| grant.session == session) && unasked_and_live(grant)
+        });
+        // Looked at before the logs: whoever is done by then has written to them.
+        let being_issued: BTreeSet<String> = grants
+            .iter()
+            .filter(|grant| self.store.is_being_issued(&grant.id))
+            .map(|grant| grant.id.clone())
+            .collect();
+        let mut records: BTreeMap<String, Records> = BTreeMap::new();
+        for grant in &grants {
+            if !ledger::is_gateway(&grant.session) && !records.contains_key(&grant.session) {
+                let kept = Records::of(&self.env, &grant.session);
+                // A log that cannot be read shows nothing.
+                records.insert(grant.session.clone(), kept.unwrap_or_default());
+            }
+        }
+        grants
+            .into_iter()
+            .filter_map(|grant| {
+                let Some(kept) = records.get(&grant.session) else {
+                    return Some((grant, false));
+                };
+                let lost = !being_issued.contains(&grant.id)
+                    && (kept.state.is_none() || kept.lost_request(&grant));
+                // Its issue may have been refused since the grants were read.
+                let gone = || {
+                    let now = self.store.grant(&grant.id);
+                    matches!(now, Ok(Some(now)) if !unasked_and_live(&now))
+                };
+                // If its revocation is requested, the log says what became of it.
+                (!kept.requests(&grant.node) && !(lost && gone())).then_some((grant, lost))
+            })
+            .collect()
+    }
+
     /// Requests revocation of grants (and what was derived from them) through their sessions'
     /// kernels, then runs the revocation for each session. If a session's log cannot take the request,
     /// the broker's own record has it, and it is carried out all the same. That is among the reports'
@@ -905,12 +958,17 @@ impl Broker {
             let nodes: Vec<String> = recorded.iter().map(|grant| grant.node.clone()).collect();
             let mut requests = Vec::new();
             if !nodes.is_empty() {
-                let logged = ledger.revoke_credentials(&nodes, backend).map(drop);
+                // The log may keep this process waiting for longer than it lives.
+                let ids: Vec<&str> = recorded.iter().map(|grant| grant.id.as_str()).collect();
+                let noted = self.note_request(session, &ids, backend);
+                let logged = ledger.revoke_credentials(&nodes, backend).map(|requested| {
+                    for node in requested.iter().chain(&nodes) {
+                        self.store
+                            .forget_request(node.rsplit('/').next().unwrap_or(node));
+                    }
+                });
                 requests.push(logged.or_else(|error| {
-                    let ids: Vec<&str> = recorded.iter().map(|grant| grant.id.as_str()).collect();
-                    self.request_off_the_log(session, &ids, backend, budget)
-                        .map_err(|record| format!("{error}; and {record}"))?;
-                    self.store.set_pending(session, Some(0))?;
+                    noted.map_err(|record| format!("{error}; and {record}"))?;
                     if self.ended(session) {
                         Ok(())
                     } else {
@@ -947,17 +1005,14 @@ impl Broker {
         Ok(reports)
     }
 
-    /// Requests the revocation of a session's grants, and of everything derived from them, in the
-    /// broker's own record: the log cannot take the request.
-    fn request_off_the_log(
-        &self,
-        session: &str,
-        ids: &[&str],
-        asked_by: &str,
-        budget: Duration,
-    ) -> Result<(), String> {
-        let _lock = self.store.lock_within(budget)?;
-        let (mut grants, _) = self.store.session_grants(session);
+    /// Puts a request to revoke a session's grants, and everything derived from them, on the
+    /// broker's own record. It waits for no lock, so it is there even if this process is killed next,
+    /// and any later hook or `broker verify` carries it out.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn note_request(&self, session: &str, ids: &[&str], asked_by: &str) -> Result<(), String> {
+        let (grants, _) = self.store.session_grants(session);
         let order = next_order(&grants);
         // Parents first: what is derived from one follows it.
         let mut closure: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
@@ -974,18 +1029,14 @@ impl Broker {
         }
         let mut errors = Vec::new();
         for (id, order) in closure.iter().zip(order..) {
-            if let Some(grant) = grants.iter_mut().find(|grant| &grant.id == id)
-                && grant.revocation.is_none()
+            if grants
+                .iter()
+                .any(|grant| &grant.id == id && grant.revocation.is_none())
             {
-                grant.revocation = Some(Revocation {
-                    requested_ms: now_ms(),
-                    order,
-                    asked_by: Some(asked_by.to_owned()),
-                    ..Revocation::default()
-                });
-                errors.extend(self.store.save(grant).err());
+                errors.extend(self.store.note_request(id, asked_by, order).err());
             }
         }
+        errors.extend(self.store.set_pending(session, Some(0)).err());
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1020,6 +1071,7 @@ impl Broker {
                 ..CascadeReport::default()
             };
         }
+        ask_for_lost(&self.env, &self.store, session);
         self.cascade_waiting(&GuardSession::new(&self.env, session), budget, true)
     }
 
@@ -1936,6 +1988,144 @@ fn still_to_deal_with(grant: &Grant) -> bool {
     }
 }
 
+/// Whether a credential may still work and no request to revoke it is on record. One that was refused
+/// and has nothing to revoke is nobody's.
+fn unasked_and_live(grant: &Grant) -> bool {
+    grant.revocation.is_none() && grant.failed.is_none() && grant.expires_ms > now_ms()
+}
+
+/// What the guard keeps about a session, to tell whether its log was lost or cut back.
+#[derive(Default)]
+struct Records {
+    /// None if it is gone or cannot be read.
+    state: Option<State>,
+    log: Vec<LogEntry>,
+}
+
+impl Records {
+    /// Reads the state first. The guard writes it after the log, so the log knows all that it says.
+    fn of(env: &Env, session: &str) -> Result<Self, String> {
+        let state = env.store().peek(session).unwrap_or_default();
+        let log = store::read_log(&env.store(), session)?;
+        Ok(Self { state, log })
+    }
+
+    /// Whether the log requests the revocation of the credential `node`.
+    fn requests(&self, node: &str) -> bool {
+        self.log.iter().any(|entry| {
+            matches!(&entry.event.body, EventBody::RevocationRequested { credential, .. } if credential.0 == node)
+        })
+    }
+
+    /// Whether the log shows that the gate let an agent obtain the credential `node`, the last thing
+    /// it records of an issue. Its name elsewhere, as in a subagent's, says nothing.
+    fn shows_issue(&self, node: &str) -> bool {
+        self.log.iter().any(|entry| {
+            matches!(&entry.event.body, EventBody::Decision { action, resource: Some(resource), verdict: Verdict::Allow, .. }
+                if action == "request_credential" && resource.0 == node)
+        })
+    }
+
+    /// Whether the log says that a fence leaves the credential `node` alone.
+    fn is_low(&self, node: &str) -> bool {
+        self.log.iter().any(|entry| {
+            matches!(&entry.event.body, EventBody::NodeRegistered { node: registered, sensitivity: Some(Sensitivity::Low), .. }
+                if registered.0 == node)
+        })
+    }
+
+    /// Whether a request to revoke a grant may have been lost with a part of the log: that does not
+    /// show the issue, or the request that the exposure of its holder made.
+    fn lost_request(&self, grant: &Grant) -> bool {
+        let exposed = || {
+            let state = self.state.as_ref();
+            state.is_some_and(|state| exposed(state, &grant.holder)) && !self.is_low(&grant.node)
+        };
+        !self.requests(&grant.node) && (!self.shows_issue(&grant.node) || exposed())
+    }
+}
+
+/// Whether an agent has read untrusted content since it was last released. If its log was cut back,
+/// the guard takes it for clean again, but still knows what it read.
+fn exposed(state: &State, agent: &str) -> bool {
+    state.compromised(agent) || !state.sources_of(agent).is_empty()
+}
+
+/// Requests, on the broker's own record, what the fence of an exposed session asked for or could not,
+/// if its log does not show that because it was lost or cut back. If it does not show the issue
+/// either, which agent holds the credential is lost with it, so any fence of the session counts. Every
+/// hook of a session that holds a credential does this, so it reads the log only if something changed,
+/// and no other session's grants.
+fn ask_for_lost(env: &Env, store: &Store, session: &str) {
+    if ledger::is_gateway(session) || !store.holds(session) {
+        return;
+    }
+    let guard = env.store();
+    let Ok(Some(state)) = guard.peek::<State>(session) else {
+        return;
+    };
+    let agents: Vec<&String> = state
+        .agents
+        .keys()
+        .filter(|agent| exposed(&state, agent))
+        .collect();
+    if agents.is_empty() {
+        return;
+    }
+    let exposures = serde_json::to_vec(&(agents, &state.exposures)).unwrap_or_default();
+    // Before anything is read, so what comes later counts as a change.
+    let (now, same) = store.whole(&guard, session, &exposures);
+    if same {
+        return;
+    }
+    let (being_issued, issued): (Vec<String>, Vec<String>) = store
+        .issued(session)
+        .into_iter()
+        .partition(|id| store.is_being_issued(id));
+    let read: Vec<_> = issued.iter().map(|id| store.grant(id)).collect();
+    let mut whole = being_issued.is_empty() && read.iter().all(Result::is_ok);
+    let grants: Vec<Grant> = read
+        .into_iter()
+        .filter_map(|grant| grant.ok().flatten())
+        .collect();
+    let log = if grants.iter().any(unasked_and_live) {
+        store::read_log(&guard, session)
+    } else {
+        Ok(Vec::new())
+    };
+    // One that cannot be read shows nothing, unless another process is just writing to it: then the
+    // next call looks again.
+    if log.is_err() && GuardSession::new(env, session).busy() {
+        return;
+    }
+    whole &= log.is_ok();
+    let kept = Records {
+        state: Some(state),
+        log: log.unwrap_or_default(),
+    };
+    let mut asked: BTreeSet<&str> = BTreeSet::new();
+    // Oldest first, so parents first.
+    for (grant, order) in grants.iter().zip(next_order(&grants)..) {
+        // What is derived from one goes with it.
+        let derived = grant
+            .parent
+            .as_deref()
+            .is_some_and(|parent| asked.contains(parent));
+        if !unasked_and_live(grant) || !(derived || kept.lost_request(grant)) {
+            continue;
+        }
+        asked.insert(&grant.id);
+        // If it cannot be written, the next call tries again.
+        whole &= store
+            .note_request(&grant.id, FENCED, order)
+            .and_then(|()| store.set_pending(session, Some(0)))
+            .is_ok();
+    }
+    if whole {
+        let _ = store.set_whole(session, &now);
+    }
+}
+
 /// Whether a grant's secret is still kept a day after the expiry, though its revocation was never
 /// taken up.
 fn unasked_and_old(grant: &Grant, now: u64) -> bool {
@@ -2168,6 +2358,7 @@ impl Revoker for BrokerRevoker {
     fn revoke(&self, env: &Env, session: &str) -> Option<String> {
         let store = Store::new(&env.state);
         let mut unreadable = look_for_lost(env, &store, session);
+        ask_for_lost(env, &store, session);
         let (said, more) = work(env, &store, session);
         unreadable.grants.extend(more.grants);
         unreadable.notes.extend(more.notes);

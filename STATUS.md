@@ -199,8 +199,16 @@ Never committed; ask the owner before any new download or paid API call.
     server whose handshake holds half an emoji can be restarted, and one that asks such a question
     gets an error instead of waiting for ever.
   - Left as it is: with a credential server that needs more than about half a second per answer, the
-    launcher gives up, and so do hooks on a credential that was replaced or given back, or on what another session left open.
-    `broker verify` waits longer.
+    launcher gives up, and so do hooks on a credential that was replaced or given back, or on what
+    another session left open. `broker verify` waits longer.
+  - Then `broker verify` stopped giving an all-clear that the files cannot back up. It fails if a
+    credential may still work and the session's log does not show its issue, or the request that an
+    exposure made. An exposed session's hook revokes such a credential. A request is on the broker's
+    record before it waits for the session's log, so it is carried out even if the launcher is killed
+    meanwhile. A credential of low sensitivity, or one that is still being issued, is left alone. A
+    hook reads only its own session's credentials, so old ones on file do not slow it down. Still
+    open: a log cut back to just after the issue looks whole if `session.json` was made anew too, or
+    if only an operator had asked.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.

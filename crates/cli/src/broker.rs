@@ -450,32 +450,27 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
     Ok(unproven.len())
 }
 
-/// Prints which of a session's credentials may still work although nothing shows a request to revoke
-/// them, if what the guard kept about the session is gone: a request may have gone with it. Returns
-/// how many there are.
-fn print_unasked(broker: &Broker, session: &str) -> Result<usize> {
-    if !broker.ended(session) {
-        return Ok(0);
+/// Prints which credentials may still work although no request to revoke them is on record, of one
+/// session or of all, and returns of how many a request may have been lost.
+fn print_unasked(broker: &Broker, session: Option<&str>) -> usize {
+    let (lost, others): (Vec<_>, Vec<_>) = broker
+        .unasked(session)
+        .into_iter()
+        .partition(|(_, lost)| *lost);
+    for (grant, _) in &lost {
+        say!(
+            "{} may still work, and a request to revoke it may be lost: `sanitaire broker revoke {}` revokes it",
+            grant.node,
+            grant.id
+        );
     }
-    let logged = broker.standing(session).map_err(anyhow::Error::msg)?;
-    let now = now_ms();
-    let mut unasked = 0;
-    for grant in broker.store().session_grants(session).0 {
-        if grant.revocation.is_none()
-            && grant.expires_ms > now
-            && !logged
-                .iter()
-                .any(|revoked| revoked.credential == grant.node)
-        {
-            unasked += 1;
-            say!(
-                "{} may still work, and a request to revoke it may be lost: `sanitaire broker revoke {}` revokes it",
-                grant.node,
-                grant.id
-            );
-        }
+    if !others.is_empty() {
+        say!(
+            "{} credential(s) may still work: no request to revoke them is on record. `sanitaire broker status` lists them",
+            others.len()
+        );
     }
-    Ok(unasked)
+    lost.len()
 }
 
 fn revoke(env: &Env, grants: &[String]) -> Result<()> {
@@ -537,7 +532,7 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
         if !report.is_empty() {
             print_report(&report);
         }
-        let unasked = print_unasked(&broker, session)?;
+        let unasked = print_unasked(&broker, Some(session));
         finish(&broker, std::slice::from_ref(&report))?;
         if unasked > 0 {
             bail!("{unasked} credential(s) may still work");
@@ -567,11 +562,15 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     if unproven > 0 {
         say!("{unproven} closed without proof; `sanitaire broker status` lists them");
     }
+    let unasked = print_unasked(&broker, None);
     if !open.is_empty() {
         bail!("{} revocation(s) still open", open.len());
     }
     if !unreadable.is_empty() || reports.iter().any(|report| !report.errors.is_empty()) {
         bail!("something went wrong; see the errors above");
+    }
+    if unasked > 0 {
+        bail!("{unasked} credential(s) may still work");
     }
     say!("no revocation is open");
     Ok(())

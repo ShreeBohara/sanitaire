@@ -139,8 +139,16 @@ Exit codes follow what is recorded, not what one run did:
   token would fail it for good. It does fail for good if the broker lost its record of an open one:
   nothing here can revoke that credential, so revoke it at its issuer. So does a log that requests a
   revocation and cannot be read, whatever the broker's records say.
-- It cannot see a request if both the log and the broker's record of it are gone. It does not read a
-  gateway's log, only the broker's records of what the gateway issued.
+- `broker verify` exits 1 and names a credential that may still work if a request to revoke it may be
+  lost: the session's `session.json` is gone or cannot be read, or its log does not show that the
+  credential was issued, or `session.json` says that its holder read untrusted content and the log
+  shows no request, unless the credential is of low sensitivity. One that is still being issued is not
+  named. It counts the others that may still work, for which no request is on record. That is not an
+  error.
+- It cannot see that an operator's request is missing from a log that still shows the issue, or a
+  fence's if `session.json` was made anew as well. Nor can it see that the broker's record of a
+  credential is gone. It does not read a gateway's log, only the broker's records of what
+  the gateway issued.
 - Any error exits 1.
 
 The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp run`. `issue` and
@@ -241,26 +249,30 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 Nothing runs in the background. What a call could not finish within its budget is retried by:
 - **any later hook call of any session on the machine.** A session's own work comes first, with
   the whole budget. Only if the session is clean, and nothing is due but credentials the launcher
-  replaced or gave back as it left, does a call spend at most about a second on it. If it has none, a call spends as long on
-  what other sessions left open, and says how it came out. A session whose files another process is
-  using right now is left for a later call. This is how a session that has ended still gets its
-  credentials revoked;
+  replaced or gave back as it left, does a call spend at most about a second on it. If it has none, a
+  call spends as long on what other sessions left open, and says how it came out. A session whose
+  files another process is using right now is left for a later call. This is how a session that has
+  ended still gets its credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
 If neither runs, nobody retries, and the credential works until it expires. One proof takes two
 answers, to the revocation and to the probe. So a server that needs more than about half a second for
 each is only waited for by `broker verify`, and by the session's own hooks if a fence or a person asked
-for the revocation. The launcher does not
-get that far either: Claude Code gives it half a second as it leaves.
+for the revocation. The launcher does not get that far either: Claude Code gives it half a second as
+it leaves. It puts its request on the broker's own record first, without waiting for anything, so a
+later call finds it even if the launcher is killed.
+
+A fence asks for every high-sensitivity credential of the agent that the session's log names. If the
+log is lost, the session's next hook call while it is exposed, or `broker verify`, asks for what the
+broker issued to the session as well.
 
 If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
 What was requested before that is still revoked and probed. `broker revoke` still works too, also on
 what was derived from the grant: the broker keeps the request in its own record. The outcome is then
 in that record, which `broker status` shows, and `broker verify` goes by that. If the file comes back,
-`broker verify` adds the outcome of every request the log has. A request may have been lost with the
-file, so `broker verify --session` also names each credential that may still work without a recorded
-request, and exits 1. If the log cannot take a request for another reason, such as a damaged file, the
-credential is revoked all the same. The command then says so and exits 1.
+`broker verify` adds the outcome of every request the log has. If the log cannot take a request for
+another reason, such as a damaged file, the credential is revoked all the same. The command then says
+so and exits 1.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock

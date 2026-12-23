@@ -137,12 +137,12 @@ against that rule, we found places where it does not hold:
   sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
 - **A clean session waits a second for what the launcher replaced, or gave back as it left.** Nothing
   uses such a credential any more, and a silent server would otherwise hold up the session's hooks for
-  the whole budget. What a fence or a person
-  asked for gets the whole budget, also after a release, when a try at it is due. So does every call
-  while the session is exposed. The price: a proof takes two answers, so such a credential at a
-  server that needs more than about half a second for each is only waited for by `broker verify`, and
-  so is what other sessions left open. The launcher does not get that far as it leaves: Claude Code
-  gives it half a second.
+  the whole budget. What a fence or a person asked for gets the whole budget, also after a release,
+  when a try at it is due; what the launcher itself revoked because of a fence gets a second then,
+  too. Every call while the session is exposed gets the whole budget. The price: a proof takes two
+  answers, so such a credential at a server that needs more than about half a second for each is only
+  waited for by `broker verify`, and so is what other sessions left open. The launcher does not get
+  that far as it leaves: Claude Code gives it half a second.
 - **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
   broker's own record says what became of its credentials. If the file comes back, the log gets it.
 - **Whoever asks for a revocation gets it, even if the log cannot take the request.** The broker then
@@ -150,6 +150,23 @@ against that rule, we found places where it does not hold:
   credential as well. The price is evidence: the log does not show the request, and no receipt is
   written. Refusing would keep the evidence whole and leave the credential working. If only
   `session.json` is gone, nothing can be repaired, so that is no error. Anything else is one.
+- **A request is on the broker's record before it waits for the session's log.** Another process may
+  hold the session's lock for longer than Claude Code lets a launcher live. The note is a file of its
+  own, so it waits for no lock. Once the log has the request, the note is removed.
+- **An all-clear needs a log that shows the issue.** The broker knows what it issued. If a session's
+  log does not show that the gate allowed one of its credentials, the log was lost or cut back, and a
+  request may have gone with it. The credential's name elsewhere in the log, such as a subagent's, does
+  not count. The same holds if `session.json` says that the holder read untrusted content and the log
+  shows no request: the guard writes that file after the log. `broker verify` then names the
+  credential and fails. If the session is exposed, the broker revokes the credential, and what was
+  derived from it. A fence leaves a credential of low sensitivity alone, so for one of those no request
+  is missing if the log shows the issue. If it does not, which agent held the credential is lost with
+  it, so a subagent's exposure counts as well. What stays open: a log cut back to just after the issue
+  looks whole if `session.json` was made anew too, or if only an operator had asked.
+- **A credential that is being issued is left alone.** The broker has it on file before the log shows
+  the issue, so the issuer holds a lock on a file until one of the two says how it ended. Whoever finds
+  that lock taken does not call the request lost. If the issuer is killed, the lock is free, and the
+  credential counts like any other.
 - **What still works goes first.** Credentials that are still valid are revoked before expired ones.
 
 ### Where credentials really derive from one another
@@ -175,7 +192,11 @@ against that rule, we found places where it does not hold:
 - **A receipt tells its reader about the whole session:** file paths, hosts, issue addresses and every
   decision. Commands that hand the user a receipt say so.
 - **Hooks do a little more.** A session with nothing owed still pays only for a few file checks: 14 to
-  35 µs in the same debug build.
+  35 µs in the same debug build. One that holds a credential also reads its `session.json`. While one of
+  its agents is exposed, it reads its own grants and its log, but only if an exposure or a credential
+  is new, or if the log was cut back or made anew. A list per session names its credentials, so what
+  other sessions left on file costs a hook nothing. In a release build this takes 0.25 ms with 3,000 old
+  credentials on file and 1,000 log entries, 0.13 ms with neither, and 2 ms when the log is read again.
 - **Issuing does not lock the session while it waits for a server.** A renewal happens in the middle of
   the work, and would block its hooks. As in the gateway (ADR-0019), the gate is asked before minting,
   and again when the grant is recorded. A credential refused then is never handed out.

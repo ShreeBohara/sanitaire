@@ -636,6 +636,82 @@ fn verify_goes_by_the_brokers_record_without_the_sessions() {
     assert!(output.contains("no session"), "{output}");
 }
 
+/// A log that no longer names a credential may have held a request to revoke it.
+#[test]
+fn verify_gives_no_all_clear_for_a_credential_the_log_does_not_name() {
+    for lost in ["log.jsonl", "both files", "directory"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let path = issue(&fixture, "shop-push");
+        let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+        // Asked for in the log and the queue only.
+        fixture.read_web_with(SESSION, &sanitaire_guard::NoRevoker);
+        let dir = fixture.env.store().session_dir(SESSION);
+        if lost == "directory" {
+            std::fs::remove_dir_all(&dir).unwrap();
+        } else {
+            std::fs::remove_file(dir.join("log.jsonl")).unwrap();
+            std::fs::remove_file(dir.join("revocations.jsonl")).unwrap();
+        }
+        if lost == "both files" {
+            std::fs::remove_file(dir.join("session.json")).unwrap();
+        }
+        // A resume makes the files anew, and the session is clean.
+        if lost != "log.jsonl" {
+            fixture.start(SESSION);
+            // Its id elsewhere in the new log does not make that name the credential.
+            let named = json!({ "agent_id": id, "agent_type": "Explore" });
+            fixture.hook(SESSION, "SubagentStart", &named);
+            let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+            assert!(log.contains(&id), "{log}");
+        }
+        for args in [FOR_SESSION, FOR_ALL] {
+            let (success, output) = run(&fixture, args);
+            if lost == "log.jsonl" {
+                // Still known to be exposed.
+                assert!(success, "{output}");
+                assert_eq!(fixture.github.live_tokens(), 0, "{output}");
+                continue;
+            }
+            assert!(!success, "{lost}: {output}");
+            assert!(output.contains("may be lost"), "{lost}: {output}");
+            assert!(output.contains(&format!("broker revoke {id}")), "{output}");
+            assert!(!output.contains("nothing left"), "{lost}: {output}");
+            assert!(!output.contains("no revocation is open"), "{output}");
+        }
+    }
+}
+
+/// Nothing is wrong, but the credential works.
+#[test]
+fn verify_says_how_many_credentials_nobody_asked_to_revoke() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue(&fixture, "shop-push");
+    let dir = fixture.env.store().session_dir(SESSION);
+    for anew in [false, true] {
+        if anew {
+            // The log names the credential and shows no request.
+            std::fs::remove_file(dir.join("session.json")).unwrap();
+            fixture.start(SESSION);
+        }
+        for args in [FOR_SESSION, FOR_ALL] {
+            let (success, output) = run(&fixture, args);
+            assert!(success, "{output}");
+            assert!(
+                output.contains("1 credential(s) may still work"),
+                "{output}"
+            );
+        }
+    }
+    fixture.read_web(SESSION);
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(success, "{output}");
+        assert!(!output.contains("may still work"), "{output}");
+    }
+}
+
 /// The log never names a credential that was refused after it was minted.
 #[test]
 fn verify_and_status_show_a_refused_credential_that_may_still_work() {

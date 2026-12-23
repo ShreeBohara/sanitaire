@@ -9,6 +9,13 @@
 //!                                     when the next try is due
 //!   broker/held/<session>             present while a session has credentials not yet dealt with:
 //!                                     how far its log was checked for requests
+//!   broker/asked/<grant>              present while only the broker knows of a request to revoke a
+//!                                     credential: who asked, and when
+//!   broker/issued/<session>           the credentials issued to a session, one per line
+//!   broker/issuing/<grant>            locked while a credential is on that list and not yet in the
+//!                                     session's log
+//!   broker/whole/<session>            how the session's log ended when it was last found to show all
+//!                                     that it has to
 //!   broker/others-wait                present while work for other sessions keeps running out of
 //!                                     time: when to try it again
 //!   broker/receipts/<session>-<seq>.json   signed receipts, one per incident
@@ -20,7 +27,7 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::{Read as _, Seek as _, SeekFrom},
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -29,7 +36,8 @@ use sanitaire_guard::{
     engine::now_ms,
     store::{Store as GuardStore, write_atomic},
 };
-use sanitaire_schema::ActorClaim;
+use sanitaire_kernel::evidence;
+use sanitaire_schema::{ActorClaim, LogEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -41,6 +49,21 @@ const REQUEST: &[u8] = b"\"revocation_requested\"";
 
 /// How much of a log may be read again before the marker is moved past it.
 const REREAD: u64 = 64 * 1024;
+
+/// How much of a log's end tells it from another. Each entry holds the hash of the one before it.
+const LOG_END: u64 = 4096;
+
+/// What decides whether a session's log shows all that it has to. If none of it has changed, the log
+/// need not be read again.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Whole {
+    /// A digest of who is exposed, and to what.
+    exposed: String,
+    /// How long the list of the session's credentials is, in bytes.
+    issued: u64,
+    /// How long the log is, in bytes, and a digest of its end.
+    log: (u64, String),
+}
 
 /// A session with revocations still to be done or verified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,8 +224,8 @@ pub struct Revocation {
     /// holder's evidence log, if that names the credential at all. Until then it stays queued.
     #[serde(default)]
     pub logged: bool,
-    /// Who asked for it, if the holder's log could not take the request: this record alone has it
-    /// then.
+    /// Who asked for it, if the holder's log has not taken the request: only the broker has it on
+    /// record then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<String>,
 }
@@ -454,7 +477,7 @@ impl Store {
         };
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(|grant| Some(without_false_proof(grant)))
+                .map(|grant| Some(self.with_request(without_false_proof(grant))))
                 .map_err(|error| format!("{}: {error}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", path.display())),
@@ -487,7 +510,114 @@ impl Store {
         let text = serde_json::to_string_pretty(grant).map_err(|error| error.to_string())?;
         write_atomic(&path, text.as_bytes())?;
         restrict(&path);
+        if grant.revocation.is_some() {
+            self.forget_request(&grant.id);
+        }
         Ok(())
+    }
+
+    /// Notes who asks to revoke a grant, and its place in the order. It is in a file of its own, so
+    /// this waits for no lock. Whoever reads the grant from then on sees a request.
+    ///
+    /// # Errors
+    /// Fails if it cannot be written.
+    pub fn note_request(&self, id: &str, asked_by: &str, order: u64) -> Result<(), String> {
+        self.write_marker(&self.marker("asked", id), &(asked_by, now_ms(), order))
+    }
+
+    /// Removes that note: the grant or its holder's log has the request.
+    pub fn forget_request(&self, id: &str) {
+        let _ = remove(&self.marker("asked", id));
+    }
+
+    /// Lists a credential as the session's before its grant is saved. Until the returned lock is
+    /// dropped or this process ends, the log need not show the issue.
+    ///
+    /// # Errors
+    /// Fails if either file cannot be written.
+    pub fn begin_issuing(&self, session: &str, id: &str) -> Result<BeingIssued, String> {
+        let (path, list) = (self.marker("issuing", id), self.marker("issued", session));
+        let open = |path: &Path| {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            OpenOptions::new().create(true).append(true).open(path)
+        };
+        let begin = || {
+            let file = open(&path)?;
+            file.try_lock()?;
+            // On a line of its own, even if a full disk cut the last one short.
+            open(&list)?.write_all(format!("\n{id}\n").as_bytes())?;
+            Ok(file)
+        };
+        let file = begin().map_err(|error: std::io::Error| error.to_string())?;
+        restrict(&self.root);
+        Ok(BeingIssued { path, _file: file })
+    }
+
+    /// Whether another process is issuing a credential right now. Ask before reading its grant and
+    /// the session's log: once this says no, both are final.
+    #[must_use]
+    pub fn is_being_issued(&self, id: &str) -> bool {
+        fs::File::open(self.marker("issuing", id))
+            .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    /// The credentials issued to a session, parents first. Reads no other session's, unless the list
+    /// is gone.
+    pub(crate) fn issued(&self, session: &str) -> Vec<String> {
+        fs::read_to_string(self.marker("issued", session)).map_or_else(
+            |_| {
+                let grants = self.session_grants(session).0;
+                grants.into_iter().map(|grant| grant.id).collect()
+            },
+            |list| list.split_whitespace().map(str::to_owned).collect(),
+        )
+    }
+
+    /// What there is to see of a session's log now, and whether it is as it was when
+    /// [`Store::set_whole`] was last called. The log may have grown since: only `exposed` can make
+    /// more entries necessary. If it was cut back or made anew, its old end is not there any more.
+    pub(crate) fn whole(&self, guard: &GuardStore, session: &str, exposed: &[u8]) -> (Whole, bool) {
+        let log = |length| {
+            let end = log_end(&log_path(guard, session), length).unwrap_or_default();
+            (length, evidence::sha256_hex(&end))
+        };
+        let now = Whole {
+            exposed: evidence::sha256_hex(exposed),
+            issued: fs::metadata(self.marker("issued", session)).map_or(0, |list| list.len()),
+            log: log(log_length(guard, session)),
+        };
+        let same = matches!(read_marker::<Whole>(&self.marker("whole", session)), Ok(Some(then))
+            if then.exposed == now.exposed && then.issued == now.issued && then.log == log(then.log.0));
+        (now, same)
+    }
+
+    /// Notes that a session's log shows all that it has to.
+    ///
+    /// # Errors
+    /// Fails if the note cannot be written.
+    pub(crate) fn set_whole(&self, session: &str, whole: &Whole) -> Result<(), String> {
+        self.write_marker(&self.marker("whole", session), whole)
+    }
+
+    /// A grant with the request noted for it, if its own file has none.
+    fn with_request(&self, mut grant: Grant) -> Grant {
+        if grant.revocation.is_none() {
+            let path = self.marker("asked", &grant.id);
+            // One that is there and cannot be read is a request all the same.
+            let noted = read_marker::<(String, u64, u64)>(&path).unwrap_or_else(|_| {
+                let there = path.symlink_metadata().is_ok();
+                there.then(|| ("unknown".to_owned(), now_ms(), 0))
+            });
+            grant.revocation = noted.map(|(asked_by, requested_ms, order)| Revocation {
+                requested_ms,
+                order,
+                asked_by: Some(asked_by),
+                ..Revocation::default()
+            });
+        }
+        grant
     }
 
     /// Every grant, oldest first, and why the others cannot be read.
@@ -511,9 +641,16 @@ impl Store {
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
             {
-                Ok(grant) => grants.push(without_false_proof(grant)),
+                Ok(grant) => grants.push(self.with_request(without_false_proof(grant))),
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
             }
+        }
+        let asked = self.root.join("asked");
+        // With the dot, this also needs the right to open what is in it.
+        if let Err(error) = fs::read_dir(asked.join("."))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!("{}: {error}", asked.display()));
         }
         grants.sort_by(|a: &Grant, b| (a.issued_ms, &a.id).cmp(&(b.issued_ms, &b.id)));
         (grants, errors)
@@ -698,6 +835,12 @@ impl Store {
         remove(&self.marker("held", session))
     }
 
+    /// Whether a session holds a credential that is still to be dealt with. One `stat`.
+    #[must_use]
+    pub fn holds(&self, session: &str) -> bool {
+        self.marker("held", session).exists()
+    }
+
     /// Sessions holding credentials that are still to be dealt with, and why the list cannot be
     /// read, if it cannot.
     #[must_use]
@@ -785,6 +928,40 @@ fn file_name(session: &str) -> String {
         })
         .take(128)
         .collect()
+}
+
+/// Held while a credential is issued: see [`Store::begin_issuing`].
+#[derive(Debug)]
+pub struct BeingIssued {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Drop for BeingIssued {
+    fn drop(&mut self) {
+        let _ = remove(&self.path);
+    }
+}
+
+/// A session's log, without waiting for its lock: whole batches of entries are written to it.
+pub(crate) fn read_log(guard: &GuardStore, session: &str) -> Result<Vec<LogEntry>, String> {
+    let log = match fs::read(log_path(guard, session)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        log => log.map_err(|error| error.to_string())?,
+    };
+    log.split(|&byte| byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .map(|line| serde_json::from_slice(line).map_err(|error| error.to_string()))
+        .collect()
+}
+
+/// The end of the first `length` bytes of a log.
+fn log_end(log: &Path, length: u64) -> std::io::Result<Vec<u8>> {
+    let mut log = fs::File::open(log)?;
+    log.seek(SeekFrom::Start(length.saturating_sub(LOG_END)))?;
+    let mut end = Vec::new();
+    log.take(length.min(LOG_END)).read_to_end(&mut end)?;
+    Ok(end)
 }
 
 /// A marker, or `None` if there is none.

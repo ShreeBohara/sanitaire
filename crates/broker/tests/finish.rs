@@ -265,6 +265,9 @@ fn a_run_says_whether_it_read_the_log() {
 /// first, it does that and does not take the grant at all.
 struct FailsAfterRecording<'a>(GuardSession<'a>, Option<&'a dyn Fn()>);
 
+/// A session in which something happens after the broker saved a grant and before the log has it.
+struct Meanwhile<'a>(GuardSession<'a>, &'a dyn Fn());
+
 struct Failing<'a>(Box<dyn Issuing + 'a>, Option<&'a dyn Fn()>);
 
 impl Issuing for Failing<'_> {
@@ -290,6 +293,51 @@ impl Ledger for FailsAfterRecording<'_> {
     }
     fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
         Ok(Box::new(Failing(self.0.begin_issue(issue)?, self.1)))
+    }
+    fn revoke_credentials(&self, ids: &[String], backend: &str) -> Result<Vec<String>, String> {
+        self.0.revoke_credentials(ids, backend)
+    }
+    fn queued_revocations(&self) -> Result<Vec<String>, String> {
+        self.0.queued_revocations()
+    }
+    fn record_probes(&self, probes: &[Probe]) -> Result<(), String> {
+        self.0.record_probes(probes)
+    }
+    fn close_revocations(&self, closings: &[Closing]) -> Result<(), String> {
+        self.0.close_revocations(closings)
+    }
+    fn entries(&self) -> Result<Vec<LogEntry>, String> {
+        self.0.entries()
+    }
+    fn dequeue_revocations(&self, done: &[String]) -> Result<(), String> {
+        self.0.dequeue_revocations(done)
+    }
+    fn seal_log(&self) -> Result<SealedLog, String> {
+        self.0.seal_log()
+    }
+}
+
+struct Recording<'a>(Box<dyn Issuing + 'a>, &'a dyn Fn());
+
+impl Issuing for Recording<'_> {
+    fn holder(&self) -> &str {
+        self.0.holder()
+    }
+    fn delegation(&self) -> Option<&DelegationFacts> {
+        self.0.delegation()
+    }
+    fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
+        (self.1)();
+        self.0.record(journal)
+    }
+}
+
+impl Ledger for Meanwhile<'_> {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
+        Ok(Box::new(Recording(self.0.begin_issue(issue)?, self.1)))
     }
     fn revoke_credentials(&self, ids: &[String], backend: &str) -> Result<Vec<String>, String> {
         self.0.revoke_credentials(ids, backend)
@@ -1032,6 +1080,69 @@ fn cost_with_200_old_sessions() {
     time("200 old sessions, holding a credential itself", LATER);
 }
 
+/// Not a check but a measurement, for ADR-0024: what the broker adds to a hook of a session that
+/// holds a credential next to an exposed subagent. Run with `--release --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn cost_with_3000_old_credentials_and_a_long_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.start(LATER);
+    let old = issue_to(&fixture, LATER, "shop-push");
+    let mine = issue_to(&fixture, SESSION, "shop-push");
+    let time = |what: &str| {
+        let mut taken: Vec<Duration> = (0..101)
+            .map(|_| {
+                let started = Instant::now();
+                sanitaire_guard::Revoker::revoke(&BrokerRevoker, &fixture.env, SESSION);
+                started.elapsed()
+            })
+            .collect();
+        let first = taken[0];
+        taken.sort();
+        let entries = ops::log(&fixture.env, SESSION).unwrap().len();
+        eprintln!(
+            "{what}, {entries} entries: first {first:?}, median {:?}, 95 of 100 within {:?}",
+            taken[50], taken[95]
+        );
+    };
+    time("nobody exposed");
+    a_subagent_reads_the_web(&fixture, "a1");
+    time("a subagent exposed");
+    let mut copy = grant(&fixture, &old);
+    for number in 0..3000 {
+        let id = format!("g-{number:016x}");
+        copy["id"] = json!(id);
+        copy["node"] = json!(format!("credential:shop-push/{id}"));
+        copy["expires_ms"] = json!(now_ms() - 100 * HOUR);
+        copy["sealed"] = Value::Null;
+        std::fs::write(grant_path(&fixture, &id), copy.to_string()).unwrap();
+    }
+    time("and 3,000 credentials of another session on file");
+    for number in 0.. {
+        if number % 50 == 0 && ops::log(&fixture.env, SESSION).unwrap().len() >= 1000 {
+            break;
+        }
+        let write = json!({
+            "agent_id": "a1",
+            "tool_name": "Write",
+            "tool_input": { "file_path": format!("{}/{number}.md", fixture.project), "content": "x" },
+            "tool_use_id": format!("t-{number}"),
+        });
+        fixture.hook_with(SESSION, "PreToolUse", &write, &NoRevoker);
+        let mut written = write;
+        written["tool_response"] = json!({ "result": "ok" });
+        fixture.hook_with(SESSION, "PostToolUse", &written, &NoRevoker);
+        assert!(number < 2000, "the log does not grow");
+    }
+    time("and a long log");
+    let dir = fixture.env.state.join("broker/whole");
+    let _ = std::fs::remove_dir_all(dir);
+    time("read once more");
+    assert!(!verified(&fixture, &mine));
+    assert_eq!(unasked(&fixture), [false, false]);
+}
+
 /// What the launcher replaced, or gave back as it left, can wait while the session is clean. What a
 /// fence or a person asked for cannot, not even once the session is clean again.
 #[test]
@@ -1219,6 +1330,415 @@ fn a_request_the_log_could_not_take_is_retried_until_a_probe_shows_it_dead() {
     fixture.github.state.lock().unwrap().fail_revokes = 0;
     call_until(&fixture, LATER, || verified(&fixture, &id));
     assert!(broker.still_open().0.is_empty());
+}
+
+/// The fence can only ask for what the log names, so the broker goes by its own records too. A clean
+/// session keeps its credential.
+#[test]
+fn an_exposed_session_keeps_no_credential_that_its_log_does_not_name() {
+    for lost in ["log.jsonl", "both files", "directory"] {
+        for resumed in [true, false] {
+            let fixture = Fixture::new();
+            fixture.start(SESSION);
+            let id = issue_to(&fixture, SESSION, "shop-push");
+            let dir = fixture.env.store().session_dir(SESSION);
+            if lost == "directory" {
+                std::fs::remove_dir_all(&dir).unwrap();
+            } else {
+                std::fs::remove_file(dir.join("log.jsonl")).unwrap();
+            }
+            if lost == "both files" {
+                std::fs::remove_file(dir.join("session.json")).unwrap();
+            }
+            if resumed {
+                fixture.start(SESSION);
+                // Its id elsewhere in the new log does not make that name the credential.
+                let named = json!({ "agent_id": id, "agent_type": "Explore" });
+                fixture.hook(SESSION, "SubagentStart", &named);
+                let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+                assert!(log.contains(&id), "{log}");
+                fixture.read_file(SESSION, "README.md");
+                assert_eq!(fixture.github.live_tokens(), 1, "{lost}: still clean");
+            }
+            let case = format!("{lost}, resumed: {resumed}");
+            fixture.read_web(SESSION);
+            call_until(&fixture, SESSION, || verified(&fixture, &id));
+            assert_eq!(fixture.github.live_tokens(), 0, "{case}");
+            assert!(broker(&fixture).still_open().0.is_empty(), "{case}");
+        }
+    }
+}
+
+/// Claude Code gives a launcher half a second to leave, and another process may hold the session's
+/// lock for longer.
+#[test]
+fn a_request_is_on_record_before_it_waits_for_any_lock() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let session = fixture.env.store().lock(SESSION).unwrap();
+    let other = broker(&fixture).store().lock().unwrap();
+    let asking = {
+        let (fixture, id) = (fixture.clone(), id.clone());
+        std::thread::spawn(move || {
+            let _ = broker(&fixture).withdraw(&[id], Duration::from_secs(20));
+        })
+    };
+    let begun = Instant::now();
+    let asked = || {
+        let known = broker(&fixture).store().grant(&id).unwrap().unwrap();
+        known.revocation.is_some()
+    };
+    while !asked() {
+        assert!(begun.elapsed() < Duration::from_secs(3), "not on record");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!asking.is_finished());
+    assert_eq!(broker(&fixture).still_open().0.len(), 1);
+    drop((session, other));
+    asking.join().unwrap();
+    assert!(verified(&fixture, &id));
+    // The log took the request after all, so it has the proof as well.
+    let standing = broker(&fixture).standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    let left = || std::fs::read_dir(fixture.env.state.join("broker/asked")).unwrap();
+    assert_eq!(left().count(), 0, "the note has done its work");
+}
+
+/// The guard writes `session.json` after the log, so an exposure in it says what the log held.
+#[test]
+fn a_log_cut_back_to_before_an_exposure_does_not_hide_the_request() {
+    for by_hook in [true, false] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        // One derived from it goes with it, though its own holder stays clean.
+        let subagent = json!({ "agent_id": "a1", "agent_type": "Explore" });
+        fixture.hook(SESSION, "SubagentStart", &subagent);
+        let derived = broker(&fixture)
+            .issue(&IssueRequest {
+                credential: "shop-read".to_owned(),
+                session: SESSION.to_owned(),
+                holder: Some(format!(
+                    "{}/a1",
+                    sanitaire_guard::engine::main_agent(SESSION)
+                )),
+                parent: Some(id.clone()),
+                delegation: None,
+            })
+            .unwrap()
+            .grant
+            .id;
+        let dir = fixture.env.store().session_dir(SESSION);
+        let log = std::fs::read(dir.join("log.jsonl")).unwrap();
+        fixture.read_web_with(SESSION, &NoRevoker);
+        std::fs::write(dir.join("log.jsonl"), log).unwrap();
+        std::fs::remove_file(dir.join("revocations.jsonl")).unwrap();
+        let broker = broker(&fixture);
+        let lost = |known: Vec<(_, bool)>| known.iter().map(|(_, lost)| *lost).collect::<Vec<_>>();
+        assert_eq!(lost(broker.unasked(None)), [true, false]);
+        // The guard goes by the log again, and takes the session for clean.
+        fixture.hook_with(
+            SESSION,
+            "SessionStart",
+            &json!({ "source": "resume" }),
+            &NoRevoker,
+        );
+        assert_eq!(lost(broker.unasked(None)), [true, false]);
+        if by_hook {
+            fixture.read_file(SESSION, "README.md");
+        } else {
+            let _ = broker.cascade_all(Duration::from_secs(3));
+        }
+        for id in [&id, &derived] {
+            assert!(verified(&fixture, id), "by hook: {by_hook}");
+        }
+        assert_eq!(broker.still_open().0, []);
+        assert_eq!(broker.unasked(None).len(), 0);
+    }
+}
+
+/// Only what the exposed agent held is lost, not what another one still uses.
+#[test]
+fn a_subagents_exposure_takes_nothing_from_a_clean_agent() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue_to(&fixture, SESSION, "shop-push");
+    let subagent = json!({ "agent_id": "a1", "agent_type": "Explore" });
+    fixture.hook(SESSION, "SubagentStart", &subagent);
+    let mut read = json!({
+        "agent_id": "a1",
+        "tool_name": "WebFetch",
+        "tool_input": { "url": "https://forum.example.net/t/1", "prompt": "summarize" },
+        "tool_use_id": "t-web",
+    });
+    fixture.hook(SESSION, "PreToolUse", &read);
+    read["tool_response"] = json!({ "result": "ok" });
+    fixture.hook(SESSION, "PostToolUse", &read);
+    let fenced = sanitaire_guard::ops::fenced(&fixture.env, SESSION).unwrap();
+    assert!(fenced.is_some_and(|why| why.contains("subagent")));
+    let broker = broker(&fixture);
+    let _ = broker.cascade_all(Duration::from_secs(1));
+    assert_eq!(fixture.github.live_tokens(), 1);
+    let unasked = broker.unasked(None);
+    assert!(matches!(unasked.as_slice(), [(_, false)]), "{unasked:?}");
+}
+
+/// A subagent that reads a web page. Its session's main agent stays clean.
+fn a_subagent_reads_the_web(fixture: &Fixture, agent: &str) {
+    let subagent = json!({ "agent_id": agent, "agent_type": "Explore" });
+    fixture.hook(SESSION, "SubagentStart", &subagent);
+    let mut read = json!({
+        "agent_id": agent,
+        "tool_name": "WebFetch",
+        "tool_input": { "url": "https://forum.example.net/t/1", "prompt": "summarize" },
+        "tool_use_id": "t-web",
+    });
+    fixture.hook(SESSION, "PreToolUse", &read);
+    read["tool_response"] = json!({ "result": "ok" });
+    fixture.hook(SESSION, "PostToolUse", &read);
+    let fenced = ops::fenced(&fixture.env, SESSION).unwrap();
+    assert!(fenced.is_some_and(|why| why.contains("subagent")));
+}
+
+fn request(credential: &str) -> CredentialRequest {
+    CredentialRequest {
+        credential: credential.to_owned(),
+        holder: None,
+        parent: None,
+        delegation: None,
+    }
+}
+
+/// Whether a request may be lost, of each credential that may still work without one.
+fn unasked(fixture: &Fixture) -> Vec<bool> {
+    let known = broker(fixture).unasked(None);
+    known.iter().map(|(_, lost)| *lost).collect()
+}
+
+/// The broker has a grant on file before the log shows its issue. Whoever looks just then finds
+/// nothing wrong.
+#[test]
+fn a_credential_that_is_being_issued_is_left_alone() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue_to(&fixture, SESSION, "shop-push");
+    a_subagent_reads_the_web(&fixture, "a1");
+    let look = || {
+        fixture.read_file(SESSION, "README.md");
+        assert_eq!(unasked(&fixture), [false, false]);
+    };
+    let session = Meanwhile(GuardSession::new(&fixture.env, SESSION), &look);
+    broker(&fixture)
+        .issue_in(&session, &request("shop-push"))
+        .unwrap();
+    fixture.read_file(SESSION, "README.md");
+    assert_eq!(fixture.github.live_tokens(), 2);
+    assert_eq!(unasked(&fixture), [false, false]);
+    assert_eq!(broker(&fixture).still_open().0, []);
+}
+
+/// Nobody received it, and nothing was made for it.
+#[test]
+fn a_static_secret_that_was_refused_is_nobodys() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let exposed = || {
+        fixture.read_web(SESSION);
+    };
+    let session = Meanwhile(GuardSession::new(&fixture.env, SESSION), &exposed);
+    let refused = broker(&fixture).issue_in(&session, &request("manifest"));
+    assert!(refused.is_err());
+    fixture.read_file(SESSION, "README.md");
+    assert!(unasked(&fixture).is_empty());
+    let grants = broker(&fixture).store().read_grants().0;
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].failed.is_some() && grants[0].revocation.is_none());
+}
+
+/// A log can be read while another process writes to it.
+#[test]
+fn a_session_in_use_is_not_taken_for_one_that_lost_its_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    issue_to(&fixture, SESSION, "shop-push");
+    a_subagent_reads_the_web(&fixture, "a1");
+    let held = fixture.env.store().lock(SESSION).unwrap();
+    assert_eq!(unasked(&fixture), [false]);
+    // Nor does the broker's part of a hook wait for it, though it looks at the log here.
+    let begun = Instant::now();
+    sanitaire_guard::Revoker::revoke(&BrokerRevoker, &fixture.env, SESSION);
+    assert!(begun.elapsed() < Duration::from_secs(3));
+    drop(held);
+    assert_eq!(fixture.github.live_tokens(), 1);
+}
+
+/// A fence leaves a credential of low sensitivity alone, so no request for it is missing.
+#[test]
+fn an_exposed_session_keeps_a_credential_of_low_sensitivity() {
+    let fixture = Fixture::with_extra(
+        r#"
+[credentials.shop-list]
+backend = "github"
+repositories = ["shop"]
+permissions = { contents = "read" }
+sensitivity = "low"
+"#,
+    );
+    fixture.start(SESSION);
+    let low = issue_to(&fixture, SESSION, "shop-list");
+    let high = issue_to(&fixture, SESSION, "shop-push");
+    fixture.read_web(SESSION);
+    fixture.read_file(SESSION, "README.md");
+    assert!(verified(&fixture, &high));
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert_eq!(unasked(&fixture), [false]);
+    assert!(grant(&fixture, &low)["revocation"].is_null());
+}
+
+/// Requests the log could not take yet are noted in a folder. If it cannot be read, nobody has asked
+/// for anything as far as the broker knows, and it says so.
+#[test]
+#[cfg(unix)]
+fn a_folder_of_requests_that_cannot_be_read_is_named_and_revokes_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for mode in [0o000, 0o444] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        fixture.start(LATER);
+        let asked = issue_to(&fixture, SESSION, "shop-push");
+        issue_to(&fixture, LATER, "shop-push");
+        let store = broker(&fixture).store().clone();
+        store
+            .note_request(&asked, "sanitaire-broker (withdrawn)", 1)
+            .unwrap();
+        let folder = fixture.env.state.join("broker/asked");
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(mode);
+        // A new session looks at what the others left open.
+        let new = "00000000-0000-4000-8000-000000000001";
+        let start = json!({ "source": "startup" });
+        let said = fixture.hook(new, "SessionStart", &start).stdout;
+        for session in [new, SESSION, LATER, new] {
+            fixture.read_file(session, "README.md");
+        }
+        let live = fixture.github.live_tokens();
+        let errors = broker(&fixture).still_open().1;
+        // So that the folder can be cleared away if a check fails.
+        allow(0o700);
+        assert_eq!(live, 2, "{mode:o}");
+        assert!(message(&said).contains("broker/asked"), "{mode:o}: {said}");
+        assert!(
+            errors.iter().any(|error| error.contains("asked")),
+            "{mode:o}: {errors:?}"
+        );
+        // Whoever has it repaired gets what was asked for, and no more.
+        let _ = broker(&fixture).cascade_all(BUDGET);
+        assert!(verified(&fixture, &asked), "{mode:o}");
+        assert_eq!(fixture.github.live_tokens(), 1, "{mode:o}");
+    }
+}
+
+/// A hook reads a log again only if there is something new to find in it. A log that was lost and has
+/// grown past its old length since is new.
+#[test]
+fn a_log_that_was_made_anew_is_read_again_however_long_it_is() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    a_subagent_reads_the_web(&fixture, "a1");
+    fixture.read_file(SESSION, "README.md");
+    assert_eq!(fixture.github.live_tokens(), 1);
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    let length = || std::fs::metadata(&log).map_or(0, |log| log.len());
+    let before = length();
+    std::fs::remove_file(&log).unwrap();
+    let resumed = json!({ "source": "resume" });
+    fixture.hook_with(SESSION, "SessionStart", &resumed, &NoRevoker);
+    for number in 0.. {
+        if length() > before {
+            break;
+        }
+        let subagent = json!({ "agent_id": format!("b{number}"), "agent_type": "Explore" });
+        fixture.hook_with(SESSION, "SubagentStart", &subagent, &NoRevoker);
+        assert!(number < 200, "{} of {before} bytes", length());
+    }
+    call_until(&fixture, SESSION, || verified(&fixture, &id));
+    assert!(verified(&fixture, &id));
+}
+
+/// A credential that was issued since the last look, and then lost its place in the log.
+#[test]
+fn a_new_credential_is_looked_for_in_the_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let first = issue_to(&fixture, SESSION, "shop-push");
+    a_subagent_reads_the_web(&fixture, "a1");
+    fixture.read_file(SESSION, "README.md");
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    let before = std::fs::read(&log).unwrap();
+    let second = issue_to(&fixture, SESSION, "shop-push");
+    std::fs::write(&log, before).unwrap();
+    call_until(&fixture, SESSION, || verified(&fixture, &second));
+    assert!(!verified(&fixture, &first));
+    assert_eq!(fixture.github.live_tokens(), 1);
+}
+
+/// The main agent was exposed since the last look, and the log lost all that came of it.
+#[test]
+fn a_new_exposure_is_looked_for_in_the_log() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    a_subagent_reads_the_web(&fixture, "a1");
+    fixture.read_file(SESSION, "README.md");
+    assert_eq!(fixture.github.live_tokens(), 1);
+    let log = fixture.env.store().session_dir(SESSION).join("log.jsonl");
+    let before = std::fs::read(&log).unwrap();
+    fixture.read_web_with(SESSION, &NoRevoker);
+    std::fs::write(&log, before).unwrap();
+    std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
+    call_until(&fixture, SESSION, || verified(&fixture, &id));
+    assert!(verified(&fixture, &id));
+}
+
+/// A process that is killed while it waits leaves only that.
+#[test]
+fn a_request_that_never_got_further_than_the_broker_is_carried_out() {
+    for later in ["another session's hook", "verify"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        fixture.start(LATER);
+        let broker = broker(&fixture);
+        let parent = issue_to(&fixture, SESSION, "shop-push");
+        let child = broker
+            .issue(&IssueRequest {
+                credential: "shop-read".to_owned(),
+                session: SESSION.to_owned(),
+                holder: None,
+                parent: Some(parent.clone()),
+                delegation: None,
+            })
+            .unwrap()
+            .grant
+            .id;
+        broker
+            .note_request(SESSION, &[&parent], "sanitaire-broker (withdrawn)")
+            .unwrap();
+        assert_eq!(broker.still_open().0.len(), 2, "{later}");
+        let done = || verified(&fixture, &parent) && verified(&fixture, &child);
+        if later == "verify" {
+            let reports = broker.cascade_all(BUDGET);
+            assert!(done(), "{reports:?}");
+        } else {
+            call_until(&fixture, LATER, done);
+        }
+        assert_eq!(fixture.github.live_tokens(), 0, "{later}");
+        assert!(broker.still_open().0.is_empty(), "{later}");
+    }
 }
 
 /// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
