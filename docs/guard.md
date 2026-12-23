@@ -132,8 +132,8 @@ allow, such as credentials or the guard's own state, are submitted and denied at
   fence requests their revocation. The guard tells you, and `sanitaire guard status` lists them.
 - **Credentials the broker issued** are revoked for you. The guard queues their revocation with
   the log entries that request it, and the broker revokes each one, parents first, as soon as the
-  call ends. It counts one done only when a probe shows it dead, and writes a receipt that verifies
-  offline. `sanitaire guard status` shows them as revoked, with whether the revocation is verified.
+  call ends. Only a probe that sees one dead proves it, and the broker writes a receipt that verifies
+  offline. `sanitaire guard status` says which were proven dead, which were not, and why.
   See [the authority plane](/docs/authority).
 
 ## Watching sessions

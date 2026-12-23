@@ -359,41 +359,6 @@ fn notice(report: &CascadeReport) -> Option<String> {
     if report.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
-    if !report.verified.is_empty() {
-        let slowest = report.verified.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
-        parts.push(format!(
-            "revoked {} credential{} of fenced callers, each probed dead (slowest {:.1} s after the request)",
-            report.verified.len(),
-            if report.verified.len() == 1 { "" } else { "s" },
-            slowest as f64 / 1000.0
-        ));
-    }
-    if !report.pending.is_empty() {
-        let pending: Vec<String> = report
-            .pending
-            .iter()
-            .map(|(node, why)| format!("{node} ({why})"))
-            .collect();
-        parts.push(format!("not verified yet: {}", pending.join("; ")));
-    }
-    if !report.zombies.is_empty() {
-        parts.push(format!(
-            "still working after revocation, rotate what minted them: {}",
-            report.zombies.join(", ")
-        ));
-    }
-    if !report.rotate.is_empty() {
-        parts.push(format!(
-            "cannot be revoked, rotate them: {}",
-            report.rotate.join(", ")
-        ));
-    }
-    if !report.errors.is_empty() {
-        parts.push(format!("errors: {}", report.errors.join("; ")));
-    }
-    if let Some(receipt) = &report.receipt {
-        parts.push(format!("receipt: {}", receipt.display()));
-    }
+    let parts = report.clauses("fenced callers held", "retried while the gateway runs");
     Some(format!("sanitaire gateway: {}.", parts.join("; ")))
 }

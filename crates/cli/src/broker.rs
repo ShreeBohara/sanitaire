@@ -46,13 +46,15 @@ pub(crate) enum BrokerCommand {
         session: String,
     },
     /// Revoke grants and everything derived from them, parents first, and probe each until it is
-    /// shown dead. Only a person can run this.
+    /// shown dead. Exits 0 only if every revocation in their sessions' logs was proven dead. Only
+    /// a person can run this.
     Revoke {
         /// Grant identifiers (`g-…`).
         #[arg(required = true)]
         grants: Vec<String>,
     },
-    /// Retry revocations not yet verified, for one session or every session that has any.
+    /// Retry revocations not yet verified. For one session, exits 0 only if every revocation in
+    /// its log was proven dead, whoever did the work. For all, exits 0 only if none is still open.
     Verify {
         /// Only this session.
         #[arg(long)]
@@ -70,8 +72,9 @@ pub(crate) enum BrokerCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ReceiptCommand {
-    /// Check a receipt offline: the hash chain and signature, the closure, the order, and that
-    /// every brokered revocation was verified. Exits 1 unless it is valid and complete.
+    /// Check a receipt offline: the hash chain and signature, the closure, the order, the cause,
+    /// and that every credential of its incident was proven dead. Exits 1 unless it is valid and
+    /// complete.
     Verify {
         /// The receipt.
         file: PathBuf,
@@ -161,17 +164,21 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         if let Some(parent) = &grant.parent {
             println!("    derived from {parent}");
         }
-        if let Some(zombie) = grant.zombie_ms() {
-            println!(
-                "    a probe showed it dead {:.1} s after the request",
-                zombie as f64 / 1000.0
-            );
+        if grant.verified() {
+            println!("    a probe showed it dead{}", after(grant.zombie_ms()));
         } else if let Some(probe) = grant
             .revocation
             .as_ref()
             .and_then(|revocation| revocation.probes.last())
         {
             println!("    last probe: {} -> {}", probe.probe, probe.observed);
+        }
+        if let Some(error) = grant
+            .revocation
+            .as_ref()
+            .and_then(|revocation| revocation.error.as_ref())
+        {
+            println!("    last error: {error}");
         }
     }
     Ok(())
@@ -200,7 +207,7 @@ fn issue(
         issued.grant.id,
         issued.grant.holder,
         if issued.grant.expires_ms == u64::MAX {
-            "never: a static secret".to_owned()
+            "never".to_owned()
         } else {
             format!(
                 "in {} min",
@@ -233,29 +240,133 @@ fn exchange(env: &Env, session: &str) -> Result<()> {
     }
 }
 
+/// Prints a line that may quote a backend, a log or someone else's receipt, with characters that
+/// could move the cursor or reorder text escaped.
+macro_rules! say {
+    ($($part:tt)*) => {
+        println!("{}", sanitaire_scan::text::escape(&format!($($part)*)))
+    };
+}
+
+/// ` 1.2 s after the request`, or that the clock did not measure it.
+fn after(window_ms: Option<u64>) -> String {
+    window_ms.map_or_else(
+        || format!("; how long after the request {}", receipt::UNMEASURED),
+        |ms| format!(" {:.1} s after the request", ms as f64 / 1000.0),
+    )
+}
+
 fn print_report(report: &sanitaire_broker::CascadeReport) {
-    println!("session {}", report.session);
+    say!("session {}", report.session);
     for (credential, zombie) in &report.verified {
-        println!(
-            "  revoked {credential}: a probe showed it dead {:.1} s after the request",
-            *zombie as f64 / 1000.0
+        say!(
+            "  revoked {credential}: a probe showed it dead{}{}",
+            after(*zombie),
+            if report.late.contains(credential) {
+                ", but only after it had expired, so nothing shows the revocation itself worked"
+            } else {
+                ""
+            }
         );
     }
     for (credential, why) in &report.pending {
-        println!("  not verified yet: {credential} ({why})");
+        if report.overdue.contains(credential) {
+            say!("  STILL WORKING, after the expiry its issuer set: {credential} ({why})");
+        } else if report.working.contains(credential) {
+            say!("  STILL WORKING when last probed: {credential} ({why})");
+        } else {
+            say!("  not verified yet: {credential} ({why})");
+        }
     }
     for credential in &report.zombies {
-        println!("  STILL WORKS after many probes: {credential}; rotate what minted it");
+        say!("  still working after many probes: {credential}; rotate what minted it");
+    }
+    for credential in &report.expired {
+        say!("  expired before any probe saw it dead, so not proven: {credential}");
     }
     for credential in &report.rotate {
-        println!("  cannot be revoked, rotate it yourself: {credential}");
+        say!("  cannot be revoked, rotate it yourself: {credential}");
     }
     for error in &report.errors {
-        println!("  error: {error}");
+        say!("  error: {error}");
     }
-    if let Some(path) = &report.receipt {
-        println!("  receipt: {}", path.display());
+    for path in &report.receipts {
+        say!("  receipt: {}", path.display());
     }
+    if !report.receipts.is_empty() {
+        say!("  note: {}", receipt::SHARING);
+    }
+}
+
+/// How a revocation came out, for a person.
+fn describe(revoked: &receipt::Revoked) -> String {
+    let seconds = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
+    let seen_live = match (revoked.seen_live, revoked.seen_live_ms) {
+        (true, Some(ms)) => format!(
+            "; a probe recorded {} after the request saw it still working",
+            seconds(ms)
+        ),
+        (true, None) => "; a probe after the request saw it still working".to_owned(),
+        (false, _) => String::new(),
+    };
+    let how = match revoked.outcome {
+        receipt::Outcome::ProvenDead => {
+            let (probe, observed) = revoked.verified_by.clone().unwrap_or_default();
+            let window = revoked.window_ms.map_or_else(
+                || {
+                    format!(
+                        "; how long it may have worked after the request {}",
+                        receipt::UNMEASURED
+                    )
+                },
+                |ms| format!("; it may have worked for {} after the request", seconds(ms)),
+            );
+            let late = if revoked.dead_after_expiry {
+                "; first seen dead after it had expired, so nothing shows the revocation itself worked"
+            } else {
+                ""
+            };
+            format!("proven dead: {probe} -> {observed}{window}{late}")
+        }
+        receipt::Outcome::Expired => format!(
+            "NOT proven: {}; it may have worked for {} after the request",
+            revoked.closed.as_deref().unwrap_or("it expired"),
+            revoked
+                .window_ms
+                .map_or_else(|| "an unknown time".to_owned(), seconds)
+        ),
+        receipt::Outcome::CannotRevoke => format!(
+            "NOT revoked: {}",
+            revoked.closed.as_deref().unwrap_or("rotate it yourself")
+        ),
+        receipt::Outcome::NotIssued => {
+            "NOT revoked: the broker did not issue it. Rotate it yourself".to_owned()
+        }
+        receipt::Outcome::Open => "NOT proven: its revocation is still open".to_owned(),
+    };
+    let derived = revoked
+        .derived_from
+        .as_ref()
+        .map(|parent| format!(" (derived from {parent})"))
+        .unwrap_or_default();
+    format!("{}{derived}: {how}{seen_live}", revoked.credential)
+}
+
+/// Prints what a session's log says is not proven, and returns how many revocations that is.
+fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
+    let unproven: Vec<_> = broker
+        .standing(session)
+        .map_err(anyhow::Error::msg)?
+        .into_iter()
+        .filter(|revoked| revoked.outcome != receipt::Outcome::ProvenDead)
+        .collect();
+    if !unproven.is_empty() {
+        say!("not proven dead in session {session}:");
+    }
+    for revoked in &unproven {
+        say!("  {}", describe(revoked));
+    }
+    Ok(unproven.len())
 }
 
 fn revoke(env: &Env, grants: &[String]) -> Result<()> {
@@ -266,8 +377,26 @@ fn revoke(env: &Env, grants: &[String]) -> Result<()> {
     for report in &reports {
         print_report(report);
     }
-    if reports.iter().any(|report| !report.pending.is_empty()) {
-        bail!("some revocations are not verified yet; run `sanitaire broker verify`");
+    finish(&broker, &reports)
+}
+
+/// Fails unless the logs of the reported sessions show every revocation in them proven dead,
+/// whoever did the work, nothing is left to do, and nothing went wrong. A log that was deleted or
+/// cut back no longer shows what is still pending.
+fn finish(broker: &Broker, reports: &[sanitaire_broker::CascadeReport]) -> Result<()> {
+    let mut unproven = 0;
+    for report in reports {
+        unproven += print_unproven(broker, &report.session)?;
+    }
+    if unproven > 0 {
+        bail!("{unproven} credential(s) not proven dead");
+    }
+    let pending: usize = reports.iter().map(|report| report.pending.len()).sum();
+    if pending > 0 {
+        bail!("{pending} revocation(s) still open, though the log does not show it");
+    }
+    if reports.iter().any(|report| !report.errors.is_empty()) {
+        bail!("something went wrong; see the errors above");
     }
     Ok(())
 }
@@ -275,77 +404,114 @@ fn revoke(env: &Env, grants: &[String]) -> Result<()> {
 fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     let broker = open(env)?;
     let budget = Duration::from_secs(budget.clamp(1, 300));
-    let reports = match session {
-        Some(session) => vec![broker.cascade(session, budget)],
-        None => broker.cascade_all(budget),
-    };
-    if reports
-        .iter()
-        .all(sanitaire_broker::CascadeReport::is_empty)
-    {
-        println!("nothing to revoke or verify");
+    if let Some(session) = session {
+        // First, so an unknown session is an error rather than one with nothing to do.
+        broker.standing(session).map_err(anyhow::Error::msg)?;
+        let report = broker.cascade(session, budget);
+        if !report.is_empty() {
+            print_report(&report);
+        }
+        finish(&broker, std::slice::from_ref(&report))?;
+        say!("nothing left to prove in session {session}");
         return Ok(());
     }
+    let reports = broker.cascade_all(budget);
     for report in &reports {
         print_report(report);
     }
-    if reports.iter().any(|report| !report.pending.is_empty()) {
-        bail!("some revocations are still not verified");
+    // What is recorded decides, not what this run did.
+    let (open, unreadable) = broker.still_open();
+    for (session, credential) in &open {
+        say!("still open: {credential} (session {session})");
     }
+    for error in &unreadable {
+        say!("cannot be read: {error}");
+    }
+    let unproven = broker
+        .store()
+        .grants()
+        .iter()
+        .filter_map(|grant| grant.revocation.as_ref())
+        .filter(|revocation| revocation.settled() && revocation.verified_ms.is_none())
+        .count();
+    if unproven > 0 {
+        say!("{unproven} closed without proof; `sanitaire broker status` lists them");
+    }
+    if !open.is_empty() {
+        bail!("{} revocation(s) still open", open.len());
+    }
+    if !unreadable.is_empty() || reports.iter().any(|report| !report.errors.is_empty()) {
+        bail!("something went wrong; see the errors above");
+    }
+    say!("no revocation is open");
     Ok(())
 }
 
 fn verify_receipt(file: &PathBuf, key: &str, json: bool) -> Result<()> {
     let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    let bundle: receipt::Bundle =
-        serde_json::from_slice(&text).with_context(|| format!("parsing {}", file.display()))?;
+    let bundle =
+        receipt::read(&text).map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
     let verification = receipt::verify(&bundle, Some(key));
     if json {
         println!("{}", serde_json::to_string_pretty(&verification)?);
     } else {
-        println!(
-            "receipt for session {}, signed by {}, over {} log entries",
-            bundle.session,
-            verification.key_id,
-            bundle.entries.len()
-        );
-        for revoked in &verification.revocations {
-            let how = match (&revoked.verified_by, revoked.brokered) {
-                (Some((probe, observed)), _) => format!(
-                    "verified: {probe} -> {observed}{}",
-                    revoked
-                        .zombie_ms
-                        .map(|ms| format!(", {:.1} s after the request", ms as f64 / 1000.0))
-                        .unwrap_or_default()
-                ),
-                (None, true) => "NOT verified".to_owned(),
-                (None, false) => "not issued by the broker: rotate it yourself".to_owned(),
-            };
-            let derived = revoked
-                .derived_from
-                .as_ref()
-                .map(|parent| format!(" (derived from {parent})"))
-                .unwrap_or_default();
-            println!("  {}{derived}: {how}", revoked.credential);
-        }
-        for problem in &verification.problems {
-            println!("PROBLEM: {problem}");
-        }
-        println!(
-            "{}",
-            if verification.complete() {
-                "valid and complete: every brokered revocation was proven"
-            } else if verification.valid() {
-                "valid, but not complete: some revocations were not proven"
-            } else {
-                "INVALID"
-            }
-        );
+        print_verification(&bundle, &verification);
     }
     if !verification.complete() {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn print_verification(bundle: &receipt::Bundle, verification: &receipt::Verification) {
+    say!(
+        "receipt {}, signed by {}, over {} log entries",
+        bundle.receipt.incident,
+        verification.key_id,
+        bundle.entries.len()
+    );
+    // Nothing it says can be relied on, so none of it is repeated.
+    if !verification.valid() {
+        for problem in &verification.problems {
+            say!("PROBLEM: {problem}");
+        }
+        say!("INVALID");
+        return;
+    }
+    match verification
+        .incident
+        .as_ref()
+        .map(|incident| &incident.cause)
+    {
+        Some(Some(cause)) => {
+            say!("  cause: {} {}", cause.node, cause.reason);
+            if let Some(source) = &cause.source {
+                say!("  source: {source}");
+            }
+            if let Some(patient_zero) = &cause.patient_zero {
+                say!("  first exposed: {patient_zero}");
+            }
+        }
+        Some(None) => say!("  cause: asked for by an operator or the broker, not by a fence"),
+        None => {}
+    }
+    for revoked in &verification.revocations {
+        say!("  {}", describe(revoked));
+    }
+    if !verification.elsewhere.is_empty() {
+        say!("not part of this incident, and not proven either:");
+    }
+    for revoked in &verification.elsewhere {
+        say!("  {}", describe(revoked));
+    }
+    say!(
+        "{}",
+        if verification.complete() {
+            "valid and complete: every credential of this incident was proven dead"
+        } else {
+            "valid, but not complete: some credentials were not proven dead"
+        }
+    );
 }
 
 fn doctor(env: &Env) -> Result<()> {

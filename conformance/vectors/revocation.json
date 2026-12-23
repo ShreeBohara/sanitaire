@@ -11,7 +11,7 @@
     "policies": "",
     "trusted_kernels": []
   },
-  "description": "A broker revokes a credential and the one minted from it, parents first, without the fence: a probe before any revocation is refused, a non-credential cannot be revoked, revoking twice records nothing new, and a probe that still sees the credential live is recorded unverified until a later one shows it dead.",
+  "description": "A broker revokes a credential and the one minted from it, parents first, without the fence: a probe before any revocation is refused, a non-credential cannot be revoked, revoking twice records nothing new, and a probe that still sees the credential live is recorded unverified until a later one shows it dead. A revocation may also be closed without proof, because the credential cannot be revoked or has expired, but not before its expiry, and a probe is never both live and verified.",
   "name": "revocation",
   "steps": [
     {
@@ -268,6 +268,7 @@
       },
       "request": {
         "credential": "credential://broker/shop-push/g-1",
+        "live": true,
         "observed": "200",
         "op": "record_probe",
         "probe": "GET https://api.github.com/installation/repositories",
@@ -383,6 +384,7 @@
             "actor": "spiffe://example.org/sanitaire/broker-kernel",
             "body": {
               "credential": "credential://broker/shop-push/g-2",
+              "live": true,
               "observed": "200",
               "probe": "GET https://api.github.com/installation/repositories",
               "type": "revocation_probed",
@@ -402,6 +404,7 @@
       },
       "request": {
         "credential": "credential://broker/shop-push/g-2",
+        "live": true,
         "observed": "200",
         "op": "record_probe",
         "probe": "GET https://api.github.com/installation/repositories",
@@ -415,6 +418,7 @@
             "actor": "spiffe://example.org/sanitaire/broker-kernel",
             "body": {
               "credential": "credential://broker/shop-push/g-2",
+              "expires_ms": 1795003600000,
               "observed": "401 Bad credentials",
               "probe": "GET https://api.github.com/installation/repositories",
               "type": "revocation_probed",
@@ -434,10 +438,157 @@
       },
       "request": {
         "credential": "credential://broker/shop-push/g-2",
+        "expires_ms": 1795003600000,
         "observed": "401 Bad credentials",
         "op": "record_probe",
         "probe": "GET https://api.github.com/installation/repositories",
         "verified": true
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: a probe cannot see a credential both live and dead",
+        "result": "error"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push/g-2",
+        "live": true,
+        "observed": "200",
+        "op": "record_probe",
+        "probe": "GET https://api.github.com/installation/repositories",
+        "verified": true
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: no revocation of credential://broker/shop-push was requested",
+        "result": "error"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push",
+        "detail": "a static secret: rotate it at its issuer",
+        "op": "close_revocation",
+        "outcome": "cannot_revoke"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "backend": "env",
+              "credential": "credential://broker/shop-push",
+              "order": 0,
+              "type": "revocation_requested"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000012
+            },
+            "id": "13@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "backend": "env",
+        "credential": "credential://broker/shop-push",
+        "op": "revoke"
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: credential://broker/shop-push has not expired",
+        "result": "error"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push",
+        "detail": "it has not expired yet",
+        "expires_ms": 1795003600000,
+        "op": "close_revocation",
+        "outcome": "expired"
+      }
+    },
+    {
+      "expect": {
+        "code": "invalid_request",
+        "message": "invalid request: credential://broker/shop-push has not expired",
+        "result": "error"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push",
+        "detail": "without an expiry",
+        "op": "close_revocation",
+        "outcome": "expired"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "credential": "credential://broker/shop-push",
+              "detail": "a static secret: rotate it at its issuer",
+              "outcome": "cannot_revoke",
+              "type": "revocation_closed"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000013
+            },
+            "id": "14@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push",
+        "detail": "a static secret: rotate it at its issuer",
+        "op": "close_revocation",
+        "outcome": "cannot_revoke"
+      }
+    },
+    {
+      "expect": {
+        "events": [
+          {
+            "actor": "spiffe://example.org/sanitaire/broker-kernel",
+            "body": {
+              "credential": "credential://broker/shop-push/g-1",
+              "detail": "no probe saw it dead",
+              "expires_ms": 1795000000000,
+              "outcome": "expired",
+              "type": "revocation_closed"
+            },
+            "episode": "conformance",
+            "hlc": {
+              "logical": 0,
+              "node": "spiffe://example.org/sanitaire/broker-kernel",
+              "wall_ms": 1795000000014
+            },
+            "id": "15@spiffe://example.org/sanitaire/broker-kernel",
+            "spec": "0.1"
+          }
+        ],
+        "result": "events"
+      },
+      "request": {
+        "credential": "credential://broker/shop-push/g-1",
+        "detail": "no probe saw it dead",
+        "expires_ms": 1795000000000,
+        "op": "close_revocation",
+        "outcome": "expired"
       }
     },
     {
@@ -457,15 +608,15 @@
     {
       "expect": {
         "checkpoint": {
-          "entry_hash": "30090fda530665fc83364d74ab76912afe98c9c5bb2355ee8cb8de54ef022c95",
+          "entry_hash": "becac8f1a1088a2ff7a3433a4c11669e9b1cd5008a92674c48c81739565764c3",
           "hlc": {
             "logical": 0,
             "node": "spiffe://example.org/sanitaire/broker-kernel",
-            "wall_ms": 1795000000012
+            "wall_ms": 1795000000015
           },
           "key_id": "ed25519:f5a8d0c02291800a",
-          "seq": 12,
-          "signature": "06d177f71891f3c86892bd14d92ddea649409a77ed7b9335280f76fa9cee97134b21b63e961948fa2bca22873e269140bf2deca92ab9c55f180048ef801e4102"
+          "seq": 15,
+          "signature": "4cf65f6bed3b208860e4598c821bda21f6e98210d9cd08e50d1a4fa0e7631132b8890cfcf4cf772a18ddab6c53901db140ce4cbba78c9bb4e6c1ce444aace702"
         },
         "result": "checkpoint"
       },

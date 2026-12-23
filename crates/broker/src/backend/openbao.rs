@@ -15,8 +15,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::{Backend, Held, Minted, Probe, Scope, Sight};
-use crate::http::Http;
+use super::{Backend, Held, Minted, Probe, Scope, Sight, expiry_ms};
+use crate::http::{Http, Response};
 
 /// The OpenBao backend.
 pub struct OpenBao {
@@ -63,7 +63,7 @@ impl OpenBao {
         format!("{}/v1/{path}", self.address)
     }
 
-    fn post(&self, path: &str, body: &Value) -> Result<crate::http::Response, String> {
+    fn headers(&self) -> Vec<(&str, &str)> {
         let mut headers = vec![
             ("X-Vault-Token", self.token.as_str()),
             ("X-Vault-Request", "true"),
@@ -71,8 +71,22 @@ impl OpenBao {
         if let Some(namespace) = &self.namespace {
             headers.push(("X-Vault-Namespace", namespace.as_str()));
         }
+        headers
+    }
+
+    fn post(&self, path: &str, body: &Value) -> Result<Response, String> {
         self.http
-            .send("POST", &self.url(path), &headers, Some(body))
+            .send("POST", &self.url(path), &self.headers(), Some(body))
+    }
+
+    /// Looks up the broker's own token.
+    fn lookup_self(&self) -> Result<Response, String> {
+        self.http.send(
+            "GET",
+            &self.url("auth/token/lookup-self"),
+            &self.headers(),
+            None,
+        )
     }
 
     fn accessor<'a>(held: &Held<'a>) -> Result<&'a str, String> {
@@ -82,6 +96,17 @@ impl OpenBao {
     }
 }
 
+/// Whether an answer is OpenBao's own for a token that is revoked, expired or unknown.
+fn unknown_accessor(response: &Response) -> bool {
+    response.status == 400
+        && response.json()["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|error| error.contains("invalid accessor"))
+}
+
 impl Backend for OpenBao {
     fn kind(&self) -> &'static str {
         "openbao"
@@ -89,6 +114,29 @@ impl Backend for OpenBao {
 
     fn needs_secret(&self) -> bool {
         false
+    }
+
+    fn issuer(&self) -> Option<String> {
+        // An accessor of one namespace is unknown in another.
+        Some(match &self.namespace {
+            Some(namespace) => format!("{} (namespace {namespace})", self.address),
+            None => self.address.clone(),
+        })
+    }
+
+    fn control(&self) -> Result<(), String> {
+        let asked = format!("GET {}", self.url("auth/token/lookup-self"));
+        let response = self.lookup_self().map_err(|error| {
+            format!("a lookup of the broker's own token got no answer ({error})")
+        })?;
+        if response.status == 200 && response.json()["data"].is_object() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the broker's own token was not granted a lookup of itself either ({asked} -> {})",
+                response.summary()
+            ))
+        }
     }
 
     fn mint(&self, scope: &Scope<'_>, now_ms: u64) -> Result<Minted, String> {
@@ -167,11 +215,16 @@ impl Backend for OpenBao {
                 "OpenBao granted policy {extra}, which was not asked for"
             ));
         }
-        let lease = auth["lease_duration"].as_u64().unwrap_or(scope.ttl_secs);
+        let expires_ms = match auth["lease_duration"].as_u64() {
+            // OpenBao's way to say that it does not expire.
+            Some(0) => u64::MAX,
+            Some(lease) => expiry_ms(now_ms, lease),
+            None => expiry_ms(now_ms, scope.ttl_secs),
+        };
         Ok(Minted {
             secret: Zeroizing::new(token.to_owned()),
             handle,
-            expires_ms: now_ms + lease * 1000,
+            expires_ms,
         })
     }
 
@@ -181,26 +234,20 @@ impl Backend for OpenBao {
             "auth/token/revoke-accessor",
             &json!({ "accessor": accessor }),
         )?;
-        match response.status {
-            200 | 204 => Ok("revoked by accessor".to_owned()),
-            400 if response.body.contains("invalid accessor") => {
-                Ok("already revoked or expired".to_owned())
-            }
-            _ => Err(format!(
-                "OpenBao refused to revoke it: {}",
-                response.summary()
-            )),
+        if matches!(response.status, 200 | 204) {
+            return Ok("revoked by accessor".to_owned());
         }
+        let refused = format!("OpenBao refused to revoke it: {}", response.summary());
+        if !unknown_accessor(&response) {
+            return Err(refused);
+        }
+        self.control()
+            .map(|()| "already revoked or expired".to_owned())
+            .map_err(|error| format!("{refused}, but {error}"))
     }
 
     fn check(&self) -> Result<String, String> {
-        let mut headers = vec![("X-Vault-Token", self.token.as_str())];
-        if let Some(namespace) = &self.namespace {
-            headers.push(("X-Vault-Namespace", namespace.as_str()));
-        }
-        let response =
-            self.http
-                .send("GET", &self.url("auth/token/lookup-self"), &headers, None)?;
+        let response = self.lookup_self()?;
         if response.status != 200 {
             return Err(format!(
                 "the broker's token does not work: {}",
@@ -257,7 +304,7 @@ impl Backend for OpenBao {
             Ok(response) => Probe {
                 sight: match response.status {
                     200 => Sight::Live,
-                    400 if response.body.contains("invalid accessor") => Sight::Dead,
+                    _ if unknown_accessor(&response) => Sight::Dead,
                     _ => Sight::Unclear,
                 },
                 probe,
@@ -269,5 +316,26 @@ impl Backend for OpenBao {
                 observed: error,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_namespace_is_part_of_the_issuer() {
+        let issuer = |namespace: Option<&str>| {
+            let namespace = namespace.map(str::to_owned);
+            OpenBao::new("https://bao:8200/", "s.fake", "role", None, namespace)
+                .unwrap()
+                .issuer()
+                .unwrap()
+        };
+        assert_eq!(issuer(None), "https://bao:8200");
+        assert_ne!(issuer(None), issuer(Some("team-a")));
+        assert_ne!(issuer(Some("team-b")), issuer(Some("team-a")));
     }
 }

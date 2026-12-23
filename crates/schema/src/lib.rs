@@ -219,6 +219,16 @@ pub enum Outcome {
     Pending,
 }
 
+/// Why work on a revocation ended without proof (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Unproven {
+    /// It passed the expiry its issuer set, and no probe has seen it dead.
+    Expired,
+    /// Its issuer has no way to revoke it: a person must rotate it.
+    CannotRevoke,
+}
+
 /// A scoped declassification (§5.3): part of an untrusted value endorsed by a deterministic
 /// validator for one sink until an expiry. Endorsements never raise integrity globally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -352,6 +362,10 @@ pub enum EventBody {
         order: u32,
         /// Secret backend that performed the revocation.
         backend: String,
+        /// The `state_changed` event whose fence requested it (§4.3). Absent when an operator or a
+        /// broker asked for it, whatever the log shows just before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<EventId>,
     },
     /// A probe checked whether a revoked credential still works (§8.3).
     #[schemars(title = "RevocationProbed")]
@@ -364,6 +378,28 @@ pub enum EventBody {
         observed: String,
         /// Whether the observation proves the credential no longer works.
         verified: bool,
+        /// Whether the observation shows it still works. Neither this nor `verified` when the
+        /// probe could not tell, e.g. for a network error.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
+        /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does. A
+        /// credential first seen dead after this may have expired rather than been revoked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_ms: Option<u64>,
+    },
+    /// Work on a revocation ended without a probe showing the credential dead (§8.3). It is not
+    /// proof, and changes no state: containment stays incomplete.
+    #[schemars(title = "RevocationClosed")]
+    RevocationClosed {
+        /// The credential, whose revocation was requested.
+        credential: NodeId,
+        /// Why nothing more can be done.
+        outcome: Unproven,
+        /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_ms: Option<u64>,
+        /// What was and was not established, for a person.
+        detail: String,
     },
     /// Authority was delegated to an agent (§5.5). The agent's authority is bounded by `grants`
     /// until `expires_ms`, and ends early if any of `revocation_ids` is revoked.
@@ -463,8 +499,9 @@ pub struct Checkpoint {
 pub struct Receipt {
     /// Incident identifier.
     pub incident: String,
-    /// Origin of the outbreak.
-    pub patient_zero: NodeId,
+    /// Origin of the outbreak. Absent when nothing was exposed: an operator asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patient_zero: Option<NodeId>,
     /// Nodes in the causally reachable exposed set (§7.1).
     pub exposed: Vec<NodeId>,
     /// Nodes in the chosen containment cut (§7.1).

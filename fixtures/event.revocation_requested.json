@@ -2,6 +2,7 @@
   "actor": "spiffe://example.org/sanitaire/kernel",
   "body": {
     "backend": "github-app",
+    "cause": "evt-0003",
     "credential": "credential://github/actions-cache-token",
     "derived_from": "grant://github/oidc-ci",
     "order": 1,

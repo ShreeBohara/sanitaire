@@ -4,7 +4,7 @@ The single source of truth for where the project stands and where it is going. W
 work, any agent or any person, starts here, then reads `AGENTS.md` for how to work in this
 repository. Update this file at the end of every working session.
 
-**Last updated:** 2026-11-29, paused for a handoff at the end of Phase 4's measurement work.
+**Last updated:** 2026-12-22, while making revocation receipts say only what was proven (ADR-0024).
 
 ## What Sanitaire is
 
@@ -14,7 +14,7 @@ Containment for AI agent swarms:
 - **Decisions.** At every tool call it decides whether the action may happen, with Cedar policies
   refined per argument.
 - **Containment.** It quarantines compromised agents, revokes the credentials they hold, and
-  proves the revocation worked.
+  probes each one to show whether the revocation worked.
 
 Around the kernel sit a guard for Claude Code, an MCP gateway and launcher, a credential broker,
 delegation tokens, plugins for agentgateway and ContextForge, Python and Node bindings, and
@@ -33,7 +33,7 @@ honestly, the unflattering numbers included.
 | 4 | Authority plane: launcher, gateway, plugins, broker, delegation, revocation, declassification | Nearly done |
 | 5–10 | Containment, adapters everywhere, control plane, Observatory UI, Arena, hardening | Planned |
 
-The detailed checklist is `docs/roadmap.md`. Design decisions are in `docs/adr/` (21 ADRs), the
+The detailed checklist is `docs/roadmap.md`. Design decisions are in `docs/adr/`, the
 formal semantics in `specs/semantics/semantics-v0.1.md`, and the threat model in
 `docs/threat-model.md`.
 
@@ -74,8 +74,9 @@ Paused on 2026-11-29. The owner approved all three.
 ## Short-term plan
 
 A suggested order; decide again with fresh information.
-- **CI green on all three operating systems.** GitHub leaves about one macOS job in five without a
-  machine. `CI OK` fails when it does (`.github/scripts/ci_ok.py`): re-run the failed jobs.
+- **CI green on all three operating systems.** GitHub often has no machine for a macOS job: 45 of 148
+  first tries since 30 November, and nearly half of those on 22 December. `CI OK` fails when that
+  happens (`.github/scripts/ci_ok.py`): re-run the failed jobs.
 - **Triage Dependabot's first ten pull requests.** Don't merge `prost` 0.10 → 0.14 (#7, #8): 0.10
   matches `biscuit-auth`'s. Most of the others are routine.
 - **Finish the paused work** above.
@@ -149,6 +150,18 @@ Never committed; ask the owner before any new download or paid API call.
 
 ## Session log
 
+- **2026-12-22, revocation (ADR-0024):**
+  - An expiry no longer counts as proof. A revocation ends as proven dead, expired or cannot be
+    revoked, and only the first makes a receipt complete.
+  - A probe counts only if the server that issued the credential answered it, and that server also
+    grants a control request made with the broker's own authority.
+  - A GitHub token's secret is kept for a day after its expiry, so a real probe can still run.
+  - Each fence or operator's request gets its own receipt, naming its own cause. The format is
+    `sanitaire.receipt/v2`; older receipts are refused. The whole receipt is signed, so an edit to any
+    part of it is refused.
+  - `broker revoke` and `broker verify` exit by what is recorded.
+  - Tested against fakes for GitHub. CI tests OpenBao against a real server.
+  - Next: the second half of this work, on renewing credentials and finishing revocations.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.

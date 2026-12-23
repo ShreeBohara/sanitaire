@@ -153,12 +153,13 @@ their identifiers sort. A bug where the fence walked a holder's credentials in s
 as a flaky ordering failure in the broker's receipt check. The `fence-order` conformance vector now
 pins the behavior for every binding.
 
-Two operations serve a broker (see [the authority plane](/docs/authority)):
+Three operations serve a broker (see [the authority plane](/docs/authority)):
 
 | Operation | What it does |
 |---|---|
 | `revoke` (`Kernel::revoke`, `Kernel::revoke_all`) | Requests revocation of credentials and their closures on an operator's or broker's behalf, as one batch, without fencing anyone. Members already requested are skipped, so asking twice records nothing |
-| `record_probe` (`Kernel::record_probe`) | Records what a probe of a revoked credential saw, and whether that proves it dead. Refused unless the credential's revocation was requested; resuming a log rejects a probe that comes before its request |
+| `record_probe` (`Kernel::record_probe`) | Records what a probe of a revoked credential saw, whether that proves it dead, and whether it was still working. Refused unless the credential's revocation was requested; resuming a log rejects a probe that comes before its request |
+| `close_revocation` (`Kernel::close_revocation`) | Records that a revocation ended without proof: the credential expired first, or cannot be revoked. Refused before the request, and as expired before the expiry. It changes no state and no decision |
 
 The kernel never talks to a secret backend. It records what was requested and what was proven, so
 INV-5 (completion only once every revocation is verified) can be checked from the log alone.

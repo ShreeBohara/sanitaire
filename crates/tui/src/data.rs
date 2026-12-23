@@ -192,6 +192,17 @@ pub enum Tone {
     Good,
 }
 
+/// How far the broker got with revoking a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// A probe showed it dead.
+    Dead,
+    /// Closed without proof, and why.
+    Unproven(String),
+    /// Not settled yet.
+    Open,
+}
+
 /// The selected session's journal, evidence log and project ledger.
 #[derive(Debug, Clone, Default)]
 pub struct Detail {
@@ -204,9 +215,10 @@ pub struct Detail {
     pub timeline: Vec<Moment>,
     /// Credentials whose revocation the guard requested and nobody revokes for you: rotate them.
     pub revocations: Vec<String>,
-    /// Credentials the broker issued and revokes itself, and whether a probe has shown each one
-    /// dead.
-    pub brokered: Vec<(String, bool)>,
+    /// Credentials the broker issued and revokes itself, and how far it got with each.
+    pub brokered: Vec<(String, Standing)>,
+    /// Why the evidence log cannot be read, if it cannot: then nothing here is taken from it.
+    pub log_problem: Option<String>,
     /// How many entries the evidence log has.
     pub log_entries: usize,
     /// Files exposed sessions wrote in the session's project, any session.
@@ -231,16 +243,19 @@ impl Detail {
         {
             return previous;
         }
-        let entries: Vec<LogEntry> = lines(&directory.join("log.jsonl"));
+        let (entries, log_problem) = match log(&directory.join("log.jsonl")) {
+            Ok(entries) => (entries, None),
+            Err(problem) => (Vec::new(), Some(problem)),
+        };
         let mut timeline = Vec::new();
         let mut revocations = Vec::new();
-        let mut brokered: Vec<(String, bool)> = Vec::new();
+        let mut brokered: Vec<(String, Standing)> = Vec::new();
         for entry in &entries {
             match &entry.event.body {
                 EventBody::RevocationRequested { credential, .. }
                     if credential.0.starts_with(BROKER_CREDENTIALS) =>
                 {
-                    brokered.push((credential.0.clone(), false));
+                    brokered.push((credential.0.clone(), Standing::Open));
                 }
                 EventBody::RevocationRequested { credential, .. } => {
                     revocations.push(view.label(&credential.0));
@@ -250,9 +265,18 @@ impl Detail {
                     verified: true,
                     ..
                 } => {
-                    for (revoked, verified) in &mut brokered {
+                    for (revoked, standing) in &mut brokered {
                         if *revoked == credential.0 {
-                            *verified = true;
+                            *standing = Standing::Dead;
+                        }
+                    }
+                }
+                EventBody::RevocationClosed {
+                    credential, detail, ..
+                } => {
+                    for (revoked, standing) in &mut brokered {
+                        if *revoked == credential.0 && *standing != Standing::Dead {
+                            *standing = Standing::Unproven(detail.clone());
                         }
                     }
                 }
@@ -278,10 +302,31 @@ impl Detail {
             timeline,
             revocations,
             brokered,
+            log_problem,
             log_entries: entries.len(),
             ledger: store.taint_ledger(&view.state.project),
         }
     }
+}
+
+/// The evidence log. An entry this build cannot read, such as an event of a kind it does not
+/// know, refuses the whole log: skipping it would show a history with a hole in it.
+fn log(path: &Path) -> Result<Vec<LogEntry>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    // What follows the last newline is an entry still being written.
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    whole
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(number, line)| {
+            serde_json::from_str(line).map_err(|error| format!("line {}: {error}", number + 1))
+        })
+        .collect()
 }
 
 /// The lines of a JSON Lines file that parse.
@@ -483,6 +528,13 @@ fn moment(view: &SessionView, entry: &LogEntry) -> Option<Moment> {
             format!("{} probed: {observed}", label(credential)),
             None,
             if *verified { Tone::Good } else { Tone::Refused },
+        ),
+        EventBody::RevocationClosed {
+            credential, detail, ..
+        } => make(
+            format!("{} closed without proof: {detail}", label(credential)),
+            None,
+            Tone::Refused,
         ),
         EventBody::ContainmentAction { target, rung, .. } => make(
             format!("{} contained ({rung:?})", label(target)),

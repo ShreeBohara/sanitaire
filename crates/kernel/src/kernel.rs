@@ -8,7 +8,7 @@ use sanitaire_schema::{
     DelegationFacts, EdgeKind, Endorsement, ErrorCode, Event, EventBody, EventId, ExposedNode,
     GateAction, GateRequest, Grant, Hlc, Integrity, KernelConfig, KernelInfo, Label, LogEntry,
     NodeId, NodeKind, Outcome, Rung, Seiqr, Sensitivity, SinkProfile, SpecVersion, TokenFacts,
-    ValueType, Verdict,
+    Unproven, ValueType, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -187,7 +187,7 @@ impl Kernel {
         };
         Ok(Self {
             clock: HybridClock::new(config.kernel.0.clone(), &config.clock),
-            checkpoint_key: SigningKey::from_bytes(&evidence::derive_seed(&master, "checkpoint")),
+            checkpoint_key: evidence::checkpoint_key(&master),
             snapshot_key: evidence::derive_seed(&master, "snapshot"),
             token_key: token::keypair_from_seed(&evidence::derive_seed(&master, "token"))?,
             trusted_kernels,
@@ -429,6 +429,14 @@ impl Kernel {
                     )));
                 }
             }
+            EventBody::RevocationClosed { credential, .. } => {
+                if !self.revoked.contains(credential) {
+                    return Err(KernelError::InvalidRequest(format!(
+                        "{}'s revocation is closed, but was never requested",
+                        credential.0
+                    )));
+                }
+            }
             EventBody::ContainmentAction { .. } => {}
             EventBody::Delegated {
                 principal,
@@ -561,7 +569,22 @@ impl Kernel {
                 probe,
                 observed,
                 verified,
-            } => events(self.record_probe(&credential, probe, observed, verified)?),
+                live,
+                expires_ms,
+            } => events(self.record_probe(
+                &credential,
+                probe,
+                observed,
+                verified,
+                live,
+                expires_ms,
+            )?),
+            ApiRequest::CloseRevocation {
+                credential,
+                outcome,
+                expires_ms,
+                detail,
+            } => events(self.close_revocation(&credential, outcome, expires_ms, detail)?),
             ApiRequest::Checkpoint => ApiResponse::Checkpoint {
                 checkpoint: self.checkpoint()?,
             },
@@ -731,13 +754,15 @@ impl Kernel {
         for exposure in newly {
             let compartment = self.graph.node(exposure.node).compartment;
             if matches!(compartment, Seiqr::Susceptible | Seiqr::Recovered) {
-                events.push(self.transition(
+                let exposed = self.transition(
                     exposure.node,
                     Seiqr::Exposed,
                     "received untrusted data (T1)".to_owned(),
                     vec![exposure.via],
-                )?);
-                events.extend(self.fence(exposure.node)?);
+                )?;
+                let fenced = self.fence(exposure.node, &exposed.id)?;
+                events.push(exposed);
+                events.extend(fenced);
             }
         }
         Ok(events)
@@ -816,13 +841,15 @@ impl Kernel {
         if verdict == Verdict::Deny && subject_compartment == Seiqr::Exposed && facts.is_trifecta()
         {
             let evidence = vec![events[0].id.clone()];
-            events.push(self.transition(
+            let infected = self.transition(
                 subject,
                 Seiqr::Infected,
                 "denied a high-sensitivity action while exposed (T2)".to_owned(),
                 evidence,
-            )?);
-            events.extend(self.fence(subject)?);
+            )?;
+            let fenced = self.fence(subject, &infected.id)?;
+            events.push(infected);
+            events.extend(fenced);
         }
         if verdict == Verdict::Allow && request.action == GateAction::RequestCredential {
             self.holdings
@@ -1071,13 +1098,15 @@ impl Kernel {
             )
         {
             let evidence = vec![events[0].id.clone()];
-            events.push(self.transition(
+            let quarantined = self.transition(
                 ix,
                 Seiqr::Quarantined,
                 format!("{rung:?} applied by {actuator} (T3)"),
                 evidence,
-            )?);
-            events.extend(self.fence(ix)?);
+            )?;
+            let fenced = self.fence(ix, &quarantined.id)?;
+            events.push(quarantined);
+            events.extend(fenced);
             // The authority delegated to the quarantined node ends, and with it everything it
             // handed on: every token containing its block is refused (§8.4).
             let own = self
@@ -1115,7 +1144,7 @@ impl Kernel {
                 credential.0
             )));
         }
-        self.request_closures(&[root], &backend)
+        self.request_closures(&[root], &backend, None)
     }
 
     /// Like [`Kernel::revoke`] for several credentials at once, in one batch: a credential derived
@@ -1142,36 +1171,89 @@ impl Kernel {
             }
             roots.push(root);
         }
-        self.request_closures(&roots, &backend)
+        self.request_closures(&roots, &backend, None)
     }
 
     /// Records a probe of a revoked credential (§8.3): what was tried, what came back, and
-    /// whether that shows the credential no longer works. Containment counts a revocation as
-    /// done only once a probe with `verified` set is recorded.
+    /// whether that shows the credential no longer works (`verified`), that it still does
+    /// (`live`), or neither. Containment counts a revocation as done only once a probe with
+    /// `verified` set is recorded.
     ///
     /// # Errors
-    /// Fails if the credential is unknown or its revocation was never requested: a probe means
-    /// nothing without a revocation to check.
+    /// Fails if the credential is unknown or its revocation was never requested (a probe means
+    /// nothing without a revocation to check), or if the probe is both `verified` and `live`.
     pub fn record_probe(
         &mut self,
         credential: &NodeId,
         probe: String,
         observed: String,
         verified: bool,
+        live: bool,
+        expires_ms: Option<u64>,
     ) -> Result<Vec<Event>, KernelError> {
-        self.graph.require(credential)?;
-        if !self.revoked.contains(credential) {
-            return Err(KernelError::InvalidRequest(format!(
-                "no revocation of {} was requested",
-                credential.0
-            )));
+        self.require_requested(credential)?;
+        if verified && live {
+            return Err(KernelError::InvalidRequest(
+                "a probe cannot see a credential both live and dead".to_owned(),
+            ));
         }
         Ok(vec![self.emit(EventBody::RevocationProbed {
             credential: credential.clone(),
             probe,
             observed,
             verified,
+            live,
+            expires_ms,
         })?])
+    }
+
+    /// Records that work on a revocation ended without a probe showing the credential dead
+    /// (§8.3): it expired, or its issuer cannot revoke it. This proves nothing and changes no
+    /// state, so containment stays incomplete.
+    ///
+    /// # Errors
+    /// Fails if the credential is unknown or its revocation was never requested, or if it is said
+    /// to have expired without an expiry or before it.
+    pub fn close_revocation(
+        &mut self,
+        credential: &NodeId,
+        outcome: Unproven,
+        expires_ms: Option<u64>,
+        detail: String,
+    ) -> Result<Vec<Event>, KernelError> {
+        self.require_requested(credential)?;
+        // Tick a copy, so a request that fails does not even advance the clock.
+        let mut clock = self.clock.clone();
+        let hlc = clock.tick();
+        if outcome == Unproven::Expired
+            && expires_ms.is_none_or(|expires_ms| hlc.wall_ms < expires_ms)
+        {
+            return Err(KernelError::InvalidRequest(format!(
+                "{} has not expired",
+                credential.0
+            )));
+        }
+        self.clock = clock;
+        Ok(vec![self.emit_at(
+            hlc,
+            EventBody::RevocationClosed {
+                credential: credential.clone(),
+                outcome,
+                expires_ms,
+                detail,
+            },
+        )?])
+    }
+
+    fn require_requested(&self, credential: &NodeId) -> Result<(), KernelError> {
+        self.graph.require(credential)?;
+        if self.revoked.contains(credential) {
+            return Ok(());
+        }
+        Err(KernelError::InvalidRequest(format!(
+            "no revocation of {} was requested",
+            credential.0
+        )))
     }
 
     /// Releases a quarantined node into a fresh epoch (T4, §9).
@@ -1689,8 +1771,8 @@ impl Kernel {
     }
 
     /// The fence (§4.3): request revocation of every high-sensitivity credential the node holds,
-    /// with its derivation closure, parents first.
-    fn fence(&mut self, ix: Ix) -> Result<Vec<Event>, KernelError> {
+    /// with its derivation closure, parents first. `cause` is the transition that fenced it.
+    fn fence(&mut self, ix: Ix, cause: &EventId) -> Result<Vec<Event>, KernelError> {
         let holder = self.graph.node(ix).id.clone();
         let held = self.holdings.get(&holder).cloned().unwrap_or_default();
         let roots: Vec<Ix> = held
@@ -1701,13 +1783,18 @@ impl Kernel {
                     .then_some(root)
             })
             .collect();
-        self.request_closures(&roots, UNASSIGNED_BACKEND)
+        self.request_closures(&roots, UNASSIGNED_BACKEND, Some(cause))
     }
 
     /// Requests the closures of `roots` as one batch numbered from 0, parents first across the
     /// whole batch: a root that another root's closure reaches is requested through that closure,
     /// after its parent, rather than first because of where it sorts.
-    fn request_closures(&mut self, roots: &[Ix], backend: &str) -> Result<Vec<Event>, KernelError> {
+    fn request_closures(
+        &mut self,
+        roots: &[Ix],
+        backend: &str,
+        cause: Option<&EventId>,
+    ) -> Result<Vec<Event>, KernelError> {
         let closures: Vec<BTreeSet<Ix>> = roots
             .iter()
             .map(|&root| self.graph.derivation_closure(root).into_iter().collect())
@@ -1730,7 +1817,7 @@ impl Kernel {
         let mut order = 0;
         let mut events = Vec::new();
         for (_, _, root) in ranked {
-            events.extend(self.request_closure(root, backend, &mut order)?);
+            events.extend(self.request_closure(root, backend, cause, &mut order)?);
         }
         Ok(events)
     }
@@ -1741,6 +1828,7 @@ impl Kernel {
         &mut self,
         root: Ix,
         backend: &str,
+        cause: Option<&EventId>,
         order: &mut u32,
     ) -> Result<Vec<Event>, KernelError> {
         let closure = self.graph.derivation_closure(root);
@@ -1765,6 +1853,7 @@ impl Kernel {
                 derived_from,
                 order: *order,
                 backend: backend.to_owned(),
+                cause: cause.cloned(),
             })?);
             *order += 1;
         }

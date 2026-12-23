@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sanitaire_kernel::{Kernel, evidence};
 use sanitaire_schema::{
     Checkpoint, DelegationFacts, EventBody, GateAction, GateRequest, LogEntry, NodeId, NodeKind,
-    Rung, Seiqr, Sensitivity, Verdict,
+    Rung, Seiqr, Sensitivity, Unproven, Verdict,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -41,6 +41,8 @@ pub struct Report {
     /// Credentials the broker issued whose revocation was requested, and whether a probe has
     /// shown each one dead.
     pub brokered: Vec<(String, bool)>,
+    /// Of those not shown dead, the ones whose revocation was closed without proof, and why.
+    pub unproven: Vec<(String, String)>,
     /// Decisions that denied or escalated, newest last: action, resource, verdict, reasons.
     pub blocked: Vec<Value>,
     /// Untrusted paths.
@@ -58,6 +60,15 @@ pub struct Report {
 }
 
 impl Report {
+    /// Why the revocation of a credential the broker issued was closed without proof, if it was.
+    #[must_use]
+    pub fn unproven_because(&self, credential: &str) -> Option<&str> {
+        self.unproven
+            .iter()
+            .find(|(node, _)| node == credential)
+            .map(|(_, why)| why.as_str())
+    }
+
     /// The main conversation's compartment.
     #[must_use]
     pub fn compartment(&self) -> Seiqr {
@@ -168,6 +179,7 @@ pub fn report(env: &Env, session: &str) -> Result<Report, String> {
     }
     let mut revocations = Vec::new();
     let mut brokered: Vec<(String, bool)> = Vec::new();
+    let mut unproven: BTreeMap<String, String> = BTreeMap::new();
     let mut blocked = Vec::new();
     for entry in &entries {
         match &entry.event.body {
@@ -184,11 +196,17 @@ pub fn report(env: &Env, session: &str) -> Result<Report, String> {
                 verified: true,
                 ..
             } => {
+                unproven.remove(&credential.0);
                 for (revoked, verified) in &mut brokered {
                     if revoked == &credential.0 {
                         *verified = true;
                     }
                 }
+            }
+            EventBody::RevocationClosed {
+                credential, detail, ..
+            } => {
+                unproven.insert(credential.0.clone(), detail.clone());
             }
             EventBody::Decision {
                 action,
@@ -223,6 +241,7 @@ pub fn report(env: &Env, session: &str) -> Result<Report, String> {
             .collect(),
         revocations,
         brokered,
+        unproven: unproven.into_iter().collect(),
         blocked,
         taints: state.taints.keys().cloned().collect(),
         log_entries: entries.len(),
@@ -604,6 +623,56 @@ pub struct Probe {
     pub observed: String,
     /// Whether that shows the credential no longer works.
     pub verified: bool,
+    /// Whether that shows it still works. Neither when the probe could not tell.
+    pub live: bool,
+    /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+    pub expires_ms: Option<u64>,
+}
+
+/// How long to wait before each record of a probe or a closing, so that the clock moves on for it.
+/// A record whose time equals the one before was written while the log's clock stood still, after the
+/// machine's was set back, and does not say when it happened.
+pub const RECORDS_APART: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The end of work on a revocation that no probe settled (§8.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Closing {
+    /// The credential's node.
+    pub credential: String,
+    /// Why nothing more can be done.
+    pub outcome: Unproven,
+    /// When its issuer said it expires, in milliseconds since the Unix epoch, if it does.
+    pub expires_ms: Option<u64>,
+    /// What was and was not established, for a person.
+    pub detail: String,
+}
+
+/// Records in a session's evidence log that work on revocations ended without proof.
+///
+/// # Errors
+/// Fails if the session cannot be opened, a credential's revocation was never requested, one said
+/// to have expired has not, or the log cannot be written.
+pub fn close_revocations(env: &Env, session: &str, closings: &[Closing]) -> Result<(), String> {
+    if closings.is_empty() {
+        return Ok(());
+    }
+    let mut open = open(env, session)?;
+    for closing in closings {
+        std::thread::sleep(RECORDS_APART);
+        open.kernel
+            .close_revocation(
+                &NodeId(closing.credential.clone()),
+                closing.outcome,
+                closing.expires_ms,
+                closing.detail.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    open.commit(
+        env,
+        json!({ "at_ms": env.now_ms, "event": "revocation-closed", "closings": closings }),
+    )
+    .map(|_| ())
 }
 
 /// Records probes in a session's evidence log.
@@ -617,12 +686,15 @@ pub fn record_probes(env: &Env, session: &str, probes: &[Probe]) -> Result<(), S
     }
     let mut open = open(env, session)?;
     for probe in probes {
+        std::thread::sleep(RECORDS_APART);
         open.kernel
             .record_probe(
                 &NodeId(probe.credential.clone()),
                 probe.probe.clone(),
                 probe.observed.clone(),
                 probe.verified,
+                probe.live,
+                probe.expires_ms,
             )
             .map_err(|error| error.to_string())?;
     }
