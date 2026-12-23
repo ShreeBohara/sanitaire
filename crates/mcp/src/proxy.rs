@@ -187,20 +187,18 @@ struct Relay<'a> {
 }
 
 /// What of an answer to `initialize` a client goes by for as long as it is connected. What [`Value`]
-/// does not take, such as half an emoji, is compared by its text.
-fn description(answer: &str) -> Value {
-    let about = serde_json::from_str::<Handshake>(answer)
-        .unwrap_or_default()
-        .result;
+/// does not take, such as half an emoji, is compared by its text. An error describes nothing.
+fn description(answer: &str) -> Option<Value> {
+    let about = serde_json::from_str::<Handshake>(answer).ok()?.result?;
     let server = about
         .server
         .and_then(|server| serde_json::from_str::<ServerInfo>(server.get()).ok())
         .unwrap_or_default();
-    json!({
+    Some(json!({
         "name": part(server.name.as_deref()),
         "version": part(server.version.as_deref()),
         "capabilities": part(about.capabilities.as_deref()),
-    })
+    }))
 }
 
 fn part(raw: Option<&RawValue>) -> Value {
@@ -209,14 +207,13 @@ fn part(raw: Option<&RawValue>) -> Value {
     })
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Handshake {
     /// None in an error.
-    #[serde(default)]
-    result: Described,
+    result: Option<Described>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Described {
     #[serde(rename = "serverInfo")]
     server: Option<Box<RawValue>>,
@@ -772,7 +769,7 @@ impl Relay<'_> {
         let id = key(id);
         if self.describing.as_ref() == Some(&id) {
             self.describing = None;
-            self.described = Some(description(line));
+            self.described = description(line);
         }
         self.in_flight.remove(&id);
     }
@@ -938,7 +935,8 @@ impl Relay<'_> {
                         });
                         if answers {
                             if let Some(old) = &self.described {
-                                self.restarted = Some(difference(old, &description(&line)));
+                                let new = description(&line).unwrap_or_default();
+                                self.restarted = Some(difference(old, &new));
                             }
                             break;
                         }

@@ -92,6 +92,11 @@ fn fake_server(
                 record.lock().unwrap().initializations += 1;
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
                     "params": { "level": "info", "data": format!("server {generation} starting") } }));
+                if about.is_null() {
+                    send(json!({ "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32603, "message": "not yet" } }));
+                    continue;
+                }
                 let mut result = about.clone();
                 result["protocolVersion"] = message["params"]["protocolVersion"].clone();
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -190,6 +195,8 @@ pub struct FakeSpawner {
     pub title: String,
     /// Something each server says it can do, by its place among them.
     pub abilities: Vec<&'static str>,
+    /// Whether the first server answers the handshake with an error.
+    pub refuses: bool,
     /// How many servers can be started, if not any number.
     pub limit: Option<usize>,
     /// How many servers after the first exit as soon as they start.
@@ -218,6 +225,11 @@ impl Spawner for FakeSpawner {
             "instructions": self.instructions,
             "serverInfo": { "name": "fake", "title": self.title, "version": version },
         });
+        let about = if self.refuses && generation == 1 {
+            Value::Null
+        } else {
+            about
+        };
         let broken = generation > 1
             && self
                 .broken

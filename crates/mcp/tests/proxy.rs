@@ -871,6 +871,23 @@ fn a_handshake_the_relay_cannot_read_whole_is_still_one() {
     }
 }
 
+/// An error does not describe a server, so there is nothing to compare the next one with.
+#[test]
+fn a_server_that_first_refused_the_handshake_is_not_reported_as_changed() {
+    let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+    let policy = Scripted::new(env("ghs_one"), verdicts);
+    let restarts = policy.restarts.clone();
+    let spawner = FakeSpawner {
+        refuses: true,
+        ..FakeSpawner::default()
+    };
+    let mut client = Client::start(policy, spawner);
+    client.handshake();
+    assert!(text(&client.call("whoami")).contains("generation=2"));
+    client.close();
+    assert_eq!(*restarts.lock().unwrap(), [None]);
+}
+
 /// Odd text in what the comparison goes by does not hide a change, nor make one up.
 #[test]
 fn a_changed_server_is_reported_whatever_its_handshake_holds() {

@@ -396,7 +396,10 @@ impl Broker {
         sessions.extend(
             grants
                 .iter()
-                .filter(|grant| open_off_the_log(grant))
+                // Nothing is queued any more if only the last save of a record failed.
+                .filter(|grant| {
+                    open_off_the_log(grant) || grant.revocation.is_some() && !self.finished(grant)
+                })
                 .map(|grant| grant.session.clone()),
         );
         // Found again even if the broker looked at the log before and has lost its record since.
@@ -668,7 +671,10 @@ impl Broker {
                 // Nothing was made for it, and nobody received it.
                 return Err(match self.store.save(&grant) {
                     Ok(()) => why,
-                    Err(error) => format!("{why}; and its record could not be updated ({error})"),
+                    Err(error) => {
+                        self.forget_unlogged(ledger, &grant);
+                        format!("{why}; and its record could not be updated ({error})")
+                    }
                 });
             }
             grant.revocation = Some(Revocation {
@@ -681,9 +687,13 @@ impl Broker {
                 .save(&grant)
                 .and_then(|()| self.store.set_pending(ledger.id(), Some(0)))
             {
-                return undo(format!(
+                let undone = undone(format!(
                     "{why}; and its record could not be updated ({error})"
                 ));
+                if backend::confirmed_probe(backend.as_ref(), held).sight == Sight::Dead {
+                    self.forget_unlogged(ledger, &grant);
+                }
+                return Err(undone);
             }
             let deadline = Instant::now() + REFUSED_BUDGET;
             if let Ok(lock) = self.store.lock_within(REFUSED_BUDGET) {
@@ -700,6 +710,19 @@ impl Broker {
             grant,
             secret: minted.secret,
         })
+    }
+
+    /// Removes the record of a credential that nobody received and that works no more, if it cannot be
+    /// brought up to date: a full disk still lets files go. If the log names the credential, even
+    /// from an issue cut off halfway, a fence may ask for it, so the record stays.
+    fn forget_unlogged(&self, ledger: &dyn Ledger, grant: &Grant) {
+        let named = |entry: &LogEntry| {
+            matches!(&entry.event.body, EventBody::NodeRegistered { node, .. }
+                if node.0 == grant.node)
+        };
+        if ledger.entries().is_ok_and(|log| !log.iter().any(named)) {
+            self.store.forget(&grant.id);
+        }
     }
 
     /// What is known of a credential that was minted and not handed out.
@@ -941,6 +964,7 @@ impl Broker {
     ) -> Result<Vec<CascadeReport>, String> {
         // One that cannot be revoked does not keep the others from it.
         let mut errors = Vec::new();
+        let mut off_the_log: Vec<(String, Vec<String>, String)> = Vec::new();
         let mut by_session: BTreeMap<String, Vec<Grant>> = BTreeMap::new();
         for id in ids {
             match self.store.grant(id) {
@@ -973,24 +997,39 @@ impl Broker {
                 // The log may keep this process waiting for longer than it lives.
                 let ids: Vec<&str> = recorded.iter().map(|grant| grant.id.as_str()).collect();
                 let noted = self.note_request(session, &ids, backend);
-                let logged = ledger
-                    .revoke_credentials(&nodes, backend)
-                    .map(|requested| self.forget_logged(&ledger, &requested));
-                requests.push(logged.or_else(|error| {
-                    noted.map_err(|record| {
+                let ask = |nodes: &[String]| {
+                    let requested = ledger.revoke_credentials(nodes, backend)?;
+                    self.forget_logged(&ledger, &requested);
+                    Ok::<_, String>(())
+                };
+                let mut refused: Vec<(&[String], String)> = ask(&nodes)
+                    .err()
+                    .map(|error| (&nodes[..], error))
+                    .into_iter()
+                    .collect();
+                // If another process holds the session's lock, each look at the log would wait for it.
+                let look = !refused.is_empty() && !ledger.busy();
+                if look && nodes.len() > 1 {
+                    // A log made anew may know only some of them.
+                    let one_by_one = nodes.chunks(1);
+                    refused = one_by_one
+                        .filter_map(|one| ask(one).err().map(|error| (one, error)))
+                        .collect();
+                }
+                let log = look.then(|| ledger.entries().ok()).flatten();
+                requests.push(Ok(()));
+                requests.extend(refused.into_iter().map(|(nodes, error)| {
+                    noted.clone().map_err(|record| {
                         format!("{error}; and the broker could not record the request: {record}")
                     })?;
                     // A log made anew does not know the credential, and never will.
-                    let anew = ledger.entries().is_ok_and(|log| {
-                        !nodes.iter().any(|node| shows_issue(&log, node))
-                    });
-                    if anew || self.ended(session) {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "its log could not take the request ({error}), so only the broker's record has it. Ask again once that is repaired, and the log gets it too"
-                        ))
+                    let anew = log
+                        .as_ref()
+                        .is_some_and(|log| !nodes.iter().any(|node| shows_issue(log, node)));
+                    if !anew && !self.ended(session) {
+                        off_the_log.push((session.clone(), nodes.to_vec(), error));
                     }
+                    Ok(())
                 }));
             }
             for grant in refused {
@@ -1006,7 +1045,10 @@ impl Broker {
             for request in requests {
                 if let Err(error) = request.and_then(|()| self.store.set_pending(session, Some(0)))
                 {
-                    errors.push(format!("session {session}: {error}"));
+                    let error = format!("session {session}: {error}");
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
                 }
             }
         }
@@ -1014,6 +1056,21 @@ impl Broker {
             .keys()
             .map(|session| self.cascade(session, budget))
             .collect();
+        for (session, nodes, error) in off_the_log {
+            // Whoever carried it out may have put it into the log by now.
+            let ledger = GuardSession::new(&self.env, &session).until(Instant::now());
+            let logged = ledger.entries().is_ok_and(|log| {
+                let requested = receipt::revocations(&log);
+                let logged = |node: &String| requested.iter().any(|one| &one.credential == node);
+                nodes.iter().all(logged)
+            });
+            let error = format!(
+                "session {session}: its log could not take the request ({error}), so only the broker's record has it. Ask again once that is repaired, and the log gets it too"
+            );
+            if !logged && !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
         if let Some(first) = reports.first_mut() {
             first.errors.extend(errors);
         }
@@ -1043,6 +1100,9 @@ impl Broker {
             at += 1;
         }
         let mut errors = Vec::new();
+        // First, so that other sessions' hooks find the notes even if this process is killed between
+        // them. Again below, as one of those hooks may have looked too early.
+        let _ = self.store.set_pending(session, Some(0));
         for (id, order) in closure.iter().zip(order..) {
             if grants
                 .iter()
@@ -1083,8 +1143,9 @@ impl Broker {
                         .map(|one| (one.credential, one.requested_ms))
                         .collect()
                 });
+                // One in the log from later than now is from before the clock was set back, too.
                 let at = logged.get(&grant.node);
-                at.is_some_and(|at| at.saturating_sub(first) < SAME_TIME_MS)
+                at.is_some_and(|&at| at > now || at.saturating_sub(first) < SAME_TIME_MS)
             };
             if same {
                 self.store.forget_request(&id);
@@ -1242,6 +1303,43 @@ impl Broker {
             }))
     }
 
+    /// Puts requests into the log that only the broker has on record, if the log takes them now:
+    /// whoever made them was stopped, or the log could not be written then. Not those the broker made
+    /// itself because a part of the log was lost. Returns whether it asked for any.
+    fn log_noted(&self, ledger: &dyn Ledger, log: &[LogEntry]) -> bool {
+        let mut known: Option<BTreeSet<String>> = None;
+        let mut noted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in self.store.issued(ledger.id()) {
+            let Ok(Some(grant)) = self.store.grant(&id) else {
+                continue;
+            };
+            let who = match &grant.revocation {
+                Some(revocation) if !settled(revocation) => revocation.asked_by.as_deref(),
+                _ => None,
+            };
+            let Some(who) = who.filter(|who| [OPERATOR, WITHDRAWN, REPLACED].contains(who)) else {
+                continue;
+            };
+            let known = known.get_or_insert_with(|| {
+                let requested = receipt::revocations(log).into_iter();
+                requested.map(|revoked| revoked.credential).collect()
+            });
+            if !known.contains(&grant.node) && shows_issue(log, &grant.node) {
+                noted.entry(who.to_owned()).or_default().push(grant.node);
+            }
+        }
+        let mut asked = false;
+        for (who, nodes) in noted {
+            // If the log cannot take them, the broker's record still has the requests. Whatever holds
+            // it up would hold up the next one, too.
+            if ledger.revoke_credentials(&nodes, &who).is_err() {
+                break;
+            }
+            asked = true;
+        }
+        asked
+    }
+
     /// Runs what is due, or everything still open if `now`.
     fn cascade_locked(
         &self,
@@ -1257,7 +1355,18 @@ impl Broker {
             damaged: self.store.damaged(session),
             ..CascadeReport::default()
         };
-        let (queued, queue_read) = match ledger.queued_revocations() {
+        let read = || {
+            let queue = ledger.queued_revocations();
+            let length = store::log_length(&self.env.store(), session);
+            (queue, length, ledger.entries())
+        };
+        let (mut queue, mut checked, mut log) = read();
+        if let Ok(entries) = &log
+            && self.log_noted(ledger, entries)
+        {
+            (queue, checked, log) = read();
+        }
+        let (queued, queue_read) = match queue {
             Ok(queued) => (queued, true),
             Err(error) => {
                 report.errors.push(error);
@@ -1266,8 +1375,7 @@ impl Broker {
         };
         // The log decides what is owed. The queue only says that something is: a hook killed
         // between writing the two leaves its request in the log alone.
-        let checked = store::log_length(&self.env.store(), session);
-        let (requests, log_read) = match ledger.entries() {
+        let (requests, log_read) = match log {
             Ok(entries) => (receipt::revocations(&entries), true),
             Err(error) => {
                 report.errors.push(error);
@@ -2076,6 +2184,12 @@ fn unasked_and_live(grant: &Grant) -> bool {
     grant.revocation.is_none() && grant.failed.is_none() && grant.expires_ms > now_ms()
 }
 
+/// [`unasked_and_live`], or expired less than a day ago: its server may not heed that, and a probe can
+/// still tell.
+fn unasked_and_kept(grant: &Grant) -> bool {
+    grant.revocation.is_none() && grant.failed.is_none() && still_to_deal_with(grant)
+}
+
 /// What the guard keeps about a session, to tell whether its log was lost or cut back.
 #[derive(Default)]
 struct Records {
@@ -2170,7 +2284,7 @@ fn ask_for_lost(env: &Env, store: &Store, session: &str) {
         .into_iter()
         .filter_map(|grant| grant.ok().flatten())
         .collect();
-    let log = if grants.iter().any(unasked_and_live) {
+    let log = if grants.iter().any(unasked_and_kept) {
         store::read_log(&guard, session)
     } else {
         Ok(Vec::new())
@@ -2193,10 +2307,12 @@ fn ask_for_lost(env: &Env, store: &Store, session: &str) {
             .parent
             .as_deref()
             .is_some_and(|parent| asked.contains(parent));
-        if !unasked_and_live(grant) || !(derived || kept.lost_request(grant)) {
+        if !unasked_and_kept(grant) || !(derived || kept.lost_request(grant)) {
             continue;
         }
         asked.insert(&grant.id);
+        // First, as in [`Broker::note_request`].
+        let _ = store.set_pending(session, Some(0));
         // If it cannot be written, the next call tries again.
         whole &= store
             .note_request(&grant.id, FENCED, order)

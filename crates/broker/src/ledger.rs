@@ -269,6 +269,7 @@ impl Ledger for GuardSession<'_> {
         credentials: &[String],
         backend: &str,
     ) -> Result<Vec<String>, String> {
+        self.free()?;
         ops::revoke_credentials(self.env, &self.session, credentials, backend)
     }
 

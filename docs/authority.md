@@ -185,7 +185,9 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    probe shows the credential dead it stays open like any other: later hook calls and `broker verify`
    go on with it, and `broker revoke` works on it. Unless recording failed halfway, the log never
    named the credential, so neither the log nor a receipt says what became of it. The broker's own
-   record does, and `status` shows it.
+   record does, and `status` shows it. If the disk is too full to update that record, the broker
+   revokes the credential, and removes the record if a probe sees it dead and the log does not name
+   it.
 
 Because each grant is its own node, fencing a holder revokes that holder's grants and what was
 derived from them, not every grant minted under the same configuration.
@@ -228,11 +230,11 @@ outside the session's lock, within the configured budget:
    The **zombie window** is the time from the first request to the probe that saw the credential
    dead. If the log did not take that request, or took one only later, the time comes from the
    broker's own record, and the receipt says so. So it is if `broker revoke` was stopped while it
-   waited, and somebody asked again. If the machine's clock was set back in between, or that time
-   cannot be right, the notice and the receipt say that the window cannot be measured. A smaller
-   correction, by less than the time that passed, only makes the window look shorter, and nothing
-   shows it. As soon as one probe sees the credential live, the notice and `status` say it is still
-   working. After twelve such probes they add the advice to rotate whatever minted it.
+   waited. If the machine's clock was set back in between, or that time cannot be right, the notice
+   and the receipt say that the window cannot be measured. A smaller correction, by less than the
+   time that passed, only makes the window look shorter, and nothing shows it. As soon as one probe
+   sees the credential live, the notice and `status` say it is still working. After twelve such
+   probes they add the advice to rotate whatever minted it.
 
 Every revocation ends in one of these ways, and only the first is proof:
 
@@ -242,10 +244,11 @@ Every revocation ends in one of these ways, and only the first is proof:
 | Expired | Its expiry passed, and no probe saw it dead. The log records `revocation_closed`, not a probe |
 | Cannot be revoked | The backend has no way to revoke it: rotate it |
 
-An expired credential is still probed for a day, and once more before the broker gives up its secret,
-however late that is. If that last probe cannot run, because the backend, its key or the secret is
-gone, the revocation ends as expired, and the log says why. If a probe sees one working *after* its
-expiry, the revocation stays open, the broker keeps probing, and the notice says so.
+If the revocation of a credential was requested, it is still probed for a day after it expires, and
+once more before the broker gives up its secret, however late that is. If that last probe cannot run,
+because the backend, its key or the secret is gone, the revocation ends as expired, and the log says
+why. If a probe sees one working *after* its expiry, the revocation stays open, the broker keeps
+probing, and the notice says so.
 
 ### Who finishes what is left open
 
@@ -268,8 +271,10 @@ later call finds it even if the launcher is killed.
 
 A fence asks for every high-sensitivity credential of the agent that the session's log names. If the
 log is lost, the session's next hook call while it is exposed, or `broker verify`, asks for what the
-broker issued to the session as well. If the broker's list of that (`broker/issued/`) was cut short
-too, nobody asks, but `broker verify` names each credential that is missing there and exits 1.
+broker issued to the session as well, up to a day after its expiry, which a server may not heed. If
+the broker's list of that (`broker/issued/`) was cut short too, nobody asks, but `broker verify` names
+each credential that is missing there and exits 1. A credential that expired without anybody asking
+for its revocation counts as dead: nothing probes it, and `broker verify` does not name it.
 
 If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
 What was requested before that is still revoked and probed. `broker revoke` still works too, also on
@@ -279,10 +284,10 @@ in that record, which `broker status` shows, and `broker verify` goes by that. I
 another reason, such as a damaged file, the credential is revoked all the same. The command then says
 so and exits 1.
 
-If `broker revoke` is stopped before the log has its request, a later hook or `broker verify` carries
-the request out. The log is not told of it then, and no receipt is written, though the log is whole.
-The outcome is in the broker's own record. If somebody asks again before that, the log gets the
-request, and there is a receipt.
+If `broker revoke` is stopped before the log has its request, a later hook or `broker verify` puts
+the request into the log and carries it out. The receipt counts from the first request, by the
+broker's own record. If the log cannot take the request then either, the outcome is in the broker's
+record alone, and there is no receipt.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
