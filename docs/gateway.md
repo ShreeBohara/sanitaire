@@ -1,6 +1,6 @@
 ---
 title: sanitaire gateway
-description: An MCP gateway and AuthZEN decision point. Callers prove a SPIFFE identity, every call is a gate decision in one contact graph shared by all agents, each caller gets its own credentials from the broker, revoked with proof when it is fenced, and server handles are bound to the caller they were issued to.
+description: An MCP gateway and AuthZEN decision point. Callers prove a SPIFFE identity, every call is a gate decision in one contact graph shared by all agents, each caller gets its own credentials from the broker, revoked and probed when it is fenced, and server handles are bound to the caller they were issued to.
 ---
 
 The guard and the MCP launcher protect one Claude Code session on one machine. The gateway
@@ -17,8 +17,9 @@ protects agents wherever they run, in any framework, by sitting where their tool
   server's answer exposes the agent that reads it, and that agent loses high-sensitivity tools,
   which disappear from its tool list and come back as tool errors when called.
 - **Each caller can get its own credentials** from the broker, presented upstream on its requests
-  only, and revoked with proof once it is fenced. Callers can also trade delegation tokens for
-  credentials (RFC 8693 token exchange).
+  only. Once it is fenced, the broker revokes the high-sensitivity ones and probes each to see
+  whether it is dead. Callers can also trade delegation tokens for credentials (RFC 8693 token
+  exchange).
 - **Other gateways can ask the same questions** through the OpenID AuthZEN Authorization API.
 
 See [ADR-0018](/docs/adr/0018-gate-mcp-over-http-for-spiffe-callers-in-one-contact-graph) and
