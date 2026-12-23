@@ -47,10 +47,10 @@ Some destructive commands, such as deleting a database, need your approval in ev
 
 ![sanitaire tui with example data: a session exposed by an issue it read, with a push and a publish waiting for approval](docs/assets/tui.svg)
 
-The guard alone withholds. To revoke and prove, you also set up the [broker](docs/authority.md), which
-gives sessions short-lived credentials from your OpenBao server or GitHub App. It can revoke only what
-it issued; the rest is listed for you to rotate. The GitHub part has been tested only against a fake
-GitHub.
+On its own, the guard only withholds. To revoke and prove, set up the [broker](docs/authority.md) too.
+It gives sessions short-lived credentials from your OpenBao server or GitHub App, and can revoke only
+those. If a session had read other credentials, the guard lists them for you to rotate. The GitHub part
+has been tested only against a fake GitHub.
 
 ## What it doesn't do
 
