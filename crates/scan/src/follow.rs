@@ -153,18 +153,19 @@ pub enum Language {
     Shell(Option<Dialect>),
     /// A program in another language, searched for the commands and libraries that start agents.
     Code,
-    /// The input of `actions/github-script`, which is mostly text for comments. An agent's name in
-    /// it counts if it also starts programs, or hands text to later steps.
+    /// The input of `actions/github-script` in a step without an `id`, so that no later step can use
+    /// its result. It is mostly text for comments: an agent's name in it counts if it also starts
+    /// programs or stores something.
     GitHubScript,
 }
 
-/// What a program in JavaScript starts others with, or hands text to later steps with.
+/// What a program in JavaScript starts others with, or stores text with.
 #[allow(clippy::expect_used)]
 static STARTS_PROGRAMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)\b(?:exec|spawn|fork|write|appendFile)\w*\s*[(\[]|\$`|\bimport\s*\(",
-        r"|\brequire\([^)]*(?:child_process|execa|shelljs|zx|sdk)|setOutput|exportVariable",
-        r#"|\breturn\s*['"`(]"#,
+        r"(?i)(?:exec|spawn|fork|\bwrite|append)\w*\s*[(\[]|\bexec\s*\.|\$`|\bimport\b\s*[({\w*]",
+        r"|\brequire\([^)]*(?:child|exec|shell|zx|sdk|agent|cli|claude|codex|gemini|copilot)",
+        r"|exportVariable",
     ))
     .expect("valid pattern")
 });
@@ -924,15 +925,15 @@ impl<'a> Tracer<'a> {
         // What these run is followed, if it is here. Code that an interpreter reads from its input
         // is part of the script.
         let interpreter = INTERPRETERS.contains(&program) || program.starts_with("python");
-        let (program, args) = match args {
-            [flag, module, args @ ..] if interpreter && flag == "-m" => (module.as_str(), args),
-            _ => (program, args),
+        let (program, args, script) = match args {
+            [flag, module, args @ ..] if interpreter && flag == "-m" => {
+                (module.as_str(), args, false)
+            }
+            [file, ..] if interpreter && file != "-" => (program, args, self.find(file).is_ok()),
+            _ => (program, args, interpreter),
         };
         let followed = SHELLS.contains(&program)
-            || (interpreter
-                && args
-                    .first()
-                    .is_none_or(|file| file == "-" || self.find(file).is_ok()))
+            || script
             || ["make", "gmake", "just", "source", "."].contains(&program)
             || agents::started_by(&words).is_some()
             || (first.contains('/') && self.find(first).is_ok());
@@ -1847,7 +1848,11 @@ fn unexplained_agents(repo: &Repo, source: &str) -> Vec<Line> {
             && let Some((body, tail)) = document(rest, &hit[1])
             && let Some(files) = only_text(line, true)
         {
-            if let Some(output) = output(files, source.len() - tail.len()) {
+            if repo.spend(tail.len()) && runs_what_it_stores(line, tail) {
+                for line in body.lines().filter(|line| names_agent(line)) {
+                    Line::add(&mut found, line, None);
+                }
+            } else if let Some(output) = output(files, source.len() - tail.len()) {
                 for line in body.lines().filter(|line| names_agent(line)) {
                     if only_text(line, false).is_none() {
                         Line::add(&mut found, line, Some(&output));
@@ -1892,6 +1897,39 @@ fn unexplained_agents(repo: &Repo, source: &str) -> Vec<Line> {
         }
     }
     found
+}
+
+/// Matches a line that keeps a here-document in a variable: `X=$(cat <<` and `read -r X <<`.
+#[allow(clippy::expect_used)]
+static STORES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"([A-Za-z_][A-Za-z0-9_]*)\+?=["']?(?:\$\(|`)[^)`]*<<"#,
+        r"|\b(?:read|mapfile|readarray)\b[^<]*?([A-Za-z_][A-Za-z0-9_]*)\s*<<",
+    ))
+    .expect("valid pattern")
+});
+
+/// Whether `line` keeps a here-document in a variable that a command in `later` may run, such as
+/// `eval "$X"`, `echo "$X" | sh` or `$X`.
+fn runs_what_it_stores(line: &str, later: &str) -> bool {
+    let Some(name) = STORES
+        .captures(line)
+        .and_then(|hit| hit.get(1).or(hit.get(2)))
+    else {
+        return false;
+    };
+    later.lines().any(|line| {
+        variables(line).any(|used| used == name.as_str())
+            && (line.trim_start().trim_start_matches('"').starts_with('$')
+                || line
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                    .any(|word| {
+                        word == "eval"
+                            || word == "source"
+                            || SHELLS.contains(&word)
+                            || TAKES_COMMAND.contains(&word)
+                    }))
+    })
 }
 
 /// The lines of a here-document up to `end`, and what comes after it.

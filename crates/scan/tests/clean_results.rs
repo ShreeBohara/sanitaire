@@ -1531,6 +1531,8 @@ fn a_secret_counts_as_left_whatever_command_puts_it_in_a_file() {
         "helm template app --set \"pass=$PASS\" \\\n  > app.yaml",
         "printf %s \"$PASS\" > /dev/shm/pass",
         "python3 -m keyring set registry \"$PASS\"",
+        "printf %s \"$PASS\" | python3 -m keyring_store",
+        "sed -i \"s/@a@/${{ format('{{\\\"a\\\":{0}}}', secrets.REGISTRY) }}/\" auth.json",
     ] {
         let report = scan_step("left-by-command", script);
         assert_eq!(
@@ -1594,6 +1596,9 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
         "tee go <<'END'\nx=$(claude -p hi)\nEND\nchmod +x go\n./go",
         "cat > list.txt <<'END'\nx=`claude -p hi`\nEND\nsh list.txt",
         "python3 <<'END'\nimport os\nos.system('claude -p hi')\nEND",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\neval \"$X\"",
+        "X=\"$(cat <<'END'\ny=$(claude -p hi)\nEND\n)\"\necho \"$X\" | bash",
+        "read -r -d '' X <<'END'\nclaude -p hi\nEND\nssh build@example.com \"$X\"",
         // Without quotes the shell itself runs it.
         "cat > reply.md <<END\nRun `claude -p fix`.\nEND",
     ]
@@ -1635,13 +1640,23 @@ fn a_github_script_that_only_writes_about_an_agent_does_not_run_it() {
         "const { $ } = await import('zx')\nawait $`claude -p hi`",
         "const sdk = require('@anthropic-ai/claude-agent-sdk')\nsdk.query({ prompt: 'hi' })",
         "require('fs').writeFileSync('go.sh', 'claude -p hi')",
-        "core.setOutput('command', 'claude -p hi')",
-        "return 'claude -p hi'",
+        "const out = await exec.getExecOutput('claude', ['-p', 'hi'])",
+        "const { query } = require('@anthropic-ai/claude-code')\nquery({ prompt: 'hi' })",
+        "core.exportVariable('COMMAND', 'claude -p hi')",
     ]
     .iter()
     .enumerate()
     {
         let report = with_workflow(&format!("js-run-{index}"), &issue_steps(&[&step(code)]));
+        assert!(rules(&report).contains(&"SAN101"), "{code}");
+    }
+    // A later step can use the result of a step with an `id`.
+    for code in [
+        "core.setOutput('command', 'claude -p hi')",
+        "const command = 'claude -p hi'\nreturn command",
+    ] {
+        let make = format!("id: make\n{}", step(code));
+        let report = with_workflow("js-result", &issue_steps(&[&make]));
         assert!(rules(&report).contains(&"SAN101"), "{code}");
     }
 }

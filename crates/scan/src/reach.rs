@@ -56,7 +56,7 @@ static DENIED: LazyLock<Regex> = LazyLock::new(|| {
 #[allow(clippy::expect_used)]
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)\$\{\{(?:[^}]|\}[^}])*?(?:\bsecrets\b|\bgithub\.token\b",
+        r"(?i)\$\{\{(?:'[^']*'|[^}']|\}[^}'])*?(?:\bsecrets\b|\bgithub\.token\b",
         r"|\bsteps\.[\w-]+\.outputs\.[\w-]*(?:token|password|secret|credential|key))",
     ))
     .expect("valid pattern")
