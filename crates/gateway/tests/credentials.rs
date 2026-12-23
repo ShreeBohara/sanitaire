@@ -229,6 +229,50 @@ async fn each_caller_gets_its_own_credential_and_loses_it_when_exposed() {
     assert_eq!(revoked_nodes.len(), 1, "{revoked_nodes:?}");
 }
 
+/// The gate then refuses the credential, and one try to revoke it is not enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_refused_after_it_was_minted_is_revoked_until_a_probe_shows_it_dead() {
+    let (gateway, bao) = start(&[]).await;
+    let (minting, is_minting) = tokio::sync::oneshot::channel();
+    let (exposed, is_exposed) = std::sync::mpsc::channel();
+    *bao.at_mint.lock().unwrap() = Some(Box::new(move || {
+        minting.send(()).unwrap();
+        is_exposed.recv().unwrap();
+    }));
+    bao.state.lock().unwrap().fail_revokes = 1;
+    let (refused, ()) = tokio::join!(
+        gateway.tool("vault", MAILER, "read_note", json!({})),
+        async {
+            is_minting.await.unwrap();
+            gateway.tool("web", MAILER, "fetch_page", json!({})).await;
+            exposed.send(()).unwrap();
+        }
+    );
+    assert!(refused.is_tool_error(), "{:?}", refused.body);
+    let text = refused.tool_text();
+    assert!(text.contains("not proven revoked yet"), "{text}");
+    assert_eq!(bao.live_tokens(), 1);
+
+    // The gateway looks every 15 s for what is due.
+    for _ in 0..200 {
+        if bao.live_tokens() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(bao.live_tokens(), 0, "the gateway tried again");
+    let mut status = String::new();
+    for _ in 0..50 {
+        let answer = gateway.get("/sanitaire/v1/status", Some(OPERATOR)).await;
+        status = answer.body["credentials"][0]["status"].to_string();
+        if status.contains("verified") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(status.contains("revoked (verified)"), "{status}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn callers_exposed_at_once_get_a_receipt_each_naming_themselves() {
     let (gateway, bao) = start(&[]).await;

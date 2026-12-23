@@ -487,24 +487,41 @@ pub struct BaoState {
     pub intercepted: Option<(u16, Value)>,
     /// Answer every lookup by accessor with this.
     pub probe_answer: Option<(u16, Value)>,
+    /// Answer this many revocations with `503`.
+    pub fail_revokes: usize,
 }
 
 pub struct MockBao {
     pub server: Server,
     pub state: Arc<Mutex<BaoState>>,
+    /// What happens while OpenBao mints the next token.
+    pub at_mint: Arc<Mutex<Option<Once>>>,
 }
 
 impl MockBao {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(BaoState::default()));
         let shared = state.clone();
+        let at_mint: Arc<Mutex<Option<Once>>> = Arc::default();
+        let minting = at_mint.clone();
         let handler: Arc<Handler> = Arc::new(move |request: &Request| {
+            if request.path.contains("/token/create/") {
+                let happens = minting.lock().unwrap().take();
+                if let Some(happens) = happens {
+                    happens();
+                }
+            }
             let mut state = shared.lock().unwrap();
+            if request.path.ends_with("/revoke-accessor") && state.fail_revokes > 0 {
+                state.fail_revokes -= 1;
+                return (503, json!({ "errors": ["unavailable"] }));
+            }
             bao(&mut state, request)
         });
         Self {
             server: Server::start(handler),
             state,
+            at_mint,
         }
     }
 
