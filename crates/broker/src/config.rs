@@ -156,6 +156,29 @@ pub struct RevocationConfig {
     pub budget: Option<String>,
 }
 
+/// What is wrong with `text` and in which line, without quoting it: somebody may have pasted a token
+/// there, and hooks show this to the agent.
+fn wrong(text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    // Messages quote a value or a key. What was expected instead comes from here, as does the name of
+    // a missing field.
+    let (found, expected) = match message.rfind(", expected") {
+        _ if message.starts_with("missing field") => ("", message),
+        Some(at) => message.split_at(at),
+        None => (message, ""),
+    };
+    let quote = |c| matches!(c, '"' | '`');
+    let found = match found.find(quote).zip(found.rfind(quote)) {
+        Some((first, last)) => format!("{}(not shown){}", &found[..first], &found[last + 1..]),
+        None => found.to_owned(),
+    };
+    let message = format!("{found}{expected}");
+    match error.span().and_then(|span| text.get(..span.start)) {
+        Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+        None => message,
+    }
+}
+
 impl Config {
     /// Reads the configuration from the state directory, or `None` if there is none.
     ///
@@ -168,8 +191,8 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        let mut config: Self =
-            toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut config: Self = toml::from_str(&text)
+            .map_err(|error| format!("{}: {}", path.display(), wrong(&text, &error)))?;
         config.expand(home);
         config
             .validate()
@@ -182,7 +205,7 @@ impl Config {
     /// # Errors
     /// Fails if it does not parse or validate.
     pub fn parse(text: &str, home: Option<&str>) -> Result<Self, String> {
-        let mut config: Self = toml::from_str(text).map_err(|error| error.to_string())?;
+        let mut config: Self = toml::from_str(text).map_err(|error| wrong(text, &error))?;
         config.expand(home);
         config.validate()?;
         Ok(config)
@@ -413,6 +436,28 @@ backend = "bao"
 policies = ["reports-read"]
 ttl = "15m"
 "#;
+
+    #[test]
+    fn an_error_does_not_show_what_was_pasted_into_a_line() {
+        const TOKEN: &str = "ghs_FAKE0000000000pasted";
+        for line in [
+            format!("token_file = \"{TOKEN}"),
+            format!("token_file = {TOKEN}"),
+            TOKEN.to_owned(),
+            format!("token = \"{TOKEN}\""),
+            format!("installation_id = \"{TOKEN}\""),
+            format!("installation_id = \"\\\"{TOKEN}\\\"\""),
+            format!("kind = \"{TOKEN}\""),
+            format!("kind = \"{TOKEN}, expected `x`\""),
+            format!("{TOKEN} = 1"),
+            format!("{TOKEN} = 1\n{TOKEN} = 2"),
+        ] {
+            let text = format!("[backends.github]\n{line}\n");
+            let error = Config::parse(&text, None).unwrap_err();
+            assert!(!error.contains("pasted"), "{line}: {error}");
+            assert!(error.starts_with("line "), "{line}: {error}");
+        }
+    }
 
     #[test]
     fn a_narrow_configuration_parses_and_expands_home() {
