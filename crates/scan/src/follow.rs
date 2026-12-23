@@ -530,6 +530,9 @@ const INERT: &[&str] = &[
     "realpath",
     "sha256sum",
     "shasum",
+    "fi",
+    "done",
+    "esac",
 ];
 
 /// Task runners whose files are not read.
@@ -885,12 +888,13 @@ impl<'a> Tracer<'a> {
             .filter(|(_, values)| values.iter().any(|value| reach::is_secret(value)))
             .map(|(name, _)| name.as_str())
             .collect::<BTreeSet<_>>();
+        let secrets = !holders.is_empty() || source.contains("${{");
         let mut flows = false;
         for command in &script.commands {
             if self.repo.is_spent() {
                 break;
             }
-            if !holders.is_empty() || source.contains("${{") {
+            if secrets {
                 flows = self.secret_flows(command, &holders, flows);
             }
             self.command(command, &context);
@@ -1929,12 +1933,8 @@ fn runs_what_it_stores(line: &str, later: &str) -> bool {
         if !variables(line).any(|used| used == name.as_str()) {
             continue;
         }
-        let first = line.split_whitespace().next().unwrap_or_default();
-        let copies = ["export", "declare", "local", "readonly", "typeset"].contains(&first);
         match only_text(line, false) {
-            Some(written) if !copies && !first.trim_start_matches('"').starts_with('$') => {
-                files.extend(written);
-            }
+            Some(written) if !runs_or_copies(line, name.as_str()) => files.extend(written),
             _ => return true,
         }
     }
@@ -1942,6 +1942,40 @@ fn runs_what_it_stores(line: &str, later: &str) -> bool {
     files.sort_unstable();
     files.dedup();
     files.len() > 8 || (!files.is_empty() && may_run(&files, &joined))
+}
+
+/// Shell commands that give a variable a value.
+const SETS_VARIABLE: &[&str] = &[
+    "export",
+    "declare",
+    "local",
+    "readonly",
+    "typeset",
+    "read",
+    "mapfile",
+    "readarray",
+];
+
+/// Whether `line` runs the value of a variable as a command, or gives another variable the value of
+/// the one called `name`.
+fn runs_or_copies(line: &str, name: &str) -> bool {
+    let script = shell::read(line, &mut Vars::new());
+    let copies = |value: &String| variables(value).any(|used| used == name);
+    script.assigned.iter().any(copies)
+        || script.commands.iter().any(|command| {
+            let mut words = command.words.clone();
+            for _ in 0..8 {
+                match unwrap(&words) {
+                    Some(inner) => words = inner,
+                    None => break,
+                }
+            }
+            words.first().is_some_and(|first| {
+                first.starts_with('$')
+                    || SETS_VARIABLE.contains(&first.as_str())
+                    || (first == "printf" && words.iter().any(|word| word.starts_with("-v")))
+            })
+        })
 }
 
 /// The lines of a here-document up to `end`, and what comes after it.

@@ -1581,6 +1581,8 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
         "TEXT=$(cat <<\\END\nMade with `claude -p`\nEND\n)\ngh pr create -t x --body \"$TEXT\"",
         "TEXT=$(cat <<'END'\nRun `claude -p fix`.\nEND\n)\ngh pr create -t x \\\n  --body \"$TEXT\"\nbash ./done.sh",
         "TEXT=$(cat <<'END'\nRun `claude -p fix`.\nEND\n)\necho \"$TEXT\" > a.md\ngh pr comment 1 -F a.md",
+        "TEXT=$(cat <<'END'\nRun `claude -p fix`.\nEND\n)\nGH_REPO=a/b gh pr comment 1 --body \"$TEXT\"",
+        "TEXT=$(cat <<'END'\nRun `claude -p fix`.\nEND\n)\nif [ -n \"$TEXT\" ]; then gh pr comment 1 --body \"$TEXT\"; fi",
         "gh pr create -t x --body \"$(cat <<'END'\nMade with `claude -p`\nEND\n)\"",
     ]
     .iter()
@@ -1605,6 +1607,10 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\necho \"$X\" > go.sh\nbash go.sh",
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nY=$X\nbash -c \"$Y\"",
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nexport Y=\"$X\"\nbash -c \"$Y\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\n[ -n \"$X\" ] && export Y=\"$X\"\nbash -c \"$Y\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\necho ok; Y=$X\nbash -c \"$Y\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nprintf -v Y %s \"$X\"\nbash -c \"$Y\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\necho ok && $X",
         // Without quotes the shell itself runs it.
         "cat > reply.md <<END\nRun `claude -p fix`.\nEND",
     ]
