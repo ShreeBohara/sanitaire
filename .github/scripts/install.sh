@@ -61,6 +61,10 @@ main() {
         "cargo install --locked --git https://github.com/ShreeBohara/sanitaire --tag v$version sanitaire-cli" ;;
     esac
 
+    # The whole path, as the PATH has it, even if --to is relative or ends in a slash. If the folder
+    # exists, the checks below need it as well: they have to look where the program will go.
+    if found=$(CDPATH='' cd -- "$folder/" 2>/dev/null && pwd); then folder=$found; fi
+
     # `mv` would put the program into it, and report success.
     if [ -d "$folder/$program" ]; then stop "$folder/$program is a folder. Nothing was installed."; fi
 
@@ -102,8 +106,7 @@ main() {
     # complete one. Windows cannot do that in one step while the program is in use.
     tar -xzf "$temporary/$archive" -C "$temporary" "$program"
     mkdir -p -- "$folder"
-    # The whole path, as the PATH has it, even if --to was relative or ended in a slash.
-    folder=$(CDPATH='' cd -- "$folder" && pwd)
+    folder=$(CDPATH='' cd -- "$folder/" && pwd)
     new=$(mktemp -d "$folder/.sanitaire-XXXXXX")
     trap 'rm -rf "$temporary" "$new"' EXIT
     cp "$temporary/$program" "$new/$program"

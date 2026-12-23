@@ -55,7 +55,16 @@ def checked(tag: str | None = "v0.1.0", version: str = "0.1.0", **changes: dict)
         changes = {"runs": {"workflow_runs": []}, **changes}
     for name, answer in changes.items():
         answers[list(answers)[paths[name]]] = answer
-    return problems(version, COMMIT, tag, ask=answers.__getitem__)
+
+    def ask(path: str) -> dict:
+        """Lists CI's runs as GitHub does: only those of the event it is asked for, 30 at most."""
+        path, _, event = path.partition("&event=")
+        if "ci.yml" not in path:
+            return answers[path]
+        runs = [run for run in answers[path]["workflow_runs"] if event in ("", run["event"])]
+        return {"workflow_runs": runs[:30]}
+
+    return problems(version, COMMIT, tag, ask)
 
 
 class Check(unittest.TestCase):
@@ -92,8 +101,10 @@ class Check(unittest.TestCase):
         passed_later = [run(1, "failure"), run(2, "success", "workflow_dispatch")]
         self.assertEqual(checked(ci={"workflow_runs": passed_later}), [])
         # A pull request's run tests less, even if its branch is called main, as in some forks.
-        only_there = [run(1, "success", "pull_request")]
-        self.assert_refused(checked(ci={"workflow_runs": only_there}), "it never ran")
+        theirs = [run(number, "success", "pull_request") for number in range(40, 1, -1)]
+        self.assert_refused(checked(ci={"workflow_runs": theirs}), "it never ran")
+        # However many there are, they don't hide our own.
+        self.assertEqual(checked(ci={"workflow_runs": [*theirs, run(1, "success")]}), [])
 
     def test_a_number_is_used_once(self) -> None:
         used = "0.1.0 was used already: https://github.com/run/1. Take a new number"
@@ -238,7 +249,7 @@ class Files(unittest.TestCase):
         package(self.dist, self.version)
         # `cd bin` would go here, for people who use CDPATH.
         (self.folder / "elsewhere/bin").mkdir(parents=True)
-        for to in ("bin", "./bin", f"{self.folder}/bin/", "-x"):
+        for to in ("bin", "./bin", f"{self.folder}/bin/", "-x", "-"):
             with self.subTest(to):
                 folder = self.folder / to
                 elsewhere = str(self.folder / "elsewhere")
@@ -246,6 +257,32 @@ class Files(unittest.TestCase):
                 self.assertEqual(code, 0, said)
                 self.assertIn(f"as {folder}/sanitaire.", said)
                 self.assertNotIn("PATH", said)
+
+    def test_checks_the_folder_that_it_installs_into(self) -> None:
+        # Behind a link, `..` can lead the system to `real` and the shell to `work`.
+        (self.folder / "real/inner").mkdir(parents=True)
+        (self.folder / "work").mkdir()
+        (self.folder / "work/link").symlink_to(self.folder / "real/inner")
+        odd = "work/link/../bin"
+        program = self.folder / "work/bin/sanitaire"
+        for both_exist in (False, True):
+            with self.subTest(both_exist=both_exist):
+                if both_exist:
+                    (self.folder / "real/bin").mkdir()
+                self.release("0.2.0")
+                self.assertEqual(self.install(to="work/bin")[0], 0)
+                self.release("0.1.0")
+                code, said = self.install(to=odd)
+                self.assertEqual(code, 1, said)
+                self.assertIn("0.2.0 is installed, and 0.1.0 is older", said)
+                self.assertIn('"sanitaire 0.2.0"', program.read_text())
+                program.unlink()
+                program.mkdir()
+                code, said = self.install(to=odd)
+                self.assertEqual(code, 1, said)
+                self.assertIn("work/bin/sanitaire is a folder", said)
+                self.assertEqual(list(program.iterdir()), [])
+                program.rmdir()
 
     def test_refuses_a_changed_archive_and_keeps_the_old_program(self) -> None:
         package(self.dist, self.version)

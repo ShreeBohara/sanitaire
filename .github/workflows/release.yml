@@ -12,6 +12,7 @@ on:
   pull_request:
     paths:
       - ".github/scripts/install.sh"
+      - ".github/scripts/notices.py"
       - ".github/scripts/release.py"
       - ".github/workflows/release.yml"
       - "Cargo.toml" # which holds the version
@@ -72,9 +73,11 @@ jobs:
         id: pack
         run: |
           archive="sanitaire-${GITHUB_JOB}.tar.gz"
+          folder="target/${GITHUB_JOB}/release"
           program=sanitaire
           if [ "${RUNNER_OS}" = Windows ]; then program=sanitaire.exe; fi
-          tar -czf "${archive}" LICENSE -C "target/${GITHUB_JOB}/release" "${program}"
+          python3 .github/scripts/notices.py "${GITHUB_JOB}" "${folder}"
+          tar -czf "${archive}" LICENSE -C "${folder}" NOTICES.txt RUST-NOTICES.html "${program}"
           tar -tzvf "${archive}"
           sum="$(sha256sum "${archive}")"
           echo "sha256=${sum%% *}" >> "${GITHUB_OUTPUT}"

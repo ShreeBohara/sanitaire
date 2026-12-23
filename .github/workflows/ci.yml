@@ -1,14 +1,22 @@
 # Continuous integration for the Sanitaire monorepo.
 #
 # What runs where: Rust, Python and TypeScript are tested on Linux, macOS and Windows, everything
-# else on Linux. GitHub is short of the newer Macs: a job can wait an hour for one, or never get it.
-# So for a pull request this asks for none of them. It tests Rust on an Intel Mac, which comes much
-# faster, and leaves out Python and TypeScript on a Mac, because only the Rust code differs by
-# system. On `main` and in runs started by hand, all three run on a newer Mac, as most people have.
-# `CI OK` fails if one of these jobs is missing.
+# else on Linux. GitHub is short of Macs with Apple silicon: a job can wait an hour for one, or
+# never get it.
 #
-# GitHub will end this Intel Mac on 29 November 2027:
-# https://github.com/actions/runner-images/issues/15456. Its successor is `macos-26-intel`.
+# - `main` tests all three on Apple silicon, because that is what we ship. So does a run started by
+#   hand.
+# - A pull request tests Rust on an Intel Mac, which usually comes within minutes. It leaves out
+#   Python and TypeScript on a Mac, because only the Rust code differs by system.
+# - Dependabot's pull requests use no Mac, because several come at once. `main` tests them after the
+#   merge. If somebody else pushes to one, it is tested like any other.
+#
+# `CI OK` knows these rules, and fails if a Mac is missing.
+#
+# GitHub has two Intel Macs, both free for public repositories, and one comes as fast as the other.
+# This is the newer one, because it lasts longer: GitHub expects to keep `macos-26-intel` until
+# November 2028 (https://github.com/actions/runner-images/issues/13739#issuecomment-3971668146), and
+# ends `macos-15-intel` a year earlier (https://github.com/actions/runner-images/issues/15456).
 #
 # Hardening: every action is pinned to a full commit SHA (Dependabot bumps the SHA and the
 # trailing version comment together), the default token is read-only (`permissions: {}` here,
@@ -49,7 +57,11 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
-          - ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+        exclude: # no Mac for Dependabot, as explained at the top
+          - os: >-
+              ${{ github.event.pull_request.user.login == 'dependabot[bot]'
+              && github.actor == 'dependabot[bot]' && 'macos-26-intel' || 'none' }}
     defaults:
       run:
         shell: bash
@@ -76,6 +88,10 @@ jobs:
       - name: The fuzz targets compile
         if: runner.os == 'Linux'
         run: cargo check --manifest-path fuzz/Cargo.toml --target-dir target
+      # The archives of a release contain these texts, so a library without one would stop it.
+      - name: Every library comes with its license
+        if: runner.os == 'Linux'
+        run: python3 .github/scripts/notices.py check
 
   python:
     name: Python (${{ matrix.os }})
