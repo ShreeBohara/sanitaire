@@ -32,6 +32,10 @@ pub struct Record {
     pub initializations: usize,
     /// Tool names called, in order.
     pub calls: Vec<String>,
+    /// Which server got which answer to a question of its own.
+    pub answers: Vec<(usize, Value)>,
+    /// Which server was told that which request is cancelled.
+    pub cancelled: Vec<(usize, Value)>,
 }
 
 fn value_of(env: &[(String, String)], name: &str) -> String {
@@ -52,6 +56,8 @@ fn fake_server(
         let _ = writeln!(stdout, "{message}");
         let _ = stdout.flush();
     };
+    // Like the SDKs, each server numbers its questions from 0.
+    let mut asked: Vec<Value> = Vec::new();
     for line in BufReader::new(stdin).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -59,6 +65,22 @@ fn fake_server(
         };
         let id = message["id"].clone();
         match message["method"].as_str() {
+            None => {
+                record
+                    .lock()
+                    .unwrap()
+                    .answers
+                    .push((generation, message["result"].clone()));
+                let call = id.as_u64().and_then(|id| asked.get(id as usize));
+                if let Some(call) = call {
+                    send(json!({ "jsonrpc": "2.0", "id": call, "result": { "content": [] } }));
+                }
+            }
+            Some("notifications/cancelled") => record
+                .lock()
+                .unwrap()
+                .cancelled
+                .push((generation, message["params"]["requestId"].clone())),
             Some("initialize") => {
                 record.lock().unwrap().initializations += 1;
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
@@ -78,6 +100,24 @@ fn fake_server(
                 record.lock().unwrap().calls.push(name.clone());
                 match name.as_str() {
                     "hang" => {}
+                    // Asks questions no client can answer, and takes them back as badly.
+                    "malformed" => {
+                        for id in [Value::Null, json!([1]), json!({})] {
+                            send(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+                        }
+                        for params in [Value::Null, json!("x"), json!([1]), json!(7), json!({})] {
+                            send(json!({ "jsonrpc": "2.0",
+                                "method": "notifications/cancelled", "params": params }));
+                        }
+                        send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }));
+                        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
+                    }
+                    "ask" => {
+                        send(json!({ "jsonrpc": "2.0", "id": asked.len(),
+                            "method": "elicitation/create",
+                            "params": { "message": format!("question of server {generation}") } }));
+                        asked.push(id);
+                    }
                     "slow" => {
                         thread::sleep(Duration::from_millis(700));
                         send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));

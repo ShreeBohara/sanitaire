@@ -310,10 +310,12 @@ The launcher starts the real server as its child and relays MCP between them:
   again, and the server is restarted with the new credential. This happens when a call arrives with
   less than five minutes left, or a quarter of the credential's life, and no other call is running.
   In the last minute, new calls wait for the running ones, which get until just before the expiry.
-  One cut off then is told that it may or may not have completed: check before repeating it. The old
-  credential is revoked right after the restart, without a receipt. That holds up the next call for
-  at most about a second; a later hook call finishes the rest. If renewing fails, the server keeps
-  the old one until it expires; then calls are refused with the reason.
+  One cut off then is told that it may or may not have completed: check before repeating it. While
+  it waits, your answers to the server's questions and your cancellations still go to the old
+  server. The restart takes back the questions left open, so that no answer reaches a server that
+  did not ask. The old credential is revoked right after the restart, without a receipt. That holds
+  up the next call for at most about a second; a later hook call finishes the rest. If renewing
+  fails, the server keeps the old one until it expires; then calls are refused with the reason.
 - **It revokes on the way out.** When Claude Code closes the server, or the server exits, the launcher
   puts the revocations on record and then carries them out. Claude Code gives it half a second:
   `SIGINT`, `SIGTERM` 100 ms later, `SIGKILL` 400 ms after that, says

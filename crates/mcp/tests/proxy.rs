@@ -316,3 +316,112 @@ fn a_busy_relay_still_tells_the_policy_the_time() {
     );
     client.close();
 }
+
+// ----- Questions the server asks -----------------------------------------------------------------
+
+/// Calls the tool that asks the user; returns the call's id and the question's.
+fn ask(client: &mut Client, server: usize) -> (u64, serde_json::Value) {
+    let call = client.request("tools/call", json!({ "name": "ask", "arguments": {} }));
+    loop {
+        let message = client.recv();
+        if message["method"] == "elicitation/create" {
+            let text = format!("question of server {server}");
+            assert_eq!(message["params"]["message"], text);
+            return (call, message["id"].clone());
+        }
+    }
+}
+
+fn answer(client: &mut Client, question: &serde_json::Value, action: &str) {
+    client.send(&json!({ "jsonrpc": "2.0", "id": question, "result": { "action": action } }));
+}
+
+#[test]
+fn an_answer_reaches_the_server_that_asked_while_a_call_waits() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let wait = Verdict::Wait(Duration::from_secs(20));
+    let verdicts = VecDeque::from([Verdict::Forward, wait, Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let (asking, question) = ask(&mut client, 1);
+    let started = Instant::now();
+    let waiting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(200));
+    answer(&mut client, &question, "accept");
+    let seen = client.until(waiting);
+    assert!(started.elapsed() < Duration::from_secs(5), "{seen:?}");
+    let done = seen.iter().find(|message| message["id"] == json!(asking));
+    assert!(done.unwrap()["result"].is_object(), "{seen:?}");
+    assert!(text(seen.last().unwrap()).starts_with("generation=2"));
+    let accepted = json!({ "action": "accept" });
+    assert_eq!(record.lock().unwrap().answers, [(1, accepted)]);
+    client.close();
+}
+
+#[test]
+fn an_answer_meant_for_the_old_server_never_reaches_the_new_one() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let verdicts = VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let (_, old) = ask(&mut client, 1);
+    // The restart waits for the call that asks, then cuts it off, and takes its question back.
+    let restarting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    let seen = client.until(restarting);
+    let taken_back = seen
+        .iter()
+        .find(|m| m["method"] == "notifications/cancelled");
+    assert_eq!(taken_back.unwrap()["params"]["requestId"], old, "{seen:?}");
+    let (call, new) = ask(&mut client, 2);
+    answer(&mut client, &old, "accept");
+    answer(&mut client, &new, "decline");
+    client.until(call);
+    let declined = json!({ "action": "decline" });
+    assert_eq!(record.lock().unwrap().answers, [(2, declined)]);
+    client.close();
+}
+
+#[test]
+fn a_cancellation_reaches_only_the_server_that_has_the_request() {
+    let spawner = FakeSpawner::default();
+    let record = spawner.record.clone();
+    let wait = Verdict::Wait(Duration::from_secs(20));
+    let verdicts = VecDeque::from([Verdict::Forward, wait, Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let hanging = client.request("tools/call", json!({ "name": "hang", "arguments": {} }));
+    let started = Instant::now();
+    let waiting = client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(200));
+    let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": hanging } });
+    client.send(&cancel);
+    client.until(waiting);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no answer is due"
+    );
+    // The new server never had it.
+    client.send(&cancel);
+    client.call("whoami");
+    assert_eq!(record.lock().unwrap().cancelled, [(1, json!(hanging))]);
+    client.close();
+}
+
+/// A server that could make the relay panic would keep its credential: nothing would revoke it.
+#[test]
+fn malformed_questions_of_a_server_are_dropped_and_the_relay_goes_on() {
+    let policy = Scripted::new(env("ghs_one"), VecDeque::new());
+    let finished = policy.finished.clone();
+    let mut client = Client::start(policy, FakeSpawner::default());
+    client.handshake();
+    let call = client.request(
+        "tools/call",
+        json!({ "name": "malformed", "arguments": {} }),
+    );
+    assert_eq!(client.until(call).len(), 1, "only the answer to the call");
+    client.close();
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+}

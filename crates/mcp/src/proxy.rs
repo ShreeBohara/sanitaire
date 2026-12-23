@@ -11,12 +11,17 @@
 //! calls in flight, stops the old server, starts a new one, and replays the client's `initialize`
 //! and `notifications/initialized` to it, swallowing the reply, so the client keeps talking to one
 //! server; the policy hears if the new server describes itself differently. Client messages that
-//! arrive meanwhile wait and keep their order. Every [`TICK`], by the clock rather than when
+//! arrive meanwhile wait and keep their order, except what belongs to the old server: answers to
+//! its questions, and cancellations of what it was asked, go to it for as long as it runs.
+//!
+//! Servers number their questions (sampling, elicitation, roots) from 0, so after a restart the ids
+//! repeat. The client therefore sees ids of the relay's own, and an answer to a question that the
+//! current server did not ask is dropped. Every [`TICK`], by the clock rather than when
 //! traffic pauses, the policy is told, so it can act without a request: a chatty server, a client
 //! that only pings, or a long wait cannot starve it.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
@@ -43,7 +48,7 @@ pub const PLUMBING: &[&str] = &[
     "initialize",
     "notifications/initialized",
     "ping",
-    "notifications/cancelled",
+    CANCELLED,
     "notifications/roots/list_changed",
     "tools/list",
 ];
@@ -78,6 +83,9 @@ pub trait Spawner {
 
 /// What a call that a restart cut off is told. It may have had its effect already.
 const CUT_OFF: &str = "sanitaire restarted the server to change its credentials before it answered. The request may or may not have completed: check before repeating it";
+
+/// What either side sends to take back a request.
+const CANCELLED: &str = "notifications/cancelled";
 
 /// How many verdicts one message may take: a wait, a restart, and what comes of them.
 const VERDICTS: usize = 6;
@@ -137,6 +145,11 @@ struct Relay<'a> {
     server: Option<Server>,
     generation: u64,
     in_flight: HashSet<String>,
+    /// The current server's questions the client has not answered: the server's own id of each, by
+    /// the id the client knows it by.
+    questions: HashMap<String, Value>,
+    /// How many questions any server asked.
+    asked: u64,
     initialize: Option<Value>,
     initialized: bool,
     waiting: VecDeque<Event>,
@@ -214,6 +227,8 @@ pub fn relay(
         server: None,
         generation: 0,
         in_flight: HashSet::new(),
+        questions: HashMap::new(),
+        asked: 0,
         initialize: None,
         initialized: false,
         waiting: VecDeque::new(),
@@ -280,7 +295,7 @@ impl Relay<'_> {
     }
 
     /// Relays the server's answers until no call is in flight, `limit` passes, or either side is
-    /// gone, holding what the client sends meanwhile.
+    /// gone, holding what the client sends meanwhile unless it belongs to this server.
     fn settle(&mut self, limit: Duration, policy: &mut dyn Policy) -> io::Result<()> {
         let deadline = Instant::now() + limit;
         while !self.in_flight.is_empty() && !self.client_gone {
@@ -304,7 +319,12 @@ impl Relay<'_> {
                     self.waiting.push_back(Event::ClientClosed);
                     self.client_gone = true;
                 }
-                Ok(event @ Event::Client(_)) => self.waiting.push_back(event),
+                Ok(Event::Client(line)) => {
+                    let message = serde_json::from_str(&line).unwrap_or_default();
+                    if !self.reply(&message) && !self.cancel(&line, &message) {
+                        self.waiting.push_back(Event::Client(line));
+                    }
+                }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -327,6 +347,31 @@ impl Relay<'_> {
                 .and_then(|()| server.stdin.write_all(b"\n"))
                 .and_then(|()| server.stdin.flush());
         }
+    }
+
+    /// Passes on the client's answer to a question of the current server, and drops one to any other
+    /// question. Returns whether `message` is an answer.
+    fn reply(&mut self, message: &Value) -> bool {
+        if !is_response(message) {
+            return false;
+        }
+        if let Some(id) = self.questions.remove(&key(&message["id"])) {
+            let mut answer = message.clone();
+            answer["id"] = id;
+            self.write_server(&answer.to_string());
+        }
+        true
+    }
+
+    /// Passes on the client's cancellation of a request the current server has not answered. No
+    /// answer to it is due any more. Returns whether `message` is one.
+    fn cancel(&mut self, line: &str, message: &Value) -> bool {
+        let cancels = message["method"] == CANCELLED
+            && self.in_flight.remove(&key(&message["params"]["requestId"]));
+        if cancels {
+            self.write_server(line);
+        }
+        cancels
     }
 
     fn start(&mut self, spawner: &mut dyn Spawner, env: &[(String, String)]) -> io::Result<()> {
@@ -394,7 +439,7 @@ impl Relay<'_> {
         }
         match method {
             // A response to a request the server made (sampling, elicitation, roots).
-            None if is_response(&message) => {}
+            None if self.reply(&message) => return Ok(()),
             None => {
                 return self.reject(
                     -32600,
@@ -408,6 +453,11 @@ impl Relay<'_> {
                 self.initialize = Some(message.clone());
             }
             Some("notifications/initialized") => self.initialized = true,
+            Some(CANCELLED) => {
+                // One of a request that was answered, refused or cut off concerns no server.
+                self.cancel(line, &message);
+                return Ok(());
+            }
             Some(plumbing) if PLUMBING.contains(&plumbing) => {}
             Some(method) => {
                 if let Some(text) = self.judge(&message, spawner, policy)? {
@@ -479,8 +529,38 @@ impl Relay<'_> {
     }
 
     fn server_line(&mut self, line: &str) -> io::Result<()> {
-        if let Ok(message) = serde_json::from_str::<Value>(line)
-            && is_response(&message)
+        let Ok(mut message) = serde_json::from_str::<Value>(line) else {
+            return self.write_client(line);
+        };
+        if message["method"] == CANCELLED {
+            // The server takes a question back: name it as the client knows it.
+            let Some(taken_back) = message
+                .get_mut("params")
+                .and_then(|params| params.get_mut("requestId"))
+            else {
+                return Ok(());
+            };
+            let known = self.questions.iter().find(|(_, id)| *id == taken_back);
+            let Some((known, _)) = known else {
+                return Ok(());
+            };
+            *taken_back = serde_json::from_str(known)?;
+            return self.write_client(&message.to_string());
+        }
+        if message.get("method").is_some()
+            && let Some(id) = message.get("id").cloned()
+        {
+            if !(id.is_string() || id.is_number()) {
+                // MCP allows no other id, so no answer could be matched to it.
+                return Ok(());
+            }
+            self.asked += 1;
+            let known = json!(format!("sanitaire-{}", self.asked));
+            self.questions.insert(key(&known), id);
+            message["id"] = known;
+            return self.write_client(&message.to_string());
+        }
+        if is_response(&message)
             && let Some(id) = message.get("id")
         {
             let id = key(id);
@@ -519,6 +599,17 @@ impl Relay<'_> {
             });
             self.write_client(&error.to_string())?;
         }
+        // Nobody waits for the answers to its questions any more.
+        let questions: Vec<String> = self.questions.drain().map(|(known, _)| known).collect();
+        for known in questions {
+            let id: Value = serde_json::from_str(&known).unwrap_or(Value::Null);
+            let cancelled = json!({
+                "jsonrpc": "2.0",
+                "method": CANCELLED,
+                "params": { "requestId": id, "reason": "sanitaire restarted the server" },
+            });
+            self.write_client(&cancelled.to_string())?;
+        }
         self.start(spawner, env)?;
         self.restarted = Some(None);
         if let Some(mut initialize) = self.initialize.clone() {
@@ -541,7 +632,7 @@ impl Relay<'_> {
                             break;
                         }
                         // Notifications and requests the new server sends while starting.
-                        self.write_client(&line)?;
+                        self.server_line(&line)?;
                     }
                     Ok(Event::ServerClosed(generation)) if generation == self.generation => {
                         return Err(io::Error::other(
