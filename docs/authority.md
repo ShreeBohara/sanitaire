@@ -236,13 +236,21 @@ expiry, the revocation stays open, the broker keeps probing, and the notice says
 ### Who finishes what is left open
 
 Nothing runs in the background. What a call could not finish within its budget is retried by:
-- **any later hook call of any session on the machine.** A session's own work comes first. If it has
-  none, a call spends at most about a second on what other sessions left open, and says how it came
-  out. A session whose files another process is using right now is left for a later call. This is
+- **any later hook call of any session on the machine.** A session's own work comes first. While it
+  is clean, a call spends at most about a second on it: what is open then is mostly a credential the
+  launcher replaced. If it has none, a call spends as long on what other sessions left open, and says
+  how it came out. A session whose files another process is using right now is left for a later call. This is
   how a session that has ended still gets its credentials revoked;
 - **`sanitaire broker verify`,** which retries everything at once.
 
-If neither runs, nobody retries, and the credential works until it expires.
+If neither runs, nobody retries, and the credential works until it expires. A server that needs more
+than that second for each answer is only waited for by an exposed session's hooks, by the launcher as
+it leaves, and by `broker verify`.
+
+If a session's `session.json` is gone, nothing can be added to its log. Its credentials are revoked
+and probed all the same. The outcome is then in the broker's own record, which `broker status` shows,
+and `broker verify` goes by that. There is no receipt. If the file comes back, `broker verify` adds
+the outcome to the log.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
@@ -325,8 +333,10 @@ The launcher starts the real server as its child and relays MCP between them:
   In the last minute, new calls wait for the running ones, which get until just before the expiry.
   One cut off then is told that it may or may not have completed: check before repeating it. While
   it waits, your answers to the server's questions and your cancellations still go to the old
-  server. A call you cancel while it is held back is dropped: no server sees it. The restart takes
-  back the questions left open, so that no answer reaches a server that did not ask. The old
+  server. A call you cancel while it is held back is dropped: no server sees it. Every other call
+  held back gets an answer, also if the server dies meanwhile or does not start again. The old server
+  gets up to three seconds to end, and what it still answers in that time is passed on. The restart
+  takes back the questions left open, so that no answer reaches a server that did not ask. The old
   credential is revoked right after the restart, without a receipt. That holds up the next call for
   at most about a second; a later hook call finishes the rest. If the old credential's record cannot
   be read just then, the launcher tries again when it leaves. If no fresh credential is issued, the

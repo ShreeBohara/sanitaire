@@ -188,6 +188,9 @@ Never committed; ask the owner before any new download or paid API call.
   - Left as it is: a credential the broker refuses before it is on record gets one try to revoke it.
     If that fails, the error says to do it by hand, and `broker verify` does not know about it.
   - Not fixed: the gateway does not revoke a credential it replaces when it renews.
+  - Afterwards, the leftovers of its review: an operator's revocation also holds during a renewal,
+    every held-back call is answered, a clean session's hook waits a second at most for its own old
+    credential, and a revocation ends although `session.json` is gone.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.

@@ -93,6 +93,13 @@ against that rule, we found places where it does not hold:
   is exposed first. A renewal is not derived from what it replaces. The launcher revokes it as it
   replaces it. That is housekeeping, not an incident: no receipt, and no notice unless it stays open.
   A fence before the restart is done revokes both, and a call is not let through on the old one.
+- **An operator's revocation is final, also during a renewal.** The kernel requests each credential
+  once, and the log keeps that first request. So the launcher asks the log who came first. If an
+  operator revoked the credential being replaced, its replacement is revoked too, and calls are
+  refused. If a fence did, and the session was released since, the server gets fresh credentials. While
+  the log cannot be read, calls are refused.
+- **No request is left without an answer.** If the server dies or does not start again, each call in
+  flight is told that it may have completed, and each one held back that no server saw it.
 - **A restart can start different code,** as with `npx some-server@latest`. The launcher compares the
   server's name, version and capabilities with the first handshake, and says so on standard error,
   which Claude Code keeps in the server's log, if they differ.
@@ -120,6 +127,12 @@ against that rule, we found places where it does not hold:
   request may take no longer than what is left of the budget. When that second runs out, all of it
   waits, however many sessions it is for. Against a backend that never answers, 50 hook calls of two
   sessions made 5 attempts and lost 9 to 16 s in all, with a budget of 3 s (6 is the default).
+- **A clean session waits a second too.** What it has open is mostly a credential it no longer uses, and
+  a silent server would otherwise hold up its hooks for the whole budget. The call that exposes a
+  session, and every call while it is exposed, keep the whole budget. The price: a server that needs
+  longer than that second is only waited for by the launcher as it leaves, and by `broker verify`.
+- **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
+  broker's own record says what became of its credentials. If the file comes back, the log gets it.
 - **What still works goes first.** Credentials that are still valid are revoked before expired ones.
 
 ### Where credentials really derive from one another
