@@ -145,6 +145,10 @@ fn fake_server(
 struct FakeHandle(Option<JoinHandle<i32>>);
 
 impl Handle for FakeHandle {
+    fn ended(&mut self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     fn stop(&mut self, _grace: Duration) -> Option<i32> {
         self.0.take().and_then(|thread| thread.join().ok())
     }
@@ -158,6 +162,8 @@ pub struct FakeSpawner {
     pub version: Option<String>,
     /// How many servers can be started, if not any number.
     pub limit: Option<usize>,
+    /// How many servers after the first exit as soon as they start.
+    pub broken: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Spawner for FakeSpawner {
@@ -177,7 +183,19 @@ impl Spawner for FakeSpawner {
             .version
             .clone()
             .unwrap_or_else(|| generation.to_string());
+        let broken = generation > 1
+            && self
+                .broken
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
         let thread = thread::spawn(move || {
+            if broken {
+                return 1;
+            }
             fake_server(server_in, server_out, env, generation, version, record)
         });
         Ok(Started {
@@ -195,6 +213,8 @@ pub struct Scripted {
     pub verdicts: VecDeque<Verdict>,
     /// How many ticks it was told about.
     pub ticks: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of them came before the last restart was done.
+    pub ticks_by_restart: Arc<std::sync::atomic::AtomicUsize>,
     /// What it was told about each restart.
     pub restarts: Arc<Mutex<Vec<Option<String>>>>,
     /// How many times it was told that relaying ended.
@@ -207,6 +227,7 @@ impl Scripted {
             first,
             verdicts,
             ticks: Arc::default(),
+            ticks_by_restart: Arc::default(),
             restarts: Arc::default(),
             finished: Arc::default(),
         }
@@ -227,6 +248,9 @@ impl Policy for Scripted {
     }
 
     fn restarted(&mut self, changed: Option<&str>) {
+        let ticks = self.ticks.load(std::sync::atomic::Ordering::SeqCst);
+        self.ticks_by_restart
+            .store(ticks, std::sync::atomic::Ordering::SeqCst);
         self.restarts
             .lock()
             .unwrap()
@@ -339,9 +363,14 @@ impl Client {
     }
 
     /// Closes the client side and returns the relay's exit code.
-    pub fn close(mut self) -> i32 {
+    pub fn close(self) -> i32 {
+        self.leave().unwrap()
+    }
+
+    /// Closes the client side and returns how the relay ended.
+    pub fn leave(mut self) -> io::Result<i32> {
         drop(self.to_relay.take());
-        self.relay.take().unwrap().join().unwrap().unwrap()
+        self.relay.take().unwrap().join().unwrap()
     }
 }
 

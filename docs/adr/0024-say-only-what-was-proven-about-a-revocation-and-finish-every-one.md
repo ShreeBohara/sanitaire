@@ -86,7 +86,9 @@ against that rule, we found places where it does not hold:
   completed. A write must be checked before it is repeated.
 - **A restart loses what the server kept in memory.** The launcher replays the handshake and nothing
   else. `--no-renew` keeps the server running; calls are then refused, with the reason, once its
-  credential expires. A failed renewal keeps the old credential until then.
+  credential expires. If no fresh credential is issued, the server keeps the old one until then. But
+  the old server is stopped before the new one starts, as both may need the same port or file. If
+  the new one fails twice, the launcher leaves, and nothing is left to keep.
 - **The old credential stays accountable.** It is tracked until it expires, and revoked if the session
   is exposed first. A renewal is not derived from what it replaces. The launcher revokes it as it
   replaces it. That is housekeeping, not an incident: no receipt, and no notice unless it stays open.

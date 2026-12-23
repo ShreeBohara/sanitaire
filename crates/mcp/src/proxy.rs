@@ -39,6 +39,10 @@ const HANDSHAKE: Duration = Duration::from_secs(20);
 /// How long a server may take to exit once its input is closed.
 const GRACE: Duration = Duration::from_secs(3);
 
+/// How long to wait before starting a server again that did not start the first time: what it needs,
+/// such as a port, may not be free yet.
+const AGAIN: Duration = Duration::from_secs(1);
+
 /// How often the policy is told the time, however busy the relay is.
 pub const TICK: Duration = Duration::from_secs(2);
 
@@ -67,6 +71,9 @@ pub struct Started {
 
 /// Stops a server.
 pub trait Handle: Send {
+    /// Whether it has ended.
+    fn ended(&mut self) -> bool;
+
     /// Waits up to `grace` for the server to exit (its input already closed), then kills it.
     /// Returns its exit code, if it has one.
     fn stop(&mut self, grace: Duration) -> Option<i32>;
@@ -294,6 +301,11 @@ impl Relay<'_> {
         }
     }
 
+    /// `left`, or less if the policy is to hear the time before that.
+    fn until_tick(&self, left: Duration) -> Duration {
+        left.min(TICK.saturating_sub(self.last_tick.elapsed()))
+    }
+
     /// Relays the server's answers until no call is in flight, `limit` passes, or either side is
     /// gone, holding what the client sends meanwhile unless it belongs to this server.
     fn settle(&mut self, limit: Duration, policy: &mut dyn Policy) -> io::Result<()> {
@@ -304,10 +316,7 @@ impl Relay<'_> {
             if left.is_zero() {
                 break;
             }
-            match self
-                .events
-                .recv_timeout(left.min(TICK.saturating_sub(self.last_tick.elapsed())))
-            {
+            match self.events.recv_timeout(self.until_tick(left)) {
                 Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
                     self.server_line(&line)?;
                 }
@@ -460,7 +469,17 @@ impl Relay<'_> {
             }
             Some(plumbing) if PLUMBING.contains(&plumbing) => {}
             Some(method) => {
-                if let Some(text) = self.judge(&message, spawner, policy)? {
+                let judged = self.judge(&message, spawner, policy);
+                if let (Err(error), Some(id)) = (&judged, id) {
+                    // The last thing the client hears.
+                    let answer = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": format!("sanitaire: {error}") },
+                    });
+                    self.write_client(&answer.to_string())?;
+                }
+                if let Some(text) = judged? {
                     let Some(id) = id else {
                         // A notification cannot be answered; it just does not arrive.
                         return Ok(());
@@ -582,10 +601,20 @@ impl Relay<'_> {
     ) -> io::Result<()> {
         // Let the old server finish what it was asked.
         self.settle(DRAIN, policy)?;
-        if let Some(mut server) = self.server.take() {
-            drop(server.stdin);
-            server.handle.stop(Duration::ZERO);
+        if let Some(server) = self.server.as_mut() {
+            // It ends on its own if it can, and lets go of its ports and lock files.
+            server.stdin = Box::new(io::sink());
+            let deadline = Instant::now() + GRACE;
+            while Instant::now() < deadline
+                && self
+                    .server
+                    .as_mut()
+                    .is_some_and(|server| !server.handle.ended())
+            {
+                self.pause(Duration::from_millis(20), policy)?;
+            }
         }
+        self.stop_now();
         let abandoned: Vec<String> = self.in_flight.drain().collect();
         for id in abandoned {
             let id: Value = serde_json::from_str(&id).unwrap_or(Value::Null);
@@ -599,7 +628,66 @@ impl Relay<'_> {
             });
             self.write_client(&error.to_string())?;
         }
-        // Nobody waits for the answers to its questions any more.
+        if let Err(first) = self.replace(spawner, env, policy) {
+            self.stop_now();
+            self.pause(AGAIN, policy)?;
+            if self.client_gone {
+                return Err(first);
+            }
+            if let Err(error) = self.replace(spawner, env, policy) {
+                self.stop_now();
+                return Err(io::Error::other(format!(
+                    "the server was stopped to change its credentials, and did not start again, tried twice ({first}; then {error}): reconnect it (/mcp)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets time pass during a restart: the policy goes on hearing it, so that a session exposed
+    /// meanwhile loses its credentials, and what the client sends waits. Ends early if it leaves.
+    fn pause(&mut self, span: Duration, policy: &mut dyn Policy) -> io::Result<()> {
+        let deadline = Instant::now() + span;
+        while !self.client_gone {
+            self.tick(policy);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.events.recv_timeout(self.until_tick(left)) {
+                Ok(Event::ServerLine(generation, line))
+                    if generation == self.generation && self.server.is_some() =>
+                {
+                    self.server_line(&line)?;
+                }
+                Ok(event @ (Event::Client(_) | Event::ClientClosed)) => self.hold_back(event),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn hold_back(&mut self, event: Event) {
+        self.client_gone |= matches!(event, Event::ClientClosed);
+        self.waiting.push_back(event);
+    }
+
+    fn stop_now(&mut self) {
+        if let Some(mut server) = self.server.take() {
+            drop(server.stdin);
+            server.handle.stop(Duration::ZERO);
+        }
+    }
+
+    /// Starts a server in the place of one that was stopped, and replays the client's handshake.
+    fn replace(
+        &mut self,
+        spawner: &mut dyn Spawner,
+        env: &[(String, String)],
+        policy: &mut dyn Policy,
+    ) -> io::Result<()> {
+        // Nobody waits for the answers to the last one's questions any more.
         let questions: Vec<String> = self.questions.drain().map(|(known, _)| known).collect();
         for known in questions {
             let id: Value = serde_json::from_str(&known).unwrap_or(Value::Null);
@@ -618,8 +706,12 @@ impl Relay<'_> {
             self.write_server(&initialize.to_string());
             let deadline = Instant::now() + HANDSHAKE;
             loop {
+                if self.client_gone {
+                    return Err(io::Error::other("the client left during a restart"));
+                }
+                self.tick(policy);
                 let left = deadline.saturating_duration_since(Instant::now());
-                match self.events.recv_timeout(left) {
+                match self.events.recv_timeout(self.until_tick(left)) {
                     Ok(Event::ServerLine(generation, line)) if generation == self.generation => {
                         let answer = serde_json::from_str::<Value>(&line)
                             .ok()
@@ -639,10 +731,9 @@ impl Relay<'_> {
                             "the restarted server exited during its handshake",
                         ));
                     }
-                    Ok(event @ (Event::Client(_) | Event::ClientClosed)) => {
-                        self.waiting.push_back(event);
-                    }
+                    Ok(event @ (Event::Client(_) | Event::ClientClosed)) => self.hold_back(event),
                     Ok(_) => {}
+                    Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
                     Err(_) => {
                         return Err(io::Error::other(
                             "the restarted server did not answer its handshake",
@@ -705,6 +796,10 @@ impl CommandSpawner {
 struct ChildHandle(std::process::Child);
 
 impl Handle for ChildHandle {
+    fn ended(&mut self) -> bool {
+        !matches!(self.0.try_wait(), Ok(None))
+    }
+
     fn stop(&mut self, grace: Duration) -> Option<i32> {
         let deadline = Instant::now() + grace;
         loop {

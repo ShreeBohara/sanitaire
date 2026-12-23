@@ -425,3 +425,121 @@ fn malformed_questions_of_a_server_are_dropped_and_the_relay_goes_on() {
     client.close();
     assert_eq!(finished.load(Ordering::SeqCst), 1);
 }
+
+// ----- A server that does not start again --------------------------------------------------------
+
+#[test]
+fn a_server_that_does_not_start_again_at_once_gets_a_second_try() {
+    let spawner = FakeSpawner::default();
+    spawner.broken.store(1, Ordering::SeqCst);
+    let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let response = client.call("whoami");
+    assert_eq!(text(&response), "generation=3 token=ghs_two leaked=none");
+    client.close();
+}
+
+#[test]
+fn a_server_that_never_starts_again_ends_the_relay_with_the_reason() {
+    let spawner = FakeSpawner::default();
+    spawner.broken.store(2, Ordering::SeqCst);
+    let record = spawner.record.clone();
+    let policy = Scripted::new(
+        env("ghs_one"),
+        VecDeque::from([Verdict::Restart(env("ghs_two"))]),
+    );
+    let finished = policy.finished.clone();
+    let mut client = Client::start(policy, spawner);
+    client.handshake();
+    let told = client.call("whoami")["error"]["message"].to_string();
+    let error = client.relay.take().unwrap().join().unwrap().unwrap_err();
+    for said in [told, error.to_string()] {
+        assert!(said.contains("did not start again, tried twice"), "{said}");
+    }
+    assert_eq!(record.lock().unwrap().environments.len(), 3);
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "credentials are revoked"
+    );
+}
+
+/// A server in a shell. It runs `first` when it starts and `last` when its input closes, and answers
+/// every request with its token.
+#[cfg(unix)]
+fn shell_server(first: &str, last: &str) -> sanitaire_mcp::proxy::CommandSpawner {
+    let script = format!(
+        r#"{first}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+  [ -n "$id" ] && printf '{{"jsonrpc":"2.0","id":%s,"result":{{"token":"%s"}}}}\n' "$id" "$GITHUB_TOKEN"
+done
+{last}
+"#
+    );
+    sanitaire_mcp::proxy::CommandSpawner::new(&["sh", "-c", &script].map(Into::into)).unwrap()
+}
+
+/// A policy that restarts the server at the first call.
+#[cfg(unix)]
+fn restarting() -> Scripted {
+    let with_path = |token| {
+        let mut env = env(token);
+        env.push(("PATH".to_owned(), "/usr/bin:/bin".to_owned()));
+        env
+    };
+    let verdicts = VecDeque::from([Verdict::Restart(with_path("ghs_two"))]);
+    Scripted::new(with_path("ghs_one"), verdicts)
+}
+
+/// As one does that holds a port or a lock file, and gives it back when its input closes.
+#[cfg(unix)]
+#[test]
+fn a_restart_lets_the_old_server_clean_up_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("lock");
+    let lock = lock.to_str().unwrap();
+    let spawner = shell_server(
+        &format!("[ -e '{lock}' ] && exit 1; : > '{lock}'"),
+        &format!("sleep 0.5; rm '{lock}'"),
+    );
+    let mut client = Client::start(restarting(), spawner);
+    client.handshake();
+    let response = client.call("whoami");
+    assert_eq!(response["result"]["token"], "ghs_two", "{response}");
+    client.close();
+}
+
+/// The policy revokes the credentials of a session exposed meanwhile, so it must hear the time.
+#[cfg(unix)]
+#[test]
+fn the_policy_hears_the_time_during_a_slow_restart() {
+    // The old server ends after 2.9 s and the new one answers 1.5 s later: two ticks are due by then,
+    // one in each wait.
+    let slow_start = r#"[ "$GITHUB_TOKEN" = ghs_two ] && sleep 1.5"#;
+    let slow_end = r#"[ "$GITHUB_TOKEN" = ghs_one ] && sleep 2.9"#;
+    let policy = restarting();
+    let ticks = policy.ticks_by_restart.clone();
+    let mut client = Client::start(policy, shell_server(slow_start, slow_end));
+    client.handshake();
+    assert_eq!(client.call("whoami")["result"]["token"], "ghs_two");
+    assert!(ticks.load(Ordering::SeqCst) >= 2);
+    client.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_client_that_leaves_during_a_restart_is_not_waited_for() {
+    let policy = restarting();
+    let finished = policy.finished.clone();
+    let silent = r#"[ "$GITHUB_TOKEN" = ghs_two ] && exec sleep 30"#;
+    let mut client = Client::start(policy, shell_server(silent, ""));
+    client.handshake();
+    client.request("tools/call", json!({ "name": "whoami", "arguments": {} }));
+    std::thread::sleep(Duration::from_millis(700));
+    let started = Instant::now();
+    let _ = client.leave();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+}
