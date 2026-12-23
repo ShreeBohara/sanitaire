@@ -282,10 +282,10 @@ in that record, which `broker status` shows, and `broker verify` goes by that. I
 another reason, such as a damaged file, the credential is revoked all the same. The command then says
 so and exits 1.
 
-If `broker revoke` is stopped before the log has its request, a later hook or `broker verify` carries
-the request out. The log is not told of it then, and no receipt is written, though the log is whole.
-The outcome is in the broker's own record. If somebody asks again before that, the log gets the
-request, and there is a receipt.
+If `broker revoke` is stopped before the log has its request, a later hook or `broker verify` puts
+the request into the log and carries it out. The receipt counts from the first request, by the
+broker's own record. If the log cannot take the request then either, the outcome is in the broker's
+record alone, and there is no receipt.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock

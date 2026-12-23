@@ -163,9 +163,10 @@ against that rule, we found places where it does not hold:
   its own, so it waits for no lock. Once the log has the request, the note is removed, unless it is
   older than the log's request by a tenth of a second or more. Then whoever made it had to wait, or
   was stopped, and the broker keeps its time as that of the first request. If the process is killed
-  between the notes for a credential and for what is derived from it, the broker adds the rest. The
-  price: if a hook or `broker verify` finishes a request that was cut off, the log does not show it,
-  and no receipt is written, though the log could have taken it.
+  between the notes for a credential and for what is derived from it, the broker adds the rest. Whoever
+  finishes a request that was cut off puts it into the log first, if the log can take it by then. Not
+  one that the broker made itself because a part of the log was lost: a receipt over the rest would
+  not show why.
 - **An all-clear needs a log that shows the issue.** The broker knows what it issued. If a session's
   log does not show that the gate allowed one of its credentials, the log was lost or cut back, and a
   request may have gone with it. The credential's name elsewhere in the log, such as a subagent's, does

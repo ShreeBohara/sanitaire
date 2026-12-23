@@ -1287,6 +1287,38 @@ impl Broker {
             }))
     }
 
+    /// Puts requests into the log that only the broker has on record, if the log takes them now:
+    /// whoever made them was stopped, or the log could not be written then. Not those the broker made
+    /// itself because a part of the log was lost. Returns whether it asked for any.
+    fn log_noted(&self, ledger: &dyn Ledger, log: &[LogEntry]) -> bool {
+        let mut known: Option<BTreeSet<String>> = None;
+        let mut asked = false;
+        for id in self.store.issued(ledger.id()) {
+            let Ok(Some(grant)) = self.store.grant(&id) else {
+                continue;
+            };
+            let who = match &grant.revocation {
+                Some(revocation) if !settled(revocation) => revocation.asked_by.as_deref(),
+                _ => None,
+            };
+            let Some(who) = who.filter(|who| [OPERATOR, WITHDRAWN, REPLACED].contains(who)) else {
+                continue;
+            };
+            let known = known.get_or_insert_with(|| {
+                let requested = receipt::revocations(log).into_iter();
+                requested.map(|revoked| revoked.credential).collect()
+            });
+            if !known.contains(&grant.node) && shows_issue(log, &grant.node) {
+                // If the log cannot take it, the broker's record still has the request.
+                if let Ok(requested) = ledger.revoke_credentials(&[grant.node], who) {
+                    known.extend(requested);
+                    asked = true;
+                }
+            }
+        }
+        asked
+    }
+
     /// Runs what is due, or everything still open if `now`.
     fn cascade_locked(
         &self,
@@ -1302,7 +1334,18 @@ impl Broker {
             damaged: self.store.damaged(session),
             ..CascadeReport::default()
         };
-        let (queued, queue_read) = match ledger.queued_revocations() {
+        let read = || {
+            let queue = ledger.queued_revocations();
+            let length = store::log_length(&self.env.store(), session);
+            (queue, length, ledger.entries())
+        };
+        let (mut queue, mut checked, mut log) = read();
+        if let Ok(entries) = &log
+            && self.log_noted(ledger, entries)
+        {
+            (queue, checked, log) = read();
+        }
+        let (queued, queue_read) = match queue {
             Ok(queued) => (queued, true),
             Err(error) => {
                 report.errors.push(error);
@@ -1311,8 +1354,7 @@ impl Broker {
         };
         // The log decides what is owed. The queue only says that something is: a hook killed
         // between writing the two leaves its request in the log alone.
-        let checked = store::log_length(&self.env.store(), session);
-        let (requests, log_read) = match ledger.entries() {
+        let (requests, log_read) = match log {
             Ok(entries) => (receipt::revocations(&entries), true),
             Err(error) => {
                 report.errors.push(error);

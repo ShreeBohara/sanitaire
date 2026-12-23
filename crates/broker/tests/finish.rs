@@ -1515,7 +1515,8 @@ fn a_receipt_counts_from_the_first_request_if_the_log_took_only_a_later_one() {
         std::fs::rename(&aside, &state).unwrap();
         fixture.github.state.lock().unwrap().fail_revokes = 0;
         if fenced {
-            fixture.read_web(SESSION);
+            // Before a hook puts the person's request into the log.
+            fixture.read_web_with(SESSION, &NoRevoker);
         } else {
             let _ = broker.revoke(asked, Duration::from_secs(5)).unwrap();
         }
@@ -2085,7 +2086,7 @@ fn a_request_that_cannot_be_recorded_names_the_file() {
 /// A process that is killed while it waits leaves only that.
 #[test]
 fn a_request_that_never_got_further_than_the_broker_is_carried_out() {
-    for later in ["another session's hook", "verify"] {
+    for later in ["another session's hook", "verify", "the session's own hook"] {
         let fixture = Fixture::new();
         fixture.start(SESSION);
         fixture.start(LATER);
@@ -2095,16 +2096,33 @@ fn a_request_that_never_got_further_than_the_broker_is_carried_out() {
         broker
             .note_request(SESSION, &[&parent], "sanitaire-broker (withdrawn)")
             .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
         assert_eq!(broker.still_open().0.len(), 2, "{later}");
         let done = || verified(&fixture, &parent) && verified(&fixture, &child);
         if later == "verify" {
             let reports = broker.cascade_all(BUDGET);
             assert!(done(), "{reports:?}");
         } else {
-            call_until(&fixture, LATER, done);
+            let whose = if later.starts_with("another") {
+                LATER
+            } else {
+                SESSION
+            };
+            call_until(&fixture, whose, || done() && receipts(&fixture) == 1);
         }
         assert_eq!(fixture.github.live_tokens(), 0, "{later}");
         assert!(broker.still_open().0.is_empty(), "{later}");
+        assert_eq!(broker.store().pending().0, [], "{later}");
+
+        // The log is whole, so it has the request and the proof, and counts from when it was made.
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 2, "{later}");
+        for one in &standing {
+            assert_eq!(one.outcome, receipt::Outcome::ProvenDead, "{later}");
+            assert!(one.window_ms >= Some(1000), "{later}: {one:?}");
+        }
+        assert_eq!(receipts(&fixture), 1, "{later}");
+        assert!(!broker.operator_revoked(SESSION, &[parent]).unwrap());
     }
 }
 
