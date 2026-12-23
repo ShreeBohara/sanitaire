@@ -1944,22 +1944,17 @@ fn runs_what_it_stores(line: &str, later: &str) -> bool {
     files.len() > 8 || (!files.is_empty() && may_run(&files, &joined))
 }
 
-/// Shell commands that give a variable a value.
+/// Shell commands that give a variable, or `$1`, a value from their arguments.
 const SETS_VARIABLE: &[&str] = &[
-    "export",
-    "declare",
-    "local",
-    "readonly",
-    "typeset",
-    "read",
-    "mapfile",
-    "readarray",
+    "export", "declare", "local", "readonly", "typeset", "for", "select", "set",
 ];
 
 /// Whether `line` runs the value of a variable as a command, or gives another variable the value of
 /// the one called `name`.
 fn runs_or_copies(line: &str, name: &str) -> bool {
-    let script = shell::read(line, &mut Vars::new());
+    // With a value, `${NAME:-text}` is not read as its default.
+    let mut vars = Vars::from([(name.to_owned(), vec![format!("${name}")])]);
+    let script = shell::read(line, &mut vars);
     let copies = |value: &String| variables(value).any(|used| used == name);
     script.assigned.iter().any(copies)
         || script.commands.iter().any(|command| {
@@ -1972,7 +1967,8 @@ fn runs_or_copies(line: &str, name: &str) -> bool {
             }
             words.first().is_some_and(|first| {
                 first.starts_with('$')
-                    || SETS_VARIABLE.contains(&first.as_str())
+                    || ["read", "mapfile", "readarray"].contains(&first.as_str())
+                    || (SETS_VARIABLE.contains(&first.as_str()) && words.iter().any(copies))
                     || (first == "printf" && words.iter().any(|word| word.starts_with("-v")))
             })
         })
