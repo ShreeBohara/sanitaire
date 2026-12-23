@@ -16,6 +16,7 @@ import os
 import sys
 import time
 import urllib.request
+from pathlib import Path
 from typing import NamedTuple
 
 # This job's own name on GitHub: the only one that may still be running.
@@ -33,20 +34,33 @@ class Skip(NamedTuple):
 # A skipped job checked nothing, so add one only if its reason says what covers it instead.
 MAY_SKIP: tuple[Skip, ...] = ()
 
-# What ci.yml leaves out of pull requests, because Macs are scarce. GitHub does not list a job that
-# a matrix leaves out, so without this nobody would notice if it were missing from other runs too.
-NOT_IN_PULL_REQUESTS = ("Python (macos-latest)", "TypeScript (macos-latest)")
+# The jobs on a Mac. The comment at the top of ci.yml says which event starts which. GitHub does not
+# list a job that a matrix leaves out, so without this nobody would notice if one were missing.
+MACS = ("Python (macos-latest)", "Rust (macos-latest)", "TypeScript (macos-latest)")
+MACS_IN_PULL_REQUESTS = ("Rust (macos-26-intel)",)
+DEPENDABOT = "dependabot[bot]"
+
+
+def macs_for(event: str, payload: dict, actor: str) -> tuple[str, ...]:
+    """The jobs on a Mac that this event has to start. `actor` is who pushed."""
+    if event != "pull_request":
+        return MACS
+    if payload["pull_request"]["user"]["login"] == actor == DEPENDABOT:
+        return ()
+    return MACS_IN_PULL_REQUESTS
 
 
 def problems(
-    needs: dict, jobs: list[dict], may_skip: tuple[Skip, ...] = MAY_SKIP, event: str = "push"
+    needs: dict,
+    jobs: list[dict],
+    may_skip: tuple[Skip, ...] = MAY_SKIP,
+    macs: tuple[str, ...] = MACS,
 ) -> list[str]:
     """Why this run is not a success, a line for each job. Empty if every job ran and succeeded."""
     others = sorted((job for job in jobs if job["name"] != SELF), key=lambda job: job["name"])
     found = [] if needs and others else ["no jobs are listed, so nothing was checked"]
-    if event != "pull_request":
-        missing = set(NOT_IN_PULL_REQUESTS) - {job["name"] for job in others}
-        found += [f"{name}: missing. Only pull requests leave it out" for name in sorted(missing)]
+    missing = set(macs) - {job["name"] for job in others}
+    found += [f"{name}: missing. ci.yml has to start it for this event" for name in sorted(missing)]
     for job_id, need in sorted(needs.items()):
         result = need["result"]
         if result == "skipped" and any(skip.job == job_id for skip in may_skip):
@@ -100,13 +114,17 @@ def finished_jobs() -> list[dict]:
 
 
 def main() -> int:
-    needs = json.loads(os.environ["NEEDS"])
+    env = os.environ
+    needs = json.loads(env["NEEDS"])
+    payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    macs = macs_for(env["GITHUB_EVENT_NAME"], payload, env["GITHUB_ACTOR"])
     jobs = finished_jobs()
     print("needs:", json.dumps({job_id: need["result"] for job_id, need in needs.items()}))
     for job in sorted(jobs, key=lambda job: job["name"]):
         state = job["conclusion"] or job["status"]
         print(f"{state:>12} {len(job['steps']):>3} steps  {job['name']}")
-    found = problems(needs, jobs, event=os.environ["GITHUB_EVENT_NAME"])
+    print("on a Mac:", ", ".join(macs) or "nothing, because this is Dependabot's pull request")
+    found = problems(needs, jobs, macs=macs)
     for problem in found:
         print(f"::error::{problem}")
     return 1 if found else 0

@@ -35,6 +35,7 @@ use sanitaire_guard::{
     engine::{BROKER_CREDENTIALS, now_ms},
     ops,
 };
+use sanitaire_scan::text::escape;
 use sanitaire_schema::{EventBody, NodeId, Unproven};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -72,6 +73,13 @@ const LEAST_TIME: Duration = Duration::from_millis(50);
 /// The backend named by a request to revoke a credential that a fresh one replaced. That is
 /// housekeeping, not an incident.
 const REPLACED: &str = "sanitaire-broker (replaced)";
+
+/// What the log calls a revocation an operator asked for.
+const OPERATOR: &str = "sanitaire-broker";
+
+/// What the log calls one that whoever was issued the credential asked for, as the launcher does for
+/// a fenced session's server.
+const WITHDRAWN: &str = "sanitaire-broker (withdrawn)";
 
 /// What a user can do about a grant's file that cannot be read.
 pub const UNREADABLE_HELP: &str = "Such a file may belong to any session, and its credential may still work. Restore the file if you can. If not, revoke its credential at the issuer, or wait until it has expired, and then delete the file";
@@ -169,7 +177,7 @@ pub struct CascadeReport {
 }
 
 /// Who retries, and when nobody does.
-const RETRIES: &str = "later calls of any session on this machine retry, and so does `sanitaire broker verify`; if neither runs, they work until they expire";
+const RETRIES: &str = "later calls of any session on this machine retry for a moment, and `sanitaire broker verify` waits longer for a slow server; if neither gets through, they work until they expire";
 
 /// `1 credential`, `2 credentials`.
 fn credentials(count: usize) -> String {
@@ -716,6 +724,24 @@ impl Broker {
         ))
     }
 
+    /// Whether what the guard kept about a session is gone, so that nothing can be added to its log.
+    /// One that cannot be read is not gone.
+    fn ended(&self, session: &str) -> bool {
+        !ledger::is_gateway(session)
+            && matches!(
+                self.env.store().peek::<serde_json::Value>(session),
+                Ok(None)
+            )
+    }
+
+    /// Whether nothing is left to do about a grant's revocation: it is closed, and the log says so or
+    /// can say nothing more.
+    fn finished(&self, grant: &Grant) -> bool {
+        grant.revocation.as_ref().is_some_and(|revocation| {
+            settled(revocation) || (revocation.closed() && self.ended(&grant.session))
+        })
+    }
+
     /// Revocations of credentials the broker issued that some session's log shows as open, each
     /// with its session, unless one of `grants` says what became of it; and what could not be read.
     /// Only logs that request a revocation are parsed. A gateway's is not read.
@@ -736,8 +762,7 @@ impl Broker {
                         .filter(|revoked| revoked.outcome == receipt::Outcome::Open)
                         .filter(|revoked| {
                             !grants.iter().any(|grant| {
-                                grant.node == revoked.credential
-                                    && grant.revocation.as_ref().is_some_and(settled)
+                                grant.node == revoked.credential && self.finished(grant)
                             })
                         })
                         .map(|revoked| (session.clone(), revoked.credential)),
@@ -755,12 +780,7 @@ impl Broker {
         let (grants, mut errors) = self.store.read_grants();
         let mut open: Vec<(String, String)> = grants
             .iter()
-            .filter(|grant| {
-                grant
-                    .revocation
-                    .as_ref()
-                    .is_some_and(|revocation| !revocation.settled())
-            })
+            .filter(|grant| grant.revocation.is_some() && !self.finished(grant))
             .map(|grant| (grant.session.clone(), grant.node.clone()))
             .collect();
         for session in session_dirs(&self.env.store()) {
@@ -793,7 +813,36 @@ impl Broker {
     /// # Errors
     /// Fails if none of the grants can be looked up.
     pub fn revoke(&self, ids: &[String], budget: Duration) -> Result<Vec<CascadeReport>, String> {
-        self.revoke_as(ids, "sanitaire-broker", budget)
+        self.revoke_as(ids, OPERATOR, budget)
+    }
+
+    /// [`Broker::revoke`] by whoever was issued the credentials. Unlike an operator's request, it does
+    /// not keep the session from getting fresh ones.
+    ///
+    /// # Errors
+    /// As [`Broker::revoke`].
+    pub fn withdraw(&self, ids: &[String], budget: Duration) -> Result<Vec<CascadeReport>, String> {
+        self.revoke_as(ids, WITHDRAWN, budget)
+    }
+
+    /// Whether it was an operator who first asked to revoke one of `ids`, by the log of `session`.
+    /// Their records say it only later: whoever asks may have to wait for the broker's lock.
+    ///
+    /// # Errors
+    /// Fails if the log cannot be read.
+    pub fn operator_revoked(&self, session: &str, ids: &[String]) -> Result<bool, String> {
+        let entries = GuardSession::new(&self.env, session).entries()?;
+        Ok(entries.iter().any(|entry| match &entry.event.body {
+            EventBody::RevocationRequested {
+                credential,
+                backend,
+                cause: None,
+                ..
+            } if backend == OPERATOR => ids
+                .iter()
+                .any(|id| credential.0.rsplit('/').next() == Some(id.as_str())),
+            _ => false,
+        }))
     }
 
     /// [`Broker::revoke`] for credentials their holder has replaced with fresh ones: housekeeping,
@@ -1083,6 +1132,7 @@ impl Broker {
                 self.persist(grant, &mut report);
             }
         }
+        let ended = self.ended(session);
         // Minted, then refused: the log cannot say what became of a credential it never named.
         let unnamed: BTreeSet<String> = grants
             .iter()
@@ -1353,7 +1403,7 @@ impl Broker {
 
         // Record the attempts, then what settled each revocation the log does not show yet. A
         // revocation leaves the queue only once that is in the log.
-        attempts.retain(|probe| !unnamed.contains(&probe.credential));
+        attempts.retain(|probe| !ended && !unnamed.contains(&probe.credential));
         let mut to_log = attempts;
         let mut closings: Vec<ops::Closing> = Vec::new();
         let mut settling: Vec<usize> = Vec::new();
@@ -1362,6 +1412,13 @@ impl Broker {
             let Some(revocation) = &grant.revocation else {
                 continue;
             };
+            if ended {
+                // Not noted as logged: if the session's record comes back, its log can still say it.
+                if revocation.closed() {
+                    note_unproven(&grants[index], &mut report);
+                }
+                continue;
+            }
             if unnamed.contains(&grant.node) {
                 if revocation.closed() {
                     note_settled(&mut grants[index], &mut report);
@@ -1419,6 +1476,9 @@ impl Broker {
             let Some(revocation) = &grant.revocation else {
                 continue;
             };
+            if ended && revocation.closed() {
+                continue;
+            }
             due.extend(grant.next_due(now_ms()));
             if settled(revocation) {
                 continue;
@@ -1444,7 +1504,8 @@ impl Broker {
             }
             report.pending.push((grant.node.clone(), why));
         }
-        // Done with: what the broker has no record of, and what is settled in the log.
+        // Done with: what the broker has no record of, and what is settled in the log, or as far as it
+        // can be without the session's record.
         let done: Vec<String> = queued
             .iter()
             .filter(|node| !unreadable.contains(node))
@@ -1452,7 +1513,11 @@ impl Broker {
                 grants
                     .iter()
                     .find(|grant| &grant.node == *node)
-                    .is_none_or(|grant| grant.revocation.as_ref().is_some_and(settled))
+                    .is_none_or(|grant| {
+                        grant.revocation.as_ref().is_some_and(|revocation| {
+                            settled(revocation) || (ended && revocation.closed())
+                        })
+                    })
             })
             .cloned()
             .collect();
@@ -1709,6 +1774,14 @@ fn note_settled(grant: &mut Grant, report: &mut CascadeReport) {
         return;
     };
     revocation.logged = true;
+    note_unproven(grant, report);
+}
+
+/// Notes a revocation that ended without proof.
+fn note_unproven(grant: &Grant, report: &mut CascadeReport) {
+    let Some(revocation) = &grant.revocation else {
+        return;
+    };
     if revocation.unrevocable {
         report.rotate.push(grant.node.clone());
     } else if revocation.expired_ms.is_some() {
@@ -1975,10 +2048,12 @@ impl Revoker for BrokerRevoker {
         unreadable.grants.extend(more.grants);
         unreadable.notes.extend(more.notes);
         let unreadable = unreadable.notice(env, session, said.as_deref());
-        match (said, unreadable) {
+        let said = match (said, unreadable) {
             (Some(said), Some(unreadable)) => Some(format!("{said} {unreadable}")),
             (said, unreadable) => said.or(unreadable),
-        }
+        };
+        // It may quote a server, and is shown in a terminal.
+        said.map(|said| escape(&said).into_owned())
     }
 }
 
@@ -2010,8 +2085,13 @@ fn work(env: &Env, store: &Store, session: &str) -> (Option<String>, Unreadable)
             // Another broker process is already at work; what is owed keeps until a later call.
             match broker.store.try_lock() {
                 Ok(Some(lock)) if own => {
-                    let budget = Duration::from_millis(broker.config.budget_ms());
-                    let ledger = GuardSession::new(env, session);
+                    let mut budget = Duration::from_millis(broker.config.budget_ms());
+                    let mut ledger = GuardSession::new(env, session);
+                    // A clean session has work to go on with, and what it no longer uses can wait.
+                    if matches!(ops::fenced(env, session), Ok(None)) {
+                        budget = budget.min(OTHERS_BUDGET);
+                        ledger = ledger.until(Instant::now() + budget);
+                    }
                     let report = broker.cascade_locked(&lock, &ledger, budget, false);
                     let unreadable = Unreadable {
                         grants: report.unreadable.clone(),

@@ -1,10 +1,22 @@
 # Continuous integration for the Sanitaire monorepo.
 #
 # What runs where: Rust, Python and TypeScript are tested on Linux, macOS and Windows, everything
-# else on Linux. A pull request leaves out Python and TypeScript on a Mac, so it waits for one Mac
-# instead of three: GitHub is short of them, and a job can wait an hour or never get one. Rust keeps
-# its Mac, because only the Rust code differs by system. On `main` and in runs started by hand
-# nothing is left out, and `CI OK` fails if one of those two jobs is missing.
+# else on Linux. GitHub is short of Macs with Apple silicon: a job can wait an hour for one, or
+# never get it.
+#
+# - `main` tests all three on Apple silicon, because that is what we ship. So does a run started by
+#   hand.
+# - A pull request tests Rust on an Intel Mac, which usually comes within minutes. It leaves out
+#   Python and TypeScript on a Mac, because only the Rust code differs by system.
+# - Dependabot's pull requests use no Mac, because several come at once. `main` tests them after the
+#   merge. If somebody else pushes to one, it is tested like any other.
+#
+# `CI OK` knows these rules, and fails if a Mac is missing.
+#
+# GitHub has two Intel Macs, both free for public repositories, and one comes as fast as the other.
+# This is the newer one, because it lasts longer: GitHub expects to keep `macos-26-intel` until
+# November 2028 (https://github.com/actions/runner-images/issues/13739#issuecomment-3971668146), and
+# ends `macos-15-intel` a year earlier (https://github.com/actions/runner-images/issues/15456).
 #
 # Hardening: every action is pinned to a full commit SHA (Dependabot bumps the SHA and the
 # trailing version comment together), the default token is read-only (`permissions: {}` here,
@@ -42,7 +54,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+        exclude: # no Mac for Dependabot, as explained at the top
+          - os: >-
+              ${{ github.event.pull_request.user.login == 'dependabot[bot]'
+              && github.actor == 'dependabot[bot]' && 'macos-26-intel' || 'none' }}
     defaults:
       run:
         shell: bash
@@ -305,8 +324,10 @@ jobs:
           online-audits: false
           advanced-security: false
           annotations: true
-      - name: Test the rule behind CI OK
-        run: python3 -m unittest discover -s .github/scripts
+      - name: Test the rule behind CI OK, the release script and the installer
+        run: |
+          shellcheck .github/scripts/install.sh
+          python3 -m unittest discover -s .github/scripts
 
   scan:
     name: Scan this repository

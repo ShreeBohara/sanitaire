@@ -165,16 +165,21 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         say!("the broker has no readable record of a credential{whose}");
     }
     for grant in &grants {
-        println!(
+        say!(
             "{}  {}  {}  issued {}",
             grant.id,
             grant.credential,
             grant.status(env.now_ms),
             ago(env, grant.issued_ms)
         );
-        println!("    held by {} (session {})", grant.holder, grant.session);
+        let holds = if grant.failed.is_some() {
+            "minted for"
+        } else {
+            "held by"
+        };
+        say!("    {holds} {} (session {})", grant.holder, grant.session);
         if let Some(parent) = &grant.parent {
-            println!("    derived from {parent}");
+            say!("    derived from {parent}");
         }
         if let Some(why) = &grant.failed {
             say!("    never handed out: {why}");
@@ -186,14 +191,14 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
             .as_ref()
             .and_then(|revocation| revocation.probes.last())
         {
-            println!("    last probe: {} -> {}", probe.probe, probe.observed);
+            say!("    last probe: {} -> {}", probe.probe, probe.observed);
         }
         if let Some(error) = grant
             .revocation
             .as_ref()
             .and_then(|revocation| revocation.error.as_ref())
         {
-            println!("    last error: {error}");
+            say!("    last error: {error}");
         }
     }
     listed_all(&unreadable)
@@ -507,7 +512,7 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
     let unproven = grants
         .iter()
         .filter_map(|grant| grant.revocation.as_ref())
-        .filter(|revocation| revocation.settled() && revocation.verified_ms.is_none())
+        .filter(|revocation| revocation.closed() && revocation.verified_ms.is_none())
         .count();
     if unproven > 0 {
         say!("{unproven} closed without proof; `sanitaire broker status` lists them");

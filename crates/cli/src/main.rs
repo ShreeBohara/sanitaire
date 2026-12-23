@@ -16,6 +16,7 @@ mod mcp;
 
 use std::{
     fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -149,7 +150,33 @@ enum SchemaCommand {
     },
 }
 
+/// How much stack the command line runs on. Cedar refuses to evaluate a policy when it measures too
+/// little left, and in a static Linux binary the main thread can measure only the part of its stack
+/// that it has used so far. So the work runs on a thread whose size is known.
+const STACK: usize = 8 << 20;
+
 fn main() -> Result<()> {
+    let thread = std::thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(STACK)
+        .spawn(run);
+    match thread {
+        Ok(thread) => thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        // The system has no thread to give. On this one the guard still answers, if only to block.
+        Err(error) => {
+            // Not `eprintln!`, which panics when nobody can read it.
+            let _ = writeln!(
+                io::stderr(),
+                "sanitaire: could not start a thread ({error}), so the guard may block more than usual"
+            );
+            run()
+        }
+    }
+}
+
+fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Scan(args) => scan(&args),
         Command::Guard(command) => guard::run(command),

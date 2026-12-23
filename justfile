@@ -140,7 +140,7 @@ fuzz target="handle_json" seconds="60":
     mkdir -p fuzz/corpus/{{target}}
     cd fuzz && cargo +nightly fuzz run {{target}} -O --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" corpus/{{target}} $( [ -d seeds/{{target}} ] && echo seeds/{{target}} ) -- -max_total_time={{seconds}} -timeout=120
 
-# Lint the GitHub Actions workflows, and test the rule behind CI's one required status
+# Lint the GitHub Actions workflows, and test their scripts: the rule behind CI OK, and the release
 lint-actions:
     actionlint
     zizmor --offline .
@@ -187,5 +187,31 @@ scan:
 docs:
     pnpm --filter @sanitaire/docs --fail-if-no-match run build
 
-# Everything CI runs, locally
+# Write a new version everywhere it is copied, for a release (docs/releasing.md has the steps)
+release-version version:
+    python3 .github/scripts/release.py set-version '{{version}}'
+
+# Check that main may be released, then sign and push the tag that starts it. For the owner only
+release-tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git fetch --quiet origin main
+    commit="$(git rev-parse origin/main)"
+    if [ "$(git rev-parse HEAD)" != "$commit" ] || [ -n "$(git status --porcelain)" ]; then
+        echo "First check out the newest commit of main, with nothing changed."
+        exit 1
+    fi
+    tag="v$(python3 .github/scripts/release.py version)"
+    python3 .github/scripts/release.py check "$commit"
+    if [ -n "$(git ls-remote origin "refs/tags/$tag")" ]; then
+        echo "$tag is on GitHub already. A new try needs a new number (docs/releasing.md)."
+        exit 1
+    fi
+    read -rp "Sign $tag for ${commit:0:7} and push it? That starts the release. [y/N] " answer
+    [ "$answer" = y ]
+    # The tag is not on GitHub, so one that is here is left over from an earlier try.
+    git tag --sign --force "$tag" --message "Sanitaire ${tag#v}" "$commit"
+    git push origin "refs/tags/$tag"
+
+# Most of what CI runs, on this system (CONTRIBUTING.md says what it leaves out)
 ci: lint test codegen-check tla tla-witnesses lint-actions scan docs

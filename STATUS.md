@@ -90,8 +90,7 @@ A suggested order; decide again with fresh information.
   one-command install.
 
 These need the owner:
-- Allow GitHub Actions to create pull requests (Settings → Actions → General), or release-please
-  keeps failing.
+- Follow `docs/releasing.md` for the first release: a few settings, the version, the tag, the draft.
 - Reserve the package names on PyPI, npm and crates.io, and set up trusted publishing.
 - A Cloudflare account for the docs site.
 - An API key and a budget for real-model AgentDojo runs.
@@ -188,6 +187,13 @@ Never committed; ask the owner before any new download or paid API call.
   - Left as it is: a credential the broker refuses before it is on record gets one try to revoke it.
     If that fails, the error says to do it by hand, and `broker verify` does not know about it.
   - Not fixed: the gateway does not revoke a credential it replaces when it renews.
+  - Afterwards, the leftovers of its review: an operator's revocation also holds during a renewal,
+    every held-back call is answered, a clean session's hook waits a second at most for its own old
+    credential, and a revocation ends although `session.json` is gone. A new credential reaches the
+    server although the log cannot be read just then, a client that leaves during a renewal is not
+    waited for, and an answer the launcher cannot parse still answers its call.
+  - Left as it is: a clean session's hooks and the launcher give up on a credential server that needs
+    more than about half a second per answer. `broker verify` waits longer.
 - **2026-11-29:**
   - MCPHunt replay.
   - Repository published: history rewritten to a no-reply author address, every commit signed.
