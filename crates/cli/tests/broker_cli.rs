@@ -601,6 +601,28 @@ fn verify_says_that_a_static_secret_works_without_the_sessions_record() {
     }
 }
 
+/// Nor does it send anybody to a command that cannot revoke it either.
+#[test]
+fn verify_says_to_rotate_a_static_secret_whose_request_may_be_lost() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let path = issue(&fixture, "manifest");
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    std::fs::remove_dir_all(fixture.env.store().session_dir(SESSION)).unwrap();
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(!success, "{output}");
+    assert!(output.contains("rotate it"), "{output}");
+    assert!(!output.contains("revokes it"), "{output}");
+
+    // The other half of what it says.
+    assert!(output.contains(&format!("broker revoke {id}")), "{output}");
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let _ = broker.revoke(&[id], std::time::Duration::from_secs(2));
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(success, "{output}");
+    assert!(output.contains("1 closed without proof"), "{output}");
+}
+
 /// The broker's own record says then what became of them. A session nobody knows is still an error.
 #[test]
 fn verify_goes_by_the_brokers_record_without_the_sessions() {

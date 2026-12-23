@@ -470,10 +470,15 @@ fn print_unasked(broker: &Broker, session: Option<&str>) -> usize {
         .into_iter()
         .partition(|(_, lost)| *lost);
     for (grant, _) in &lost {
+        let command = format!("`sanitaire broker revoke {}`", grant.id);
+        let what = if grant.revocable {
+            format!("{command} revokes it")
+        } else {
+            format!("it cannot be revoked, so rotate it. {command} then closes it without proof")
+        };
         say!(
-            "{} may still work, and a request to revoke it may be lost: `sanitaire broker revoke {}` revokes it",
-            grant.node,
-            grant.id
+            "{} may still work, and a request to revoke it may be lost: {what}",
+            grant.node
         );
     }
     if !others.is_empty() {
