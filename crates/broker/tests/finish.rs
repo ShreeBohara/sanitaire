@@ -6,6 +6,7 @@
 mod support;
 
 use std::{
+    cell::{Cell, RefCell},
     io::Read as _,
     net::TcpListener,
     path::PathBuf,
@@ -277,7 +278,8 @@ fn a_run_says_whether_it_read_the_log() {
 /// first, it does that and does not take the grant at all.
 struct FailsAfterRecording<'a>(GuardSession<'a>, Option<&'a dyn Fn()>);
 
-/// A session in which something happens after the broker saved a grant and before the log has it.
+/// A session in which something happens after the broker saved a grant or a request and before the
+/// log has it.
 struct Meanwhile<'a>(GuardSession<'a>, &'a dyn Fn());
 
 struct Failing<'a>(Box<dyn Issuing + 'a>, Option<&'a dyn Fn()>);
@@ -352,6 +354,7 @@ impl Ledger for Meanwhile<'_> {
         Ok(Box::new(Recording(self.0.begin_issue(issue)?, self.1)))
     }
     fn revoke_credentials(&self, ids: &[String], backend: &str) -> Result<Vec<String>, String> {
+        (self.1)();
         self.0.revoke_credentials(ids, backend)
     }
     fn queued_revocations(&self) -> Result<Vec<String>, String> {
@@ -2183,6 +2186,66 @@ fn a_person_waits_no_longer_than_needed_for_a_session_that_is_in_use() {
         // Five seconds to ask, and five to read the log once.
         let took = begun.elapsed();
         if took < Duration::from_secs(13) {
+            Ok(())
+        } else {
+            Err(format!("{took:?}"))
+        }
+    });
+}
+
+/// Whoever holds the lock may let go of it after the request was refused, and before it is carried out.
+#[test]
+fn a_request_the_log_took_in_the_end_is_no_error() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let held = fixture.env.store().lock(SESSION).unwrap();
+    let reports = std::thread::scope(|scope| {
+        // The request waits for five seconds, and so does the run that carries it out.
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(7500));
+            drop(held);
+        });
+        let asked = std::slice::from_ref(&id);
+        broker(&fixture).revoke(asked, Duration::from_secs(10))
+    });
+    let reports = reports.unwrap();
+    assert!(verified(&fixture, &id), "{reports:?}");
+    let standing = broker(&fixture).standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 1, "the log has it: {reports:?}");
+    assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    assert_eq!(receipts(&fixture), 1);
+    assert_eq!(reports[0].errors, [""; 0]);
+}
+
+/// Another process may take the session's lock just after the log was read. A hook of any session
+/// finishes such requests, and has only seconds itself.
+#[test]
+fn a_hook_waits_only_once_for_a_log_that_takes_no_request() {
+    within_three_tries(|| {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        for asked_by in ["sanitaire-broker", "sanitaire-broker (withdrawn)"] {
+            for _ in 0..2 {
+                let id = issue_to(&fixture, SESSION, "shop-push");
+                let noted = broker(&fixture).note_request(SESSION, &[&id], asked_by);
+                noted.unwrap();
+            }
+        }
+        let (held, asked) = (RefCell::new(None), Cell::new(0));
+        let taken = || {
+            asked.set(asked.get() + 1);
+            held.borrow_mut()
+                .get_or_insert_with(|| fixture.env.store().lock(SESSION).unwrap());
+        };
+        let budget = Duration::from_secs(1);
+        let begun = Instant::now();
+        let session = GuardSession::new(&fixture.env, SESSION).until(begun + budget);
+        let report = broker(&fixture).cascade_in(&Meanwhile(session, &taken), budget);
+        let took = begun.elapsed();
+        assert_eq!(asked.get(), 1, "{report:?}");
+        // The guard itself would wait for five seconds.
+        if took < Duration::from_secs(4) {
             Ok(())
         } else {
             Err(format!("{took:?}"))

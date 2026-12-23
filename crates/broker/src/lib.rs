@@ -961,6 +961,7 @@ impl Broker {
     ) -> Result<Vec<CascadeReport>, String> {
         // One that cannot be revoked does not keep the others from it.
         let mut errors = Vec::new();
+        let mut off_the_log: Vec<(String, Vec<String>, String)> = Vec::new();
         let mut by_session: BTreeMap<String, Vec<Grant>> = BTreeMap::new();
         for id in ids {
             match self.store.grant(id) {
@@ -1022,13 +1023,10 @@ impl Broker {
                     let anew = log
                         .as_ref()
                         .is_some_and(|log| !nodes.iter().any(|node| shows_issue(log, node)));
-                    if anew || self.ended(session) {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "its log could not take the request ({error}), so only the broker's record has it. Ask again once that is repaired, and the log gets it too"
-                        ))
+                    if !anew && !self.ended(session) {
+                        off_the_log.push((session.clone(), nodes.to_vec(), error));
                     }
+                    Ok(())
                 }));
             }
             for grant in refused {
@@ -1055,6 +1053,21 @@ impl Broker {
             .keys()
             .map(|session| self.cascade(session, budget))
             .collect();
+        for (session, nodes, error) in off_the_log {
+            // Whoever carried it out may have put it into the log by now.
+            let ledger = GuardSession::new(&self.env, &session).until(Instant::now());
+            let logged = ledger.entries().is_ok_and(|log| {
+                let requested = receipt::revocations(&log);
+                let logged = |node: &String| requested.iter().any(|one| &one.credential == node);
+                nodes.iter().all(logged)
+            });
+            let error = format!(
+                "session {session}: its log could not take the request ({error}), so only the broker's record has it. Ask again once that is repaired, and the log gets it too"
+            );
+            if !logged && !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
         if let Some(first) = reports.first_mut() {
             first.errors.extend(errors);
         }
@@ -1292,7 +1305,7 @@ impl Broker {
     /// itself because a part of the log was lost. Returns whether it asked for any.
     fn log_noted(&self, ledger: &dyn Ledger, log: &[LogEntry]) -> bool {
         let mut known: Option<BTreeSet<String>> = None;
-        let mut asked = false;
+        let mut noted: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for id in self.store.issued(ledger.id()) {
             let Ok(Some(grant)) = self.store.grant(&id) else {
                 continue;
@@ -1309,12 +1322,17 @@ impl Broker {
                 requested.map(|revoked| revoked.credential).collect()
             });
             if !known.contains(&grant.node) && shows_issue(log, &grant.node) {
-                // If the log cannot take it, the broker's record still has the request.
-                if let Ok(requested) = ledger.revoke_credentials(&[grant.node], who) {
-                    known.extend(requested);
-                    asked = true;
-                }
+                noted.entry(who.to_owned()).or_default().push(grant.node);
             }
+        }
+        let mut asked = false;
+        for (who, nodes) in noted {
+            // If the log cannot take them, the broker's record still has the requests. Whatever holds
+            // it up would hold up the next one, too.
+            if ledger.revoke_credentials(&nodes, &who).is_err() {
+                break;
+            }
+            asked = true;
         }
         asked
     }
