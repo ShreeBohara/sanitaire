@@ -21,14 +21,15 @@ You need [`gh`](https://cli.github.com), GitHub's program for the terminal, logg
 
 ```sh
 gh release download -R ShreeBohara/sanitaire -p install.sh --clobber &&
-  gh attestation verify install.sh -R ShreeBohara/sanitaire \
-    --signer-workflow ShreeBohara/sanitaire/.github/workflows/release.yml &&
+  gh attestation verify install.sh -R ShreeBohara/sanitaire --cert-identity-regex \
+    '^https://github.com/ShreeBohara/sanitaire/.github/workflows/release.yml@refs/tags/v[0-9.]+$' &&
   sh install.sh
 ```
 
 The second command is the check. It fails unless a signed public record says that this repository's
-release workflow built `install.sh`, and then nothing runs. The installer holds the SHA-256 of every
-archive and refuses any other, so that one check covers the program as well.
+release workflow built `install.sh` from a version tag, which only the project's owner can push. If
+it fails, nothing runs. The installer holds the SHA-256 of every archive and refuses any other, so
+that one check covers the program as well.
 
 It puts one file in `~/.local/bin`, and tells you if your terminal does not look there.
 

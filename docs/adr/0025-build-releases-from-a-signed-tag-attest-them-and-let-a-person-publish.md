@@ -35,12 +35,13 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
     Claude Code supports.
   - **macOS** is not notarized, which needs a paid Apple account. **Windows** is not signed.
 - **Install.** GitHub's `gh`, logged in, checks that this repository's release workflow built the
-  installer. The installer holds the SHA-256 of every archive, so that one check covers them all.
+  installer from a version tag. The installer holds the SHA-256 of every archive, so that one check
+  covers them all.
 
   ```sh
   gh release download -R ShreeBohara/sanitaire -p install.sh --clobber &&
-    gh attestation verify install.sh -R ShreeBohara/sanitaire \
-      --signer-workflow ShreeBohara/sanitaire/.github/workflows/release.yml &&
+    gh attestation verify install.sh -R ShreeBohara/sanitaire --cert-identity-regex \
+      '^https://github.com/ShreeBohara/sanitaire/.github/workflows/release.yml@refs/tags/v[0-9.]+$' &&
     sh install.sh
   ```
 
@@ -62,8 +63,9 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 - **What remains:**
   - A bad dependency or commit on `main` is built and attested like any other. An attestation says
     where a file was built, not that it is safe.
-  - A tag brings its own copy of the workflow, so the check inside it catches mistakes, not
-    attackers. What stops them is a repository rule that lets only the owner push `v*` tags.
+  - Every branch and tag brings its own copy of the workflow, so the check inside it catches
+    mistakes, not attackers. Against them, a repository rule lets only the owner create tags, and
+    the install command accepts only what was signed for a version tag.
   - Whoever takes over the owner's account can release too, but leaves a public trace.
 
 ## Alternatives
@@ -85,5 +87,5 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 - The static file takes about 2 ms longer to hold a push (4.7 against 2.9 ms on x64). Ordinary calls
   take no longer.
 - **The owner's steps** are in `docs/releasing.md`, all free: immutable releases, turned on before
-  the first one, so that a published tag and its files cannot change; rules for `main` and `v*`
+  the first one, so that a published tag and its files cannot change; rules for `main` and for
   tags; the tag itself; and publishing the draft.

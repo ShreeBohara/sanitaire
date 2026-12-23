@@ -13,10 +13,10 @@ In the repository's **Settings** on GitHub:
 
 1. **Make releases unchangeable.** General → Releases → **Enable release immutability**. It covers
    only what you publish afterwards.
-2. **Protect the version tags.** Rulesets → New ruleset → **New tag ruleset**. Set it to **Active**,
-   add the target `v*`, and choose **Restrict creations**, **Restrict updates** and **Restrict
-   deletions**. Add **Repository admin** to the bypass list. This is what keeps other people from
-   starting a release.
+2. **Protect the tags.** Rulesets → New ruleset → **New tag ruleset**. Set it to **Active**, target
+   all tags, and choose **Restrict creations**, **Restrict updates** and **Restrict deletions**. Add
+   **Repository admin** to the bypass list. The install command trusts whatever was signed for a
+   version tag, so nobody else may create one.
 3. **Protect `main`.** **New branch ruleset**, active, for the default branch, with **Restrict
    deletions** and **Block force pushes**. Require the status check `CI OK` too if you merge with
    GitHub's button. It would refuse a merge made on your computer, which CI has not seen yet.
