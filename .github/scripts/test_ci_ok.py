@@ -8,7 +8,7 @@ import json
 import unittest
 from pathlib import Path
 
-from ci_ok import SELF, Skip, problems
+from ci_ok import NOT_IN_PULL_REQUESTS, SELF, Skip, problems
 
 # The jobs API's answer for the first attempt of run 51121767756, without the fields the rule does
 # not read. Two macOS jobs never got a machine, and the rule of the time passed.
@@ -63,7 +63,16 @@ class CiOk(unittest.TestCase):
 
     def test_nothing_listed_is_not_a_success(self) -> None:
         self.assertEqual(len(problems({}, jobs_with())), 1)
-        self.assertEqual(len(problems(NEEDS, [])), 1)
+        self.assertIn("nothing was checked", problems(NEEDS, [])[0])
+
+    def test_only_pull_requests_leave_out_jobs(self) -> None:
+        jobs = [job for job in jobs_with() if job["name"] not in NOT_IN_PULL_REQUESTS]
+        self.assertEqual(problems(NEEDS, jobs, event="pull_request"), [])
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertEqual(problems(NEEDS, jobs_with(), event=event), [])
+                found = problems(NEEDS, jobs, event=event)
+                self.assertEqual([p.split(": missing")[0] for p in found], [*NOT_IN_PULL_REQUESTS])
 
     def test_a_job_may_be_skipped_only_by_name(self) -> None:
         may_skip = (Skip("docs", "Docs build", "an example"),)

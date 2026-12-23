@@ -33,11 +33,20 @@ class Skip(NamedTuple):
 # A skipped job checked nothing, so add one only if its reason says what covers it instead.
 MAY_SKIP: tuple[Skip, ...] = ()
 
+# What ci.yml leaves out of pull requests, because Macs are scarce. GitHub does not list a job that
+# a matrix leaves out, so without this nobody would notice if it were missing from other runs too.
+NOT_IN_PULL_REQUESTS = ("Python (macos-latest)", "TypeScript (macos-latest)")
 
-def problems(needs: dict, jobs: list[dict], may_skip: tuple[Skip, ...] = MAY_SKIP) -> list[str]:
+
+def problems(
+    needs: dict, jobs: list[dict], may_skip: tuple[Skip, ...] = MAY_SKIP, event: str = "push"
+) -> list[str]:
     """Why this run is not a success, a line for each job. Empty if every job ran and succeeded."""
     others = sorted((job for job in jobs if job["name"] != SELF), key=lambda job: job["name"])
     found = [] if needs and others else ["no jobs are listed, so nothing was checked"]
+    if event != "pull_request":
+        missing = set(NOT_IN_PULL_REQUESTS) - {job["name"] for job in others}
+        found += [f"{name}: missing. Only pull requests leave it out" for name in sorted(missing)]
     for job_id, need in sorted(needs.items()):
         result = need["result"]
         if result == "skipped" and any(skip.job == job_id for skip in may_skip):
@@ -97,7 +106,7 @@ def main() -> int:
     for job in sorted(jobs, key=lambda job: job["name"]):
         state = job["conclusion"] or job["status"]
         print(f"{state:>12} {len(job['steps']):>3} steps  {job['name']}")
-    found = problems(needs, jobs)
+    found = problems(needs, jobs, event=os.environ["GITHUB_EVENT_NAME"])
     for problem in found:
         print(f"::error::{problem}")
     return 1 if found else 0

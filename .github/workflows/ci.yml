@@ -1,5 +1,11 @@
 # Continuous integration for the Sanitaire monorepo.
 #
+# What runs where: Rust, Python and TypeScript are tested on Linux, macOS and Windows, everything
+# else on Linux. A pull request leaves out Python and TypeScript on a Mac, so it waits for one Mac
+# instead of three: GitHub is short of them, and a job can wait an hour or never get one. Rust keeps
+# its Mac, because only the Rust code differs by system. On `main` and in runs started by hand
+# nothing is left out, and `CI OK` fails if one of those two jobs is missing.
+#
 # Hardening: every action is pinned to a full commit SHA (Dependabot bumps the SHA and the
 # trailing version comment together), the default token is read-only (`permissions: {}` here,
 # `contents: read` per job), checkouts don't persist credentials, and caches are only saved from
@@ -74,6 +80,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        exclude: # no Mac for pull requests, as explained at the top
+          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
     defaults:
       run:
         shell: bash
@@ -147,6 +155,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        exclude: # no Mac for pull requests, as explained at the top
+          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
     defaults:
       run:
         shell: bash
