@@ -83,6 +83,14 @@ def problems(
             result = run["conclusion"] or run["status"]
     if result != "success":
         found.append(f"CI has not passed on main for {commit}: {result}")
+    # What was signed stays public, so a second build must not get the same number. GitHub keeps
+    # the runs of a tag even after somebody has deleted the tag and the draft. A job that failed
+    # may have signed before that, and one that never started has no steps.
+    releases = f"actions/workflows/release.yml/runs?event=push&branch=v{version}"
+    for run in ask(releases)["workflow_runs"]:
+        jobs = ask(f"actions/runs/{run['id']}/jobs?filter=all&per_page=100")["jobs"]
+        if any(job["name"] == "Attest" and job["steps"] for job in jobs):
+            found.append(f"Attest ran for {version} already: {run['html_url']}. Take a new number")
     if tag is None:
         return found
     if tag != f"v{version}":

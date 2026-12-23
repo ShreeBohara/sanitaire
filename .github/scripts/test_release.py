@@ -22,6 +22,13 @@ SIGNED = {
             {"run_number": 7, "event": "push", "status": "completed", "conclusion": "success"}
         ]
     },
+    # The run that is asking: its own Attest comes later.
+    "actions/workflows/release.yml/runs?event=push&branch=v0.1.0": {
+        "workflow_runs": [{"id": 1, "html_url": "https://github.com/run/1"}]
+    },
+    "actions/runs/1/jobs?filter=all&per_page=100": {
+        "jobs": [{"name": "Add the checksums and the installer", "steps": [{}]}]
+    },
     "git/ref/tags/v0.1.0": {"object": {"type": "tag", "sha": "t"}},
     "git/tags/t": {
         "object": {"sha": COMMIT},
@@ -32,10 +39,10 @@ SIGNED = {
 
 def checked(tag: str | None = "v0.1.0", version: str = "0.1.0", **changes: dict) -> list[str]:
     """What the check says when GitHub's answers are those above, except for `changes`."""
-    paths = {"main": 0, "ci": 1, "ref": 2, "signature": 3}
-    answers = dict(SIGNED)
+    paths = {"main": 0, "ci": 1, "runs": 2, "jobs": 3, "ref": 4, "signature": 5}
+    answers = {path.replace("v0.1.0", f"v{version}"): answer for path, answer in SIGNED.items()}
     for name, answer in changes.items():
-        answers[list(SIGNED)[paths[name]]] = answer
+        answers[list(answers)[paths[name]]] = answer
     return problems(version, COMMIT, tag, ask=answers.__getitem__)
 
 
@@ -75,6 +82,26 @@ class Check(unittest.TestCase):
         # A pull request's run tests less, even if its branch is called main, as in some forks.
         only_there = [run(1, "success", "pull_request")]
         self.assert_refused(checked(ci={"workflow_runs": only_there}), "it never ran")
+
+    def test_a_signed_number_is_used_up(self) -> None:
+        jobs = [{"name": "Attest", "conclusion": "skipped", "steps": []}]
+        self.assertEqual(checked(jobs={"jobs": jobs}), [])
+        # Even if it failed, in an earlier attempt of the same run, and before there is a new tag.
+        for conclusion in ("success", "failure", "cancelled", None):
+            tried = {"name": "Attest", "conclusion": conclusion, "steps": [{}]}
+            for tag in ("v0.1.0", None):
+                found = checked(tag=tag, jobs={"jobs": [tried, *jobs]})
+                self.assert_refused(found, "Attest ran for 0.1.0 already: https://github.com/run/1")
+        self.assertEqual(checked(runs={"workflow_runs": []}, jobs={"jobs": [tried]}), [])
+
+    def test_looks_for_the_job_that_signs(self) -> None:
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        [signs] = [
+            job
+            for job in re.split(r"^  (?=[\w-]+:$)", workflow, flags=re.M)
+            if "actions/attest@" in job
+        ]
+        self.assertRegex(signs, r"^attest:\n    name: Attest( #.*)?\n")
 
     def test_the_tag_has_to_match_and_be_signed(self) -> None:
         self.assert_refused(checked(version="0.2.0"), "tag is v0.1.0, but Cargo.toml says 0.2.0")

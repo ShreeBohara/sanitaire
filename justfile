@@ -209,7 +209,8 @@ release-tag:
     fi
     read -rp "Sign $tag for ${commit:0:7} and push it? That starts the release. [y/N] " answer
     [ "$answer" = y ]
-    git tag --sign "$tag" --message "Sanitaire ${tag#v}" "$commit"
+    # The tag is not on GitHub, so one that is here is left over from an earlier try.
+    git tag --sign --force "$tag" --message "Sanitaire ${tag#v}" "$commit"
     git push origin "refs/tags/$tag"
 
 # Everything CI runs, locally

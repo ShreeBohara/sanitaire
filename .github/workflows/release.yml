@@ -124,7 +124,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # check out the repository, and look up main and the tag
-      actions: read # see whether CI passed
+      actions: read # see whether CI passed, and whether this version was signed before
     outputs:
       files: ${{ steps.files.outputs.files }}
     steps:
@@ -214,7 +214,7 @@ jobs:
           fi
 
   attest:
-    name: Attest
+    name: Attest # release.py looks for this name
     if: startsWith(github.ref, 'refs/tags/')
     needs: [package, try]
     runs-on: ubuntu-latest
