@@ -26,7 +26,7 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
 
   | Job | What it does | What its token allows |
   |---|---|---|
-  | build, one per system | tests, then builds | reading |
+  | build, one per system | tests, builds, checks that the program needs nothing installed | reading |
   | package | checks the tag, takes only what the build jobs made, writes the checksums and the installer | reading |
   | try, one per system | installs the result, runs the guard's self-test, sees a changed archive refused | nothing |
   | attest | takes only what `package` made, signs a GitHub build attestation for every file | signing |
@@ -37,6 +37,9 @@ able to check it. The guard decides what an agent may do, so a swapped binary is
   - **Linux** gets one static file per processor. It ran on all 14 container images tried. A normal
     build made in a Debian 12 container ran on 8: not on Alpine, Ubuntu 20.04 or Debian 11, which
     Claude Code supports.
+  - **Windows** gets a program with the C runtime inside. Without that, it would start only where
+    Microsoft's Visual C++ package is installed. GitHub's machines have it, so `try` would not
+    notice. `standalone.py` does: it stops a build that asks for more than its system brings.
   - **macOS** is not notarized, which needs a paid Apple account. **Windows** is not signed.
 - **Licenses.** Each archive holds our license and those of everything inside the program: some 300
   libraries, Rust's standard library and, on Linux, the C library musl. Most of them ask for that.
