@@ -25,7 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sanitaire_guard::store::{Store as GuardStore, write_atomic};
+use sanitaire_guard::{
+    engine::now_ms,
+    store::{Store as GuardStore, write_atomic},
+};
 use sanitaire_schema::ActorClaim;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +48,35 @@ struct Pending {
     session: String,
     /// When the next try is due, in milliseconds since the Unix epoch.
     next_ms: u64,
+    /// When this was written.
+    #[serde(default)]
+    at_ms: u64,
+}
+
+/// The longest wait between two tries at a credential that is still valid, in milliseconds.
+pub(crate) const LONGEST_WAIT_MS: u64 = 60_000;
+
+/// The longest wait once it has expired.
+pub(crate) const LONGEST_WAIT_EXPIRED_MS: u64 = 3_600_000;
+
+/// A wait until `due_ms` read from disk, or none if it is longer than any wait gets: then the clock
+/// was wrong when it was written.
+fn believable(due_ms: u64, now_ms: u64, longest_ms: u64) -> u64 {
+    if due_ms > now_ms.saturating_add(longest_ms) {
+        0
+    } else {
+        due_ms
+    }
+}
+
+impl Pending {
+    fn due(&self) -> u64 {
+        let now = now_ms();
+        if self.at_ms > now {
+            return 0;
+        }
+        believable(self.next_ms, now, LONGEST_WAIT_EXPIRED_MS)
+    }
 }
 
 /// A session holding credentials whose revocation may still be requested or finished.
@@ -206,8 +238,21 @@ impl Grant {
             // Only the log entry is missing.
             return Some(now_ms);
         }
-        let retry = revocation.revoked.is_none().then_some(revocation.retry_ms);
+        let retry = revocation
+            .revoked
+            .is_none()
+            .then(|| self.believable(revocation.retry_ms, now_ms));
         retry.into_iter().chain(self.next_probe(now_ms)).min()
+    }
+
+    /// `due_ms`, unless no wait for this credential is that long.
+    pub(crate) fn believable(&self, due_ms: u64, now_ms: u64) -> u64 {
+        let longest = if self.expires_ms <= now_ms {
+            LONGEST_WAIT_EXPIRED_MS
+        } else {
+            LONGEST_WAIT_MS
+        };
+        believable(due_ms, now_ms, longest)
     }
 
     /// When the next probe is due, if it should be probed at all: its revocation is open, and the
@@ -216,7 +261,7 @@ impl Grant {
     pub fn next_probe(&self, now_ms: u64) -> Option<u64> {
         let revocation = self.revocation.as_ref()?;
         (!revocation.closed() && (revocation.revoked.is_some() || self.expires_ms <= now_ms))
-            .then_some(revocation.next_ms)
+            .then(|| self.believable(revocation.next_ms, now_ms))
     }
 }
 
@@ -542,7 +587,7 @@ impl Store {
     pub fn pending_due(&self, session: &str) -> Option<u64> {
         // One that cannot be read is due now.
         read_marker::<Pending>(&self.marker("pending", session))
-            .map_or(Some(0), |pending| pending.map(|pending| pending.next_ms))
+            .map_or(Some(0), |pending| pending.map(|pending| pending.due()))
     }
 
     /// Records when the next try at a session's pending revocations is due, or that it has none.
@@ -557,6 +602,7 @@ impl Store {
                 &Pending {
                     session: session.to_owned(),
                     next_ms,
+                    at_ms: now_ms(),
                 },
             ),
             None => remove(&path),
@@ -571,7 +617,10 @@ impl Store {
             .markers::<Pending>("pending")
             .into_iter()
             .map(|(name, pending)| {
-                pending.map_or((name, 0), |pending| (pending.session, pending.next_ms))
+                pending.map_or((name, 0), |pending| {
+                    let due = pending.due();
+                    (pending.session, due)
+                })
             })
             .collect();
         pending.sort_by_key(|(_, next_ms)| *next_ms);
@@ -582,7 +631,8 @@ impl Store {
     #[must_use]
     pub fn others_wait(&self) -> Option<(u32, u64)> {
         let bytes = fs::read(self.root.join("others-wait")).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let (tries, next_ms) = serde_json::from_slice(&bytes).ok()?;
+        Some((tries, believable(next_ms, now_ms(), LONGEST_WAIT_MS)))
     }
 
     /// Records [`Store::others_wait`]; none if `tries` is 0.

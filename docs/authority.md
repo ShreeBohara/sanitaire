@@ -237,8 +237,8 @@ Nothing runs in the background. What a call could not finish within its budget i
 If neither runs, nobody retries, and the credential works until it expires.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
-has expired. The waits are on disk, so sessions share them. Credentials that are still valid go
-before expired ones.
+has expired. The waits are on disk, so sessions share them. A longer one was written while the clock
+was wrong, and does not count. Credentials that are still valid go before expired ones.
 
 A file of the broker that cannot be read is named, never passed over in silence. A hook call names
 it once per session, whichever session it belongs to. If it is a grant's record, the revocation

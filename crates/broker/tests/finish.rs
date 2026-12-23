@@ -380,8 +380,11 @@ fn another_sessions_unreadable_grant_is_named_once() {
     std::fs::write(grant_path(&fixture, &id), "{").unwrap();
     for session in [earlier, LATER] {
         let first = if session == LATER {
-            // Even if nothing says that there is work to do.
+            // Even if nothing says any more that there is work to do.
             broker.store().set_pending(SESSION, None).unwrap();
+            std::fs::remove_file(queue(&fixture, SESSION)).unwrap();
+            let dir = fixture.env.store().session_dir(SESSION);
+            std::fs::remove_file(dir.join("log.jsonl")).unwrap();
             let start = json!({ "source": "startup" });
             fixture.hook(session, "SessionStart", &start).stdout
         } else {
@@ -579,6 +582,77 @@ fn many_sessions_waiting_on_a_silent_backend_share_one_wait() {
     eprintln!("30 calls, 12 sessions: {attempts} attempts, {slow} slow");
     assert!(attempts >= 2, "it was tried again");
     assert!(slow <= 6, "{slow} of 30 calls waited");
+}
+
+/// The healthy backend's session is done, so there is a reason to go on at the next call.
+#[test]
+fn a_call_that_ran_out_of_time_but_got_somewhere_makes_nobody_wait() {
+    let fixture = Fixture::new();
+    let other = "c2a90e5d-3b71-4f68-9e04-5d6c7b8a9f10";
+    for session in [SESSION, other, LATER] {
+        fixture.start(session);
+    }
+    let healthy = issue_to(&fixture, SESSION, "reports");
+    fixture.read_web_with(SESSION, &NoRevoker);
+    issue_to(&fixture, other, "shop-push");
+    fixture.read_web_with(other, &NoRevoker);
+    github_goes_silent(&fixture);
+    let broker = broker(&fixture);
+    broker.store().set_pending(SESSION, Some(0)).unwrap();
+    broker.store().set_pending(other, Some(1)).unwrap();
+    let started = Instant::now();
+    call(&fixture, LATER);
+    assert!(started.elapsed() > Duration::from_millis(900), "ran out");
+    assert!(verified(&fixture, &healthy));
+    assert_eq!(broker.store().others_wait(), None);
+}
+
+/// No wait is ever longer than an hour, or a minute while the credential is valid. One that is was
+/// written while the clock was wrong, and must not hold a revocation back.
+#[test]
+fn a_wait_written_by_a_wrong_clock_does_not_hold_a_revocation_back() {
+    // The clock was 20 hours ahead, or half an hour.
+    for ahead in [20 * HOUR, HOUR / 2] {
+        let fixture = Fixture::new();
+        fixture.start(LATER);
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        fixture.read_web_with(SESSION, &NoRevoker);
+        github_goes_silent(&fixture);
+        call(&fixture, SESSION);
+        // Back at the working server, and what that failed try wrote, with the clock ahead.
+        let grant_file = std::fs::read_to_string(grant_path(&fixture, &id)).unwrap();
+        let mut failed: Value = serde_json::from_str(&grant_file).unwrap();
+        let silent = failed["issuer"].as_str().unwrap().to_owned();
+        for path in [
+            fixture.env.state.join("broker.toml"),
+            grant_path(&fixture, &id),
+        ] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, text.replace(&silent, &fixture.github.server.url)).unwrap();
+        }
+        let then = now_ms() + ahead;
+        failed = grant(&fixture, &id);
+        assert_eq!(failed["revocation"]["tries"], 1, "{failed}");
+        change(&fixture, &id, |grant| {
+            grant["revocation"]["retry_ms"] = json!(then + 250);
+            grant["revocation"]["next_ms"] = json!(then + 250);
+        });
+        let state = fixture.env.state.join("broker");
+        let mut note = json!({ "session": SESSION, "next_ms": then + 250 });
+        if ahead < HOUR {
+            // An expired credential's wait can be that long, but this one began in the future.
+            note["at_ms"] = json!(then);
+        }
+        std::fs::write(state.join("pending").join(SESSION), note.to_string()).unwrap();
+        std::fs::write(
+            state.join("others-wait"),
+            json!([1, then + 250]).to_string(),
+        )
+        .unwrap();
+        call(&fixture, LATER);
+        assert!(verified(&fixture, &id), "{ahead}: {}", grant(&fixture, &id));
+    }
 }
 
 /// An expired credential harms nobody any more, so one that still works goes first.

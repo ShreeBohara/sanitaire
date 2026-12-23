@@ -865,6 +865,7 @@ impl Broker {
         let deadline = Instant::now() + OTHERS_BUDGET;
         let mut notices = Vec::new();
         let mut unreadable = Unreadable::default();
+        let mut progress = false;
         for session in sessions {
             let left = deadline.saturating_duration_since(Instant::now());
             if left < LEAST_TIME {
@@ -875,12 +876,14 @@ impl Broker {
                 continue;
             }
             let report = self.cascade_locked(lock, &ledger, left, false);
+            progress |= !report.verified.is_empty();
             notices.extend(report.notice_elsewhere());
             unreadable.grants.extend(report.unreadable);
             unreadable.notes.extend(report.damaged);
         }
-        // However many sessions wait on a backend that does not answer, they cost one wait.
-        let tries = if out_of_time(deadline) {
+        // However many sessions wait on a backend that does not answer, they cost one wait. A call
+        // that got somewhere is no reason to wait.
+        let tries = if out_of_time(deadline) && !progress {
             self.store.others_wait().map_or(0, |(tries, _)| tries) + 1
         } else {
             0
@@ -1046,7 +1049,7 @@ impl Broker {
             if revocation.closed() || (accepted && grant.sealed.is_some()) {
                 continue;
             }
-            if !accepted && revocation.retry_ms > now_ms() {
+            if !accepted && grant.believable(revocation.retry_ms, now_ms()) > now_ms() {
                 continue;
             }
             if out_of_time(deadline) {
@@ -1705,7 +1708,11 @@ fn record(probe: &Probe, at_ms: u64) -> ProbeRecord {
 /// The wait after try number `tries`: 250 ms, doubling, at most a minute, or an hour once the
 /// credential has expired.
 fn backoff_ms(tries: u32, expired: bool) -> u64 {
-    let most = if expired { 3_600_000 } else { 60_000 };
+    let most = if expired {
+        store::LONGEST_WAIT_EXPIRED_MS
+    } else {
+        store::LONGEST_WAIT_MS
+    };
     (250u64 << tries.saturating_sub(1).min(14)).min(most)
 }
 
