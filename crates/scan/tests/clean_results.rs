@@ -1504,3 +1504,62 @@ fn a_named_pipe_is_reported_and_not_opened() {
     let report = scan(&root, &Options::default()).unwrap();
     assert_eq!(rules(&report), ["SAN301"]);
 }
+
+#[test]
+fn a_secret_counts_as_left_whatever_command_puts_it_in_a_file() {
+    let agent = "run: claude -p hi --allowedTools \"Bash(cat:*),WebFetch\"";
+    let scan_step = |name: &str, script: &str| {
+        let script = script.replace('\n', "\n  ");
+        let step = format!("env:\n  PASS: ${{{{ secrets.REGISTRY }}}}\nrun: |\n  {script}");
+        with_workflow(name, &issue_steps(&[&step, agent]))
+    };
+    for script in [
+        "sed -i \"s/@pass@/$PASS/\" settings.xml",
+        "sed -Ei.bak \"s/@pass@/${{ secrets.REGISTRY }}/\" settings.xml",
+        "sudo sed --in-place \"s/@pass@/$PASS/\" /etc/app.conf",
+        "perl -i -pe \"s/@pass@/$PASS/\" settings.xml",
+        "yq -i '.auths.pass = strenv(PASS)' auth.yaml",
+        "printf %s \"$PASS\" | dd of=pass",
+        "printf %s \"$PASS\" | base64 -d | openssl pkcs12 -nokeys -out cert.pem",
+        "install -m 600 /dev/stdin pass <<< \"$PASS\"",
+        "sponge pass <<EOF\n$PASS\nEOF",
+        "crudini --set app.ini main pass \"$PASS\"",
+        "copy=$PASS\nprintf %s \"$copy\" > pass",
+        "printf '%s' \"$PASS\" \\\n  > pass",
+        "bash -c \"sed -i s/@pass@/$PASS/ settings.xml\"",
+    ] {
+        let report = scan_step("left-by-command", script);
+        assert_eq!(
+            severity(&report, "SAN103"),
+            Some(Severity::High),
+            "{script}"
+        );
+    }
+    // It is only sent or printed, or the command that changes a file does not have it.
+    for script in [
+        "curl -sS -H \"X-Key: $PASS\" \\\n  https://example.com/a.tgz | tar xz",
+        "npm publish --otp \"$PASS\"",
+        "TOKEN=$PASS ./node_modules/.bin/release",
+        "twine upload -p \"$PASS\" dist/*",
+        "python3 -m twine upload -p \"$PASS\" dist/*",
+        "docker run -e \"PASS=$PASS\" app:test",
+        "if [ -z \"$PASS\" ]; then echo missing >&2; exit 1; fi",
+        "echo \"::add-mask::$PASS\"",
+        "echo \"$PASS\" | sed 's/./& /g'",
+        "sed -i 's/1.0/1.1/' version.txt",
+        "sed -i \"s/@sha@/${{ github.sha }}/\" version.txt",
+        "ssh deploy@example.com \"PASS=$PASS ./restart\"",
+    ] {
+        let report = scan_step("not-left-by-command", script);
+        assert_eq!(severity(&report, "SAN103"), None, "{script}");
+    }
+    // The same in a script of the repository.
+    let step = "run: ./ci/set.sh\nenv:\n  PASS: ${{ secrets.REGISTRY }}";
+    let workflow = issue_steps(&[step, agent]);
+    let files = [
+        (".github/workflows/a.yml", workflow.as_str()),
+        ("ci/set.sh", "sed -i \"s/@pass@/$PASS/\" settings.xml\n"),
+    ];
+    let report = repository("left-by-script", &files);
+    assert_eq!(severity(&report, "SAN103"), Some(Severity::High));
+}

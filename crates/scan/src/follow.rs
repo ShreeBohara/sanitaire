@@ -18,7 +18,8 @@ use serde_json::Value;
 
 use crate::{
     agents::{self, AgentUse},
-    reach, secrets,
+    reach::{self, Fate},
+    secrets,
     shell::{self, Command, Dialect, Vars},
 };
 
@@ -858,13 +859,65 @@ impl<'a> Tracer<'a> {
             vars: &vars,
             depth,
         };
+        let holders = vars
+            .iter()
+            .filter(|(_, values)| values.iter().any(|value| reach::is_secret(value)))
+            .map(|(name, _)| name.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut flows = false;
         for command in &script.commands {
             if self.repo.is_spent() {
                 break;
             }
+            if !holders.is_empty() || source.contains("${{") {
+                flows = self.secret_flows(command, &holders, flows);
+            }
             self.command(command, &context);
         }
         script.open
+    }
+
+    /// Notes whether a command may leave a secret in a file. Returns whether it prints one, which
+    /// the next command of its pipe reads; `flows` says so of the command before it. `holders` are
+    /// the variables with a secret.
+    fn secret_flows(&mut self, command: &Command, holders: &BTreeSet<&str>, flows: bool) -> bool {
+        let size = command.words.iter().chain(&command.stdin);
+        self.repo.spend(size.map(|text| text.len() + 16).sum());
+        let mut words = command.words.clone();
+        for _ in 0..24 {
+            match unwrap(&words) {
+                Some(inner) => words = inner,
+                None => break,
+            }
+        }
+        let Some((first, args)) = words.split_first() else {
+            return false;
+        };
+        // `TOKEN=… program` only puts it in the environment.
+        let has_secret = |text: &String| {
+            reach::is_secret(text) || variables(text).any(|name| holders.contains(name))
+        };
+        if !(command.piped && flows || args.iter().chain(&command.stdin).any(has_secret)) {
+            return false;
+        }
+        let program = agents::program_name(first);
+        // What these run is followed. Code among the arguments may do anything: `perl -pi -e`.
+        let code = |word: &String| {
+            word.starts_with('-') && word.len() > 1 && !["-m", "-u"].contains(&word.as_str())
+        };
+        let interpreter = INTERPRETERS.contains(&program) || program.starts_with("python");
+        let followed = SHELLS.contains(&program)
+            || (interpreter && !args.first().is_some_and(code))
+            || ["make", "gmake", "just", "source", "."].contains(&program)
+            || agents::started_by(&words).is_some()
+            || (first.contains('/') && self.find(first).is_ok());
+        let fate = if followed && command.outputs.is_empty() {
+            Fate::Printed
+        } else {
+            reach::fate(program, args, &command.outputs)
+        };
+        self.out.keeps |= fate == Fate::Kept;
+        fate != Fate::Sent
     }
 
     /// Reads commands from `file` (a package.json or a Makefile), which run in its directory.
@@ -1671,12 +1724,12 @@ static HERE_DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<<-?\s*\\?["']?([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid pattern")
 });
 
-/// Matches the uses of variables: `$NAME`, `${NAME`, `$env:NAME`, `%NAME%`, `env.NAME`, and the
+/// Matches the uses of variables: `$NAME`, `${NAME`, `$env:NAME`, `%NAME%`, `env.NAME`, `env(NAME)`, `$ENV{NAME}`, and the
 /// quoted names that programs look up.
 #[allow(clippy::expect_used)]
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:\$\{?env[.:]|\benv\.|\$\{?|%)([A-Za-z_][A-Za-z0-9_]*)|["']([A-Za-z_][A-Za-z0-9_]*)["']"#,
+        r#"(?:\$\{?env[.:]|\benv\.|env\(|\$ENV\{|\$\{?|%)([A-Za-z_][A-Za-z0-9_]*)|["']([A-Za-z_][A-Za-z0-9_]*)["']"#,
     )
     .expect("valid pattern")
 });

@@ -51,13 +51,183 @@ static DENIED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid pattern")
 });
 
+/// An expression with a secret: `${{ secrets.NAME }}`, the job's own token, or an output of an
+/// earlier step that is named like one.
+#[allow(clippy::expect_used)]
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\$\{\{[^}]*(?:\bsecrets\b|\bgithub\.token\b",
+        r"|\bsteps\.[\w-]+\.outputs\.[\w-]*(?:token|password|secret|credential|key))",
+    ))
+    .expect("valid pattern")
+});
+
+/// Whether a text holds a secret once GitHub has filled in its expressions.
+#[must_use]
+pub fn is_secret(text: &str) -> bool {
+    SECRET.is_match(text)
+}
+
+/// Programs that print what they are given, or only look at it. It reaches a file through a
+/// redirection or the next command.
+const PRINTS: &[&str] = &[
+    "echo",
+    "printf",
+    "cat",
+    "base64",
+    "jq",
+    "grep",
+    "egrep",
+    "rg",
+    "cut",
+    "tr",
+    "head",
+    "tail",
+    "sort",
+    "uniq",
+    "wc",
+    "sha256sum",
+    "shasum",
+    "md5sum",
+    "diff",
+    "test",
+    "[",
+    "[[",
+    "case",
+    "for",
+    "read",
+    "export",
+    "declare",
+    "local",
+    "readonly",
+    "typeset",
+    "set",
+    "unset",
+    "return",
+    "exit",
+    "true",
+    "false",
+    ":",
+    "sleep",
+    "ls",
+    "rm",
+    "mkdir",
+    "touch",
+    "which",
+    "type",
+    "write-host",
+    "write-output",
+    "basename",
+    "dirname",
+    "realpath",
+    "eval",
+    "envsubst",
+];
+
+/// Programs that print what they are given unless a flag has them change a file in place.
+const EDITS: &[&str] = &["sed", "gsed", "yq", "sd"];
+
+/// Programs that send what they are given to a service. What they print is its answer.
+const SENDS_TO_SERVICE: &[&str] = &[
+    "curl",
+    "wget",
+    "http",
+    "https",
+    "gh",
+    "glab",
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "cargo",
+    "twine",
+    "uv",
+    "poetry",
+    "gem",
+    "mvn",
+    "gradle",
+    "gradlew",
+    "docker",
+    "podman",
+    "buildah",
+    "skopeo",
+    "cosign",
+    "kubectl",
+    "helm",
+    "aws",
+    "gcloud",
+    "az",
+    "vercel",
+    "netlify",
+    "wrangler",
+    "flyctl",
+    "fly",
+    "firebase",
+    "heroku",
+    "railway",
+    "supabase",
+    "codecov",
+    "sentry-cli",
+    "ssh",
+    "sshpass",
+    "psql",
+    "mysql",
+    "redis-cli",
+    "nc",
+    "mail",
+    "sendmail",
+];
+
+/// Where a secret goes that a command is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// Perhaps into a file, where it stays.
+    Kept,
+    /// Into what the command prints.
+    Printed,
+    /// To a service.
+    Sent,
+}
+
+/// What `program` does with a secret in its arguments or its input. Of a program that is not known
+/// to only print or send it, it is assumed that it can end up in a file.
+#[must_use]
+pub fn fate(program: &str, args: &[String], outputs: &[String]) -> Fate {
+    let program = program.to_ascii_lowercase();
+    let known = |list: &[&str]| list.contains(&program.as_str());
+    let in_place = |word: &String| {
+        word.starts_with("--in")
+            || (word.starts_with('-')
+                && !word.starts_with("--")
+                && word.chars().take_while(|c| *c != '.').any(|c| c == 'i'))
+    };
+    if known(SENDS_TO_SERVICE) {
+        Fate::Sent
+    } else if outputs.iter().any(|file| is_kept_file(file))
+        || !(known(PRINTS) || known(EDITS))
+        || (known(EDITS) && (program == "sd" || args.iter().any(in_place)))
+    {
+        Fate::Kept
+    } else {
+        Fate::Printed
+    }
+}
+
+/// Whether output to `file` stays on the runner, where other steps can read it.
+fn is_kept_file(file: &str) -> bool {
+    !file.starts_with("/dev/")
+        // `>&2` and `>&-` name a stream.
+        && !file.chars().all(|c| c.is_ascii_digit() || c == '-')
+        && !file.contains("GITHUB_OUTPUT")
+        && !file.contains("GITHUB_STEP_SUMMARY")
+}
+
 /// Whether a line writes to a file, other than those that only hold a step's output.
 fn redirects(line: &str) -> bool {
-    REDIRECT.captures_iter(line).any(|hit| {
-        !hit[1].starts_with("/dev/")
-            && !hit[1].contains("GITHUB_OUTPUT")
-            && !hit[1].contains("GITHUB_STEP_SUMMARY")
-    })
+    REDIRECT
+        .captures_iter(line)
+        .any(|hit| is_kept_file(&hit[1]))
 }
 
 /// Whether a script that some step runs may keep a secret in a file or in `$GITHUB_ENV`.
