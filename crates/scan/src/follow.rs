@@ -163,7 +163,7 @@ pub enum Language {
 #[allow(clippy::expect_used)]
 static STARTS_PROGRAMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)(?:exec|spawn|fork|\bwrite|append)\w*\s*[(\[]|\bexec\s*\.|\$`|\bimport\b\s*[({\w*]",
+        r"(?i)(?:exec|spawn|fork|write|append)\w*\s*[(\[]|\bexec\s*\.|\$`|\bimport\b\s*[({\w*]",
         r"|\brequire\([^)]*(?:child|exec|shell|zx|sdk|agent|cli|claude|codex|gemini|copilot)",
         r"|exportVariable",
     ))
@@ -903,7 +903,8 @@ impl<'a> Tracer<'a> {
     /// the variables with a secret.
     fn secret_flows(&mut self, command: &Command, holders: &BTreeSet<&str>, flows: bool) -> bool {
         let size = command.words.iter().chain(&command.stdin);
-        self.repo.spend(size.map(|text| text.len() + 16).sum());
+        self.repo
+            .spend(4 * size.map(|text| text.len() + 16).sum::<usize>());
         let mut words = command.words.clone();
         for _ in 0..24 {
             match unwrap(&words) {
@@ -918,7 +919,11 @@ impl<'a> Tracer<'a> {
         let has_secret = |text: &String| {
             reach::is_secret(text) || variables(text).any(|name| holders.contains(name))
         };
-        if !(command.piped && flows || args.iter().chain(&command.stdin).any(has_secret)) {
+        // Quotes inside an expression split it: `'${{ secrets['NAME'] }}'`.
+        if !(command.piped && flows
+            || args.iter().chain(&command.stdin).any(has_secret)
+            || reach::is_secret(&args.join(" ")))
+        {
             return false;
         }
         let program = agents::program_name(first);
@@ -1848,7 +1853,7 @@ fn unexplained_agents(repo: &Repo, source: &str) -> Vec<Line> {
             && let Some((body, tail)) = document(rest, &hit[1])
             && let Some(files) = only_text(line, true)
         {
-            if repo.spend(tail.len()) && runs_what_it_stores(line, tail) {
+            if repo.spend(8 * tail.len()) && runs_what_it_stores(line, tail) {
                 for line in body.lines().filter(|line| names_agent(line)) {
                     Line::add(&mut found, line, None);
                 }
@@ -1909,8 +1914,8 @@ static STORES: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid pattern")
 });
 
-/// Whether `line` keeps a here-document in a variable that a command in `later` may run, such as
-/// `eval "$X"`, `echo "$X" | sh` or `$X`.
+/// Whether `line` keeps a here-document in a variable that `later` may run, as `eval "$X"` does. It
+/// may, unless every use of the variable only takes it as text.
 fn runs_what_it_stores(line: &str, later: &str) -> bool {
     let Some(name) = STORES
         .captures(line)
@@ -1918,17 +1923,14 @@ fn runs_what_it_stores(line: &str, later: &str) -> bool {
     else {
         return false;
     };
-    later.lines().any(|line| {
-        variables(line).any(|used| used == name.as_str())
-            && (line.trim_start().trim_start_matches('"').starts_with('$')
-                || line
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
-                    .any(|word| {
-                        word == "eval"
-                            || word == "source"
-                            || SHELLS.contains(&word)
-                            || TAKES_COMMAND.contains(&word)
-                    }))
+    let joined = later.replace("\\\n", " ");
+    let mut uses = joined
+        .lines()
+        .filter(|line| variables(line).any(|used| used == name.as_str()));
+    uses.any(|line| {
+        line.trim_start().trim_start_matches('"').starts_with('$')
+            || only_text(line, false)
+                .is_none_or(|files| !files.is_empty() && may_run(&files, &joined))
     })
 }
 

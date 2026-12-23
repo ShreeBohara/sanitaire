@@ -1528,6 +1528,7 @@ fn a_secret_counts_as_left_whatever_command_puts_it_in_a_file() {
         "printf '%s' \"$PASS\" \\\n  > pass",
         "bash -c \"sed -i s/@pass@/$PASS/ settings.xml\"",
         "sed -i \"s/@pass@/${{ format('{0}', secrets.REGISTRY) }}/\" settings.xml",
+        "sed -i 's/@pass@/${{ secrets['REGISTRY'] }}/' settings.xml",
         "helm template app --set \"pass=$PASS\" \\\n  > app.yaml",
         "printf %s \"$PASS\" > /dev/shm/pass",
         "python3 -m keyring set registry \"$PASS\"",
@@ -1578,6 +1579,8 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
          gh pr comment 1 --body-file reply.md",
         "cat <<\"END\" > reply.md\nRun $(claude -p fix) yourself.\nEND\ngh pr comment 1 -F reply.md",
         "TEXT=$(cat <<\\END\nMade with `claude -p`\nEND\n)\ngh pr create -t x --body \"$TEXT\"",
+        "TEXT=$(cat <<'END'\nRun `claude -p fix`.\nEND\n)\ngh pr create -t x \\\n  --body \"$TEXT\"\nbash ./done.sh",
+        "TEXT=$(cat <<'END'\nRun `claude -p fix`.\nEND\n)\necho \"$TEXT\" > a.md\ngh pr comment 1 -F a.md",
         "gh pr create -t x --body \"$(cat <<'END'\nMade with `claude -p`\nEND\n)\"",
     ]
     .iter()
@@ -1599,6 +1602,8 @@ fn a_quoted_here_document_is_text_unless_something_runs_it() {
         "X=$(cat <<'END'\nclaude -p hi\nEND\n)\neval \"$X\"",
         "X=\"$(cat <<'END'\ny=$(claude -p hi)\nEND\n)\"\necho \"$X\" | bash",
         "read -r -d '' X <<'END'\nclaude -p hi\nEND\nssh build@example.com \"$X\"",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\necho \"$X\" > go.sh\nbash go.sh",
+        "X=$(cat <<'END'\nclaude -p hi\nEND\n)\nY=$X\nbash -c \"$Y\"",
         // Without quotes the shell itself runs it.
         "cat > reply.md <<END\nRun `claude -p fix`.\nEND",
     ]
@@ -1640,6 +1645,7 @@ fn a_github_script_that_only_writes_about_an_agent_does_not_run_it() {
         "const { $ } = await import('zx')\nawait $`claude -p hi`",
         "const sdk = require('@anthropic-ai/claude-agent-sdk')\nsdk.query({ prompt: 'hi' })",
         "require('fs').writeFileSync('go.sh', 'claude -p hi')",
+        "require('fs').createWriteStream('go.sh').end('claude -p hi')",
         "const out = await exec.getExecOutput('claude', ['-p', 'hi'])",
         "const { query } = require('@anthropic-ai/claude-code')\nquery({ prompt: 'hi' })",
         "core.exportVariable('COMMAND', 'claude -p hi')",

@@ -211,8 +211,10 @@ What it does not see:
   - by a custom `shell:`;
   - by `npm-run-all`, Make's `$(shell …)`, a `gh alias`, or text piped into `ssh` or a container;
   - by a script of the repository that a step edits first, such as with `sed -i`;
-  - from a script that an earlier step wrote, if the step that runs it names it through a variable or
-    a function, or gives it to a program that reads its commands from a file, such as `parallel`.
+  - from a script that another step writes, if the script starts the agent through `npx`, a variable
+    or a function, or splits its command over several lines. The same if the step that runs it names
+    it through a variable, or gives it to a program that reads commands from a file, such as
+    `parallel`.
 - **Some local files.** Taskfiles and other task runners get a note, and so do `go run` and
   `cargo run`. Another program in a compiled language gets none, and a file over 4 MiB is not read.
   Scripts and workflows that grow too large, or call each other too deeply, are read in part and get
