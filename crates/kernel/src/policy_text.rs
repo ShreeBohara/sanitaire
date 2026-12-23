@@ -24,8 +24,10 @@ const MAX_ID: usize = spiffe::MAX_ID_BYTES;
 /// Most brackets that may be open at once.
 const MAX_NESTING: usize = 32;
 
-/// Most opening brackets and `if`s in one policy, closed again or not. They cost Cedar's parser more
-/// than operators do. Of these, a `{` and an `if` cost the most, so each counts twice.
+/// Most opening brackets and `if`s in one policy. After a syntax error, Cedar's parser goes on: for
+/// each further token, it tries every place where an expression could begin. Only brackets and `if`s
+/// add such places. A `{` and an `if` add the most, so each counts twice. A closed bracket still
+/// counts, because the parser can go back into it.
 const MAX_BRACKETS: usize = 64;
 
 /// Most operators, opening brackets and `if`s in one policy. Operators in a row nest as well:
@@ -356,6 +358,26 @@ mod tests {
         // Cedar's parser reads what stands to the left of an `is` only once.
         let left = format!("[{}]", vec!["(true)"; 50].join(", "));
         check(&policy(&format!("{left} is Sanitaire::Tool"))).unwrap();
+    }
+
+    #[test]
+    fn a_text_full_of_mistakes_is_refused_before_cedar_reads_it() {
+        // For each `)`, Cedar's parser would try every place where an expression could begin. Each of
+        // these parts adds some, whether its brackets are closed or not.
+        for (part, fit) in [
+            ("if true then true else ", 30),
+            ("[] true, ", 61),
+            ("{} true: true, ", 30),
+        ] {
+            let text = |times: usize, length: usize| {
+                let whole = policy(&part.repeat(times));
+                format!("{:)<length$}", whole.trim_end_matches("};\n"))
+            };
+            let error = refusal(&text(fit, 2000));
+            assert!(error.contains("unexpected token"), "{part}: {error}");
+            let error = refusal(&text(fit + 1, MAX_LENGTH));
+            assert!(error.contains("holds too many brackets"), "{part}: {error}");
+        }
     }
 
     #[test]

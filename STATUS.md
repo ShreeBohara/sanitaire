@@ -161,10 +161,11 @@ Never committed; ask the owner before any new download or paid API call.
 - **2026-12-23, policies (ADR-0028):**
   - Policies added to the baseline are limited before Cedar reads them: their length together, the length
     of each name and string, and the brackets, `if`s and operators in each policy. Brackets and `if`s have
-    a limit of their own, because they cost Cedar's parser more. What stands to the left of an `is` counts
-    twice among the operators and in the length, because Cedar reads it twice. The error names the limit.
-    Two new conformance vectors, `policy-limits.json` and `policy-lengths.json`, hold every binding to the
-    same limits.
+    a limit of their own: after a syntax error, Cedar's parser tries every place where an expression could
+    begin, and they add such places. What stands to the left of an `is` counts twice among the operators
+    and in the length, because Cedar reads it twice. The error names the limit. Two new conformance
+    vectors, `policy-limits.json` and `policy-lengths.json`, hold every binding to the same limits.
+  - The limits fit the parser of Cedar 4.14.1. After an update of Cedar, measure the costliest texts again.
   - Cedar parses and validates on a thread of its own, so the caller's stack makes no difference.
     Decisions stay on the caller's thread.
   - The error does not say which file a policy came from: the kernel gets text, not files. The guard joins

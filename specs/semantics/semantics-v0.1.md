@@ -431,8 +431,10 @@ reads them quickly. A kernel MUST refuse them, before it parses them, if they ex
   Cedar reads `a is T in E` as `a is T && a in E`. Nested ones double again. The left side begins behind
   the innermost open bracket, or behind the last `&&`, `||`, `,`, `:`, `if`, `then` or `else` that stands
   directly in it. Outside of all brackets, an `is` has no left side.
-- The limit of 64 counts every opening bracket of a policy, whether it is closed again or not. What
-  stands to the left of an `is` counts once here.
+- The limit of 64 counts every opening bracket of a policy, whether it is closed again or not: after a
+  syntax error, Cedar's parser goes on, and for each further token it tries every place where an
+  expression could begin, also in brackets that are closed. What stands to the left of an `is` counts
+  once here.
 - An entity's id is a string directly behind `::`. The length of a string is that of the text between its
   quotes, as written.
 - The text is split as Cedar splits it: a `!=` holds no `!`, a `::` no `:`, and neither a string nor a

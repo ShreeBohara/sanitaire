@@ -119,9 +119,12 @@ reads it:
 | Operators, opening brackets and `if`s in one policy | 200 |
 
 The operators are `&&`, `||`, `!`, `+`, `-`, `*`, `.` and `is`. What stands to the left of an `is` counts
-twice in the operators and in the length, because Cedar reads `a is T in E` as `a is T && a in E`. Brackets
-and `if`s have a limit of their own as well, because they cost Cedar's parser more than operators do. What
+twice in the operators and in the length, because Cedar reads `a is T in E` as `a is T && a in E`. What
 strings and comments hold does not count as brackets or operators.
+
+Brackets and `if`s have a limit of their own as well. After a syntax error, Cedar's parser goes on: for each
+further token, it tries every place where an expression could begin. Only brackets and `if`s add such places,
+and a bracket does so even when it is closed.
 
 If anything exceeds a limit, the kernel accepts none of the added policies. The error names the limit, and
 the line unless the whole text is too long. A long condition can be made shorter:

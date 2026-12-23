@@ -32,9 +32,10 @@ Reading them should stay quick too: a kernel reads them whenever it starts.
   and in the length. A text then costs no more than it would if it were written out. In a row, as in
   `a is A in x || b is B in y`, each test counts for itself, and 99 of them fit into one policy. A plain
   `is` counts the same, because the check reads the text only once and does not look ahead for the `in`.
-- **Brackets and `if`s have a limit of their own,** because they cost Cedar's parser more than operators do.
-  Of these, a `{` and an `if` cost the most, so each counts twice. A bracket counts whether it is closed
-  again or not. What stands to the left of an `is` counts once here.
+- **Brackets and `if`s have a limit of their own.** After a syntax error, Cedar's parser goes on: for each
+  further token, it tries every place where an expression could begin. Only brackets and `if`s add such
+  places. A `{` and an `if` add the most, so each counts twice. A closed bracket still counts, because the
+  parser can go back into it. What stands to the left of an `is` counts once here.
 - **Names and strings are limited one by one.** Matching two of them can take time in the product of their
   lengths, so a few long ones could cost more than the rest of the text. An id may be longer, so that a
   policy can name every agent that has a SPIFFE ID.
@@ -63,9 +64,10 @@ Reading them should stay quick too: a kernel reads them whenever it starts.
 - **A long chain has to be split.** Two `forbid` policies mean the same as one with `||`. A set can also
   replace the chain: `resource in [a, b, c]`. A policy has room for 30 calls such as
   `x.isInRange(ip("…"))`, which hold two brackets each. The facts that a policy can test hold no addresses.
-- **Reading stays quick.** The costliest texts we found within the limits are full of errors. They took
-  about 0.5 s of CPU time in an optimized build on an Apple M3 Pro. Policies without errors took up to
-  0.05 s. No text we tried needed more than 50 MiB of memory.
+- **Reading stays quick.** The costliest texts we found within the limits are full of errors. They took 0.4
+  to 0.6 s of CPU time in an optimized build on an Apple M3 Pro, depending on its load. Policies without
+  errors took up to 0.05 s. No text we tried needed more than 50 MiB of memory. The limit of 64 fits the
+  parser of Cedar 4.14.1, so a new version has to be measured again.
 - **The line counts through all added policies.** A caller that joins several files has to say which one
   is meant.
 
