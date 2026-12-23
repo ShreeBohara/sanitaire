@@ -129,8 +129,8 @@ pub struct Grant {
     /// Its revocation, once requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation: Option<Revocation>,
-    /// Why it was never handed out, if recording it failed. The holder's log may name it all the
-    /// same, so the record stays and a request to revoke it can be carried out.
+    /// Why it was never handed out, if recording it failed. Its revocation is requested then. The
+    /// holder's log names it only if recording it went wrong halfway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
     /// The principal its holder acts for, from the holder's delegation (§5.5).
@@ -197,7 +197,8 @@ pub struct Revocation {
     /// nothing, and only a probe that sees it dead does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_after_expiry_ms: Option<u64>,
-    /// Whether what settled it (the probe that saw it dead, or why there is no proof) is in the holder's evidence log. Until then it stays queued.
+    /// Whether what settled it (the probe that saw it dead, or why there is no proof) is in the
+    /// holder's evidence log, if that names the credential at all. Until then it stays queued.
     #[serde(default)]
     pub logged: bool,
 }

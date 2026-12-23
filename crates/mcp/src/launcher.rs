@@ -423,6 +423,17 @@ impl Launcher {
         )))
     }
 
+    /// Whether a credential minted for the session, but never handed out, may still work.
+    fn refused_open(&self) -> bool {
+        let (Some(broker), Some(session)) = (&self.broker, &self.held.session) else {
+            return false;
+        };
+        let (grants, _) = broker.store().session_grants(session);
+        grants
+            .iter()
+            .any(|grant| grant.failed.is_some() && grant.pending())
+    }
+
     /// The records of what the current server holds, or which one is damaged or gone.
     fn records(&self) -> Result<Vec<Grant>, String> {
         self.broker
@@ -515,7 +526,8 @@ impl Launcher {
         if live.is_empty() {
             let dead = self
                 .records()
-                .is_ok_and(|grants| grants.iter().all(Grant::verified));
+                .is_ok_and(|grants| grants.iter().all(Grant::verified))
+                && !self.refused_open();
             return if dead {
                 " were revoked (they had been revoked already)"
             } else {

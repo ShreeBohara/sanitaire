@@ -148,7 +148,9 @@ against that rule, we found places where it does not hold:
   35 µs in the same debug build.
 - **Issuing does not lock the session while it waits for a server.** A renewal happens in the middle of
   the work, and would block its hooks. As in the gateway (ADR-0019), the gate is asked before minting,
-  and again when the grant is recorded. A credential refused then is revoked and never handed out.
+  and again when the grant is recorded. A credential refused then is never handed out.
+  Its revocation stays open until a probe shows it dead, like any other. The log never named it, so
+  only the broker's own record can say so: it is in no log and no receipt.
 - **A stateful server restarts about once per credential lifetime,** unless `--no-renew` is set.
 - **A server is known by its address.** Another one put behind the same address, which also accepts the
   broker's own token or key, would still be believed.

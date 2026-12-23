@@ -165,9 +165,12 @@ The guard denies agents `issue`, `revoke`, `verify`, `doctor` and `sanitaire mcp
    `derives` edge from the configured credential (or the parent grant), and the gate's decision
    makes the holder hold it. The session is not locked while the credential is minted, so a slow
    server holds up no hook. Instead the gate is asked again here, with the session locked until the
-   grant is recorded. If the holder became exposed in between, or recording fails, the credential is
-   revoked again, and nobody ever receives it. The broker keeps its record of the grant, which
-   `status` shows as never handed out, so a request in the log can still be carried out.
+   grant is recorded. If the holder became exposed in between, or recording fails, nobody ever
+   receives the credential, and its revocation is requested at once. It is tried right away. Until a
+   probe shows the credential dead it stays open like any other: later hook calls and `broker verify`
+   go on with it, and `broker revoke` works on it. Unless recording failed halfway, the log never
+   named the credential, so neither the log nor a receipt says what became of it. The broker's own
+   record does, and `status` shows it.
 
 Because each grant is its own node, fencing a holder revokes that holder's grants and what was
 derived from them, not every grant minted under the same configuration.
@@ -248,9 +251,9 @@ revocation stays open until the file can be read again, and `broker status`, `br
 `broker verify` name it and exit 1 for every session, because nothing says whose it is. Restore the
 file. If you cannot, revoke the credential at its issuer, or wait until it has expired, and delete
 the file. If it is one of the broker's notes of what is left to do, that session's work is gone
-through again and the note rewritten. Two things only the hooks of the session concerned and `broker
-verify` report: a `broker.toml` that cannot be read, and a requested revocation whose record is
-gone. Other sessions' hooks say nothing about them.
+through again and the note rewritten. Other sessions' hooks say nothing about two things: a
+`broker.toml` that cannot be read, and a requested revocation whose record is gone. The hooks of the
+session concerned and `broker verify` report both.
 
 A call with nothing to do pays for a few file checks. Once per session, a call also looks through the
 logs of other sessions that still hold credentials, for requests that a killed hook never queued. A

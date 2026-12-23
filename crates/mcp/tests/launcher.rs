@@ -9,7 +9,10 @@ mod common;
 #[path = "../../broker/tests/support/mod.rs"]
 mod support;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::{Client, FakeSpawner, is_error, text};
 use sanitaire_broker::Broker;
@@ -578,5 +581,31 @@ fn a_revocation_that_is_not_proven_is_not_called_done() {
     assert_eq!(fixture.github.live_tokens(), 1);
     let refused = text(&client.call("whoami"));
     assert!(refused.contains("that is not proven"), "{refused}");
+    client.close();
+}
+
+/// Its old credential is dead by then, but the new one, which the server never got, may work.
+#[test]
+fn a_new_credential_that_could_not_be_revoked_is_not_called_revoked() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let mut client = Client::start(launcher(&fixture, SESSION), FakeSpawner::default());
+    client.handshake();
+    client.call("whoami");
+    expire_in(&fixture, 4 * 60_000);
+    let exposed = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        exposed.read_web(SESSION);
+        exposed.github.state.lock().unwrap().fail_revokes = 1;
+    }));
+    let refused = text(&client.call("whoami"));
+    assert_eq!(fixture.github.live_tokens(), 1);
+    assert!(refused.contains("that is not proven"), "{refused}");
+    // Any later hook call goes on with it.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fixture.hook(SESSION, "Stop", &json!({ "stop_hook_active": false }));
+    assert_eq!(fixture.github.live_tokens(), 0);
+    let refused = text(&client.call("whoami"));
+    assert!(refused.contains("had been revoked already"), "{refused}");
     client.close();
 }

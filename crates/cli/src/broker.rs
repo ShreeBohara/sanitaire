@@ -176,6 +176,9 @@ fn status(env: &Env, session: Option<&str>, json: bool) -> Result<()> {
         if let Some(parent) = &grant.parent {
             println!("    derived from {parent}");
         }
+        if let Some(why) = &grant.failed {
+            say!("    never handed out: {why}");
+        }
         if grant.verified() {
             println!("    a probe showed it dead{}", after(grant.zombie_ms()));
         } else if let Some(probe) = grant
@@ -404,9 +407,14 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
                 .any(|revoked| revoked.credential == grant.node)
         {
             unproven.push(format!(
-                "{}: {}, says the broker's record. The log no longer shows it",
+                "{}: {}, says the broker's record. The log {} shows it",
                 grant.node,
-                grant.status(now)
+                grant.status(now),
+                if grant.failed.is_some() {
+                    "never"
+                } else {
+                    "no longer"
+                }
             ));
         }
     }

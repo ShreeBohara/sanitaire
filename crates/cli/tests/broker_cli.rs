@@ -535,3 +535,41 @@ fn verify_finds_a_request_without_the_sessions_record() {
     assert!(output.contains(SESSION), "{output}");
     assert!(!output.contains("no revocation is open"), "{output}");
 }
+
+/// The log never names a credential that was refused after it was minted.
+#[test]
+fn verify_and_status_show_a_refused_credential_that_may_still_work() {
+    let fixture = std::sync::Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let exposed = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        exposed.read_web(SESSION);
+        exposed.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    }));
+    let refused = Broker::open(&fixture.env)
+        .unwrap()
+        .unwrap()
+        .issue(&IssueRequest {
+            credential: "shop-push".to_owned(),
+            session: SESSION.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        });
+    assert!(refused.is_err());
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        assert!(
+            output.contains("credential://broker/shop-push/"),
+            "{output}"
+        );
+    }
+    let (_, output) = run(&fixture, &["broker", "status"]);
+    assert!(output.contains("revocation requested"), "{output}");
+    assert!(output.contains("never handed out"), "{output}");
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    let (success, output) = run(&fixture, FOR_ALL);
+    assert!(success, "{output}");
+    assert_eq!(fixture.github.live_tokens(), 0);
+}

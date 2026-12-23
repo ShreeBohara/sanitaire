@@ -19,6 +19,7 @@ use std::{
 use sanitaire_broker::{
     Broker, BrokerRevoker, CredentialRequest, IssueRequest,
     ledger::{GuardSession, Issue, Issuing, Ledger},
+    receipt,
 };
 use sanitaire_guard::{
     NoRevoker,
@@ -251,10 +252,11 @@ fn a_run_says_whether_it_read_the_log() {
     assert!(!broker(&fixture).cascade(SESSION, BUDGET).log_read);
 }
 
-/// A session whose log takes the grant, and then reports that it did not.
-struct FailsAfterRecording<'a>(GuardSession<'a>);
+/// A session whose log takes the grant, and then reports that it did not. With something to do
+/// first, it does that and does not take the grant at all.
+struct FailsAfterRecording<'a>(GuardSession<'a>, Option<&'a dyn Fn()>);
 
-struct Failing<'a>(Box<dyn Issuing + 'a>);
+struct Failing<'a>(Box<dyn Issuing + 'a>, Option<&'a dyn Fn()>);
 
 impl Issuing for Failing<'_> {
     fn holder(&self) -> &str {
@@ -264,7 +266,11 @@ impl Issuing for Failing<'_> {
         self.0.delegation()
     }
     fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
-        self.0.record(journal)?;
+        if let Some(first) = self.1 {
+            first();
+        } else {
+            self.0.record(journal)?;
+        }
         Err("the disk is full".to_owned())
     }
 }
@@ -274,7 +280,7 @@ impl Ledger for FailsAfterRecording<'_> {
         self.0.id()
     }
     fn begin_issue(&self, issue: &Issue) -> Result<Box<dyn Issuing + '_>, String> {
-        Ok(Box::new(Failing(self.0.begin_issue(issue)?)))
+        Ok(Box::new(Failing(self.0.begin_issue(issue)?, self.1)))
     }
     fn revoke_credentials(&self, ids: &[String], backend: &str) -> Result<Vec<String>, String> {
         self.0.revoke_credentials(ids, backend)
@@ -306,7 +312,7 @@ fn a_grant_the_log_names_although_recording_it_failed_can_still_be_revoked() {
     let broker = broker(&fixture);
     let error = broker
         .issue_in(
-            &FailsAfterRecording(GuardSession::new(&fixture.env, SESSION)),
+            &FailsAfterRecording(GuardSession::new(&fixture.env, SESSION), None),
             &CredentialRequest {
                 credential: "shop-push".to_owned(),
                 holder: None,
@@ -318,11 +324,174 @@ fn a_grant_the_log_names_although_recording_it_failed_can_still_be_revoked() {
     assert!(error.contains("it was revoked again"), "{error}");
     let kept = broker.store().read_grants().0;
     assert_eq!(kept.len(), 1, "its record is kept");
-    assert_eq!(kept[0].status(now_ms()), "never handed out");
-
-    fixture.read_web(SESSION);
+    assert!(kept[0].failed.is_some());
     assert!(verified(&fixture, &kept[0].id));
+
+    // The log names it all the same, so the fence asks for it, and the log then has the proof.
+    fixture.read_web(SESSION);
+    assert_eq!(broker.still_open().0, []);
+    let standing = broker.standing(SESSION).unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
     assert_eq!(receipts(&fixture), 1);
+}
+
+/// Exposes the session while GitHub mints it a credential, and lets the first `failing` tries to
+/// revoke that fail. Returns the refusal and the grant's id.
+fn refused_after_minting(fixture: &Arc<Fixture>, failing: usize) -> (String, String) {
+    let exposed = fixture.clone();
+    *fixture.github.at_mint.lock().unwrap() = Some(Box::new(move || {
+        exposed.read_web_with(SESSION, &NoRevoker);
+        exposed.github.state.lock().unwrap().fail_revokes = failing;
+    }));
+    let refusal = broker(fixture)
+        .issue(&IssueRequest {
+            credential: "shop-push".to_owned(),
+            session: SESSION.to_owned(),
+            holder: None,
+            parent: None,
+            delegation: None,
+        })
+        .unwrap_err();
+    assert!(refusal.contains("the gate refuses"), "{refusal}");
+    let grants = broker(fixture).store().read_grants().0;
+    let refused = grants.iter().find(|grant| grant.failed.is_some());
+    (refusal, refused.unwrap().id.clone())
+}
+
+/// It was minted, the gate then refused it, and one try to revoke it is not enough.
+#[test]
+fn a_refused_credential_stays_open_until_a_probe_shows_it_dead() {
+    // Who finishes it: the session's next hook, another session's, or `broker verify`; the last two
+    // even if the note that something is pending is lost.
+    for finisher in ["own hook", "another session", "verify"] {
+        let fixture = Arc::new(Fixture::new());
+        fixture.start(SESSION);
+        let (refusal, id) = refused_after_minting(&fixture, 1);
+        assert!(refusal.contains("not proven revoked yet"), "{refusal}");
+        assert!(!refusal.contains("was revoked again"), "{refusal}");
+        assert_eq!(fixture.github.live_tokens(), 1);
+        let broker = broker(&fixture);
+        let node = broker.store().grant(&id).unwrap().unwrap().node;
+        assert_eq!(broker.still_open().0, [(SESSION.to_owned(), node.clone())]);
+        std::thread::sleep(Duration::from_millis(300));
+        if finisher == "own hook" {
+            call(&fixture, SESSION);
+        } else {
+            std::fs::remove_dir_all(fixture.env.state.join("broker").join("pending")).unwrap();
+            if finisher == "verify" {
+                let reports = broker.cascade_all(BUDGET);
+                assert!(reports.iter().all(|r| r.errors.is_empty()), "{reports:?}");
+            } else {
+                fixture.start(LATER);
+                call(&fixture, LATER);
+            }
+        }
+        assert_eq!(fixture.github.live_tokens(), 0, "{finisher}");
+        assert!(verified(&fixture, &id), "{finisher}");
+        assert_eq!(broker.still_open().0, [], "{finisher}");
+        // The log never named it, so it says nothing about it.
+        assert!(broker.standing(SESSION).unwrap().is_empty());
+        assert!(!broker.has_work(&GuardSession::new(&fixture.env, SESSION)));
+    }
+}
+
+#[test]
+fn a_refused_credential_can_be_revoked_by_hand() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    let (_, id) = refused_after_minting(&fixture, 1);
+    // Records written before their revocation was requested at once have none.
+    change(&fixture, &id, |grant| {
+        grant.as_object_mut().unwrap().remove("revocation");
+    });
+    let ids = std::slice::from_ref(&id);
+    let reports = broker(&fixture).revoke(ids, BUDGET).unwrap();
+    assert!(reports[0].errors.is_empty(), "{reports:?}");
+    assert_eq!(reports[0].verified.len(), 1, "{reports:?}");
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+/// The other process read the grant's record when it was saved, before the grant was refused.
+#[test]
+fn a_credential_another_broker_process_saw_before_it_was_refused_stays_pending() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    // Once revoked, its probes see it live for almost 8 s.
+    fixture.github.state.lock().unwrap().lag = 5;
+    let old = issue_to(&fixture, SESSION, "shop-read");
+    fixture.github.state.lock().unwrap().lag = 0;
+    let working = std::cell::Cell::new(None);
+    let meanwhile = || {
+        let (fixture, old) = (fixture.clone(), old.clone());
+        working.set(Some(std::thread::spawn(move || {
+            broker(&fixture).revoke(&[old], Duration::from_secs(20))
+        })));
+        std::thread::sleep(Duration::from_millis(600));
+    };
+    broker(&fixture)
+        .issue_in(
+            &FailsAfterRecording(GuardSession::new(&fixture.env, SESSION), Some(&meanwhile)),
+            &CredentialRequest {
+                credential: "shop-push".to_owned(),
+                holder: None,
+                parent: None,
+                delegation: None,
+            },
+        )
+        .unwrap_err();
+    let working = working.take().unwrap();
+    assert!(!working.is_finished());
+    working.join().unwrap().unwrap();
+    assert_eq!(broker(&fixture).still_open().0.len(), 1);
+    let (pending, _) = broker(&fixture).store().pending();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
+/// Another broker process holds the lock for longer than a refusal waits, and at its end notes that
+/// nothing is pending in the session.
+#[test]
+fn a_credential_refused_while_another_broker_process_works_stays_pending() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.start(SESSION);
+    // Once revoked, its probes see it live for almost 8 s.
+    fixture.github.state.lock().unwrap().lag = 5;
+    let old = issue_to(&fixture, SESSION, "shop-read");
+    fixture.github.state.lock().unwrap().lag = 0;
+    let long = Duration::from_secs(20);
+    let id = std::thread::scope(|scope| {
+        let working = scope.spawn(|| broker(&fixture).revoke(std::slice::from_ref(&old), long));
+        std::thread::sleep(Duration::from_millis(300));
+        let (refusal, id) = refused_after_minting(&fixture, 0);
+        assert!(!working.is_finished());
+        assert!(refusal.contains("not proven revoked yet"), "{refusal}");
+        // It was tried all the same.
+        assert_eq!(fixture.github.live_tokens(), 0);
+        working.join().unwrap().unwrap();
+        id
+    });
+    assert!(verified(&fixture, &old));
+    assert!(!verified(&fixture, &id));
+    let (pending, _) = broker(&fixture).store().pending();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
+/// Opening a session in the last hour of its delegation renews that, each time it is opened.
+#[test]
+fn a_session_whose_delegation_is_about_to_expire_gets_a_credential() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut env = fixture.env.clone();
+    env.now_ms += 7 * 24 * HOUR - HOUR / 2;
+    let broker = Broker::open(&env).unwrap().unwrap();
+    let issued = broker.issue(&IssueRequest {
+        credential: "shop-push".to_owned(),
+        session: SESSION.to_owned(),
+        holder: None,
+        parent: None,
+        delegation: None,
+    });
+    assert!(issued.is_ok(), "{:?}", issued.err());
 }
 
 /// A renewal happens while the agent works. Whatever a slow server takes to mint, the session's hooks
@@ -357,24 +526,6 @@ fn a_session_is_not_locked_while_a_credential_is_minted_and_exposure_in_between_
     assert!(refusal.contains("it was revoked again"), "{refusal}");
     assert_eq!(fixture.github.state.lock().unwrap().tokens.len(), 1);
     assert_eq!(fixture.github.live_tokens(), 0);
-}
-
-/// Opening a session in the last hour of its delegation renews that, each time it is opened.
-#[test]
-fn a_session_whose_delegation_is_about_to_expire_gets_a_credential() {
-    let fixture = Fixture::new();
-    fixture.start(SESSION);
-    let mut env = fixture.env.clone();
-    env.now_ms += 7 * 24 * HOUR - HOUR / 2;
-    let broker = Broker::open(&env).unwrap().unwrap();
-    let issued = broker.issue(&IssueRequest {
-        credential: "shop-push".to_owned(),
-        session: SESSION.to_owned(),
-        holder: None,
-        parent: None,
-        delegation: None,
-    });
-    assert!(issued.is_ok(), "{:?}", issued.err());
 }
 
 // ----- Finishing what other sessions left -------------------------------------------------------
