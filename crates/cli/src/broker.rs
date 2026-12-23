@@ -394,7 +394,23 @@ fn describe(revoked: &receipt::Revoked) -> String {
 /// Prints what is not proven by a session's log, or by the broker's records of what the log does not
 /// show, and returns how many revocations that is. Those still open are the run's to report.
 fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
-    let logged = broker.standing(session).map_err(anyhow::Error::msg)?;
+    let mut logged = broker.standing(session).map_err(anyhow::Error::msg)?;
+    let grants = broker.store().session_grants(session).0;
+    if broker.ended(session) {
+        say!(
+            "session {session}: what the guard kept beside its log is gone, so the broker's own records say what became of its credentials, and no receipt is written"
+        );
+        logged.retain(|revoked| {
+            revoked.outcome != receipt::Outcome::Open
+                || !grants.iter().any(|grant| {
+                    grant.node == revoked.credential
+                        && grant
+                            .revocation
+                            .as_ref()
+                            .is_some_and(|known| known.closed())
+                })
+        });
+    }
     let mut unproven: Vec<String> = logged
         .iter()
         .filter(|revoked| revoked.outcome != receipt::Outcome::ProvenDead)
@@ -402,7 +418,7 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
         .collect();
     let now = now_ms();
     // `finish` names those that cannot be read.
-    for grant in broker.store().session_grants(session).0 {
+    for grant in &grants {
         if grant
             .revocation
             .as_ref()
@@ -412,13 +428,15 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
                 .any(|revoked| revoked.credential == grant.node)
         {
             unproven.push(format!(
-                "{}: {}, says the broker's record. The log {} shows it",
+                "{}: {}, says the broker's record. The log {} it",
                 grant.node,
                 grant.status(now),
                 if grant.failed.is_some() {
-                    "never"
+                    "never shows"
+                } else if grant.asked_off_the_log() || broker.ended(session) {
+                    "does not show"
                 } else {
-                    "no longer"
+                    "no longer shows"
                 }
             ));
         }
@@ -430,6 +448,34 @@ fn print_unproven(broker: &Broker, session: &str) -> Result<usize> {
         say!("  {line}");
     }
     Ok(unproven.len())
+}
+
+/// Prints which of a session's credentials may still work although nothing shows a request to revoke
+/// them, if what the guard kept about the session is gone: a request may have gone with it. Returns
+/// how many there are.
+fn print_unasked(broker: &Broker, session: &str) -> Result<usize> {
+    if !broker.ended(session) {
+        return Ok(0);
+    }
+    let logged = broker.standing(session).map_err(anyhow::Error::msg)?;
+    let now = now_ms();
+    let mut unasked = 0;
+    for grant in broker.store().session_grants(session).0 {
+        if grant.revocation.is_none()
+            && grant.expires_ms > now
+            && !logged
+                .iter()
+                .any(|revoked| revoked.credential == grant.node)
+        {
+            unasked += 1;
+            say!(
+                "{} may still work, and a request to revoke it may be lost: `sanitaire broker revoke {}` revokes it",
+                grant.node,
+                grant.id
+            );
+        }
+    }
+    Ok(unasked)
 }
 
 fn revoke(env: &Env, grants: &[String]) -> Result<()> {
@@ -491,7 +537,11 @@ fn verify(env: &Env, session: Option<&str>, budget: u64) -> Result<()> {
         if !report.is_empty() {
             print_report(&report);
         }
+        let unasked = print_unasked(&broker, session)?;
         finish(&broker, std::slice::from_ref(&report))?;
+        if unasked > 0 {
+            bail!("{unasked} credential(s) may still work");
+        }
         say!("nothing left to prove in session {session}");
         return Ok(());
     }

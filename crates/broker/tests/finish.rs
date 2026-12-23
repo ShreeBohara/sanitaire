@@ -240,7 +240,8 @@ fn one_failure_does_not_stop_the_other_revocations() {
     let mut asked = vec!["g-unknown".to_owned()];
     asked.extend(ids);
     let reports = broker(&fixture).revoke(&asked, BUDGET).unwrap();
-    assert_eq!(fixture.github.live_tokens(), 1, "{reports:?}");
+    // Not even the one whose log cannot take the request, but that is an error to repair.
+    assert_eq!(fixture.github.live_tokens(), 0, "{reports:?}");
     let errors: Vec<&String> = reports.iter().flat_map(|report| &report.errors).collect();
     assert!(
         errors.iter().any(|error| error.contains("g-unknown"))
@@ -1117,4 +1118,105 @@ fn a_hook_escapes_what_a_server_says() {
     let said = message(&fixture.read_web(SESSION).stdout);
     assert!(said.contains("\\u{1b}[2Jgone\\u{202e}"), "{said:?}");
     assert!(!said.contains(['\u{1b}', '\u{202e}']), "{said:?}");
+}
+
+/// What the guard keeps about a session can be lost in part or as a whole. Its credentials work on.
+#[test]
+fn a_person_can_revoke_a_credential_whose_sessions_log_cannot_take_the_request() {
+    for lost in ["session.json", "directory", "damaged"] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let broker = broker(&fixture);
+        let parent = issue_to(&fixture, SESSION, "shop-push");
+        let child = broker
+            .issue(&IssueRequest {
+                credential: "shop-read".to_owned(),
+                session: SESSION.to_owned(),
+                holder: None,
+                parent: Some(parent.clone()),
+                delegation: None,
+            })
+            .unwrap()
+            .grant
+            .id;
+        let other = issue_to(&fixture, SESSION, "shop-push");
+        let dir = fixture.env.store().session_dir(SESSION);
+        match lost {
+            "session.json" => std::fs::remove_file(dir.join("session.json")).unwrap(),
+            "directory" => std::fs::remove_dir_all(&dir).unwrap(),
+            _ => std::fs::write(dir.join("session.json"), "{").unwrap(),
+        }
+        let asked = std::slice::from_ref(&parent);
+        let reports = broker.revoke(asked, Duration::from_secs(5)).unwrap();
+        for id in [&parent, &child] {
+            assert!(verified(&fixture, id), "{lost}: {reports:?}");
+        }
+        assert_eq!(fixture.github.live_tokens(), 1, "{lost}: what nobody named");
+        assert!(grant(&fixture, &other)["revocation"].is_null(), "{lost}");
+        let order = |id: &str| grant(&fixture, id)["revocation"]["order"].as_u64();
+        assert!(order(&parent) < order(&child), "{lost}: parents first");
+        // A damaged file is still to be repaired, so it is named.
+        let fine = reports.iter().all(|report| report.errors.is_empty());
+        assert_eq!(fine, lost != "damaged", "{lost}: {reports:?}");
+        assert!(broker.still_open().0.is_empty(), "{lost}");
+        if fine {
+            assert!(broker.cascade_all(Duration::from_secs(1)).is_empty());
+            assert_eq!(
+                broker.store().pending().0,
+                [],
+                "{lost}: no hook looks again"
+            );
+        }
+    }
+}
+
+/// The request is only in the broker's record, so that must be enough for whoever retries.
+#[test]
+fn a_request_the_log_could_not_take_is_retried_until_a_probe_shows_it_dead() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    fixture.start(LATER);
+    let id = issue_to(&fixture, SESSION, "shop-push");
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    let broker = broker(&fixture);
+    let asked = std::slice::from_ref(&id);
+    let _ = broker.revoke(asked, Duration::from_millis(500)).unwrap();
+    assert_eq!(broker.still_open().0.len(), 1);
+    // The note that says so can be lost too.
+    broker.store().set_pending(SESSION, None).unwrap();
+    assert!(!broker.cascade_all(Duration::from_millis(500)).is_empty());
+    assert_eq!(broker.still_open().0.len(), 1);
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    call_until(&fixture, LATER, || verified(&fixture, &id));
+    assert!(broker.still_open().0.is_empty());
+}
+
+/// The file was only moved, or a hook of the session wrote it anew. A later fence asks for every credential the log names, and then the log
+/// has to get the outcome.
+#[test]
+fn a_fence_that_asks_again_gets_the_outcome_into_the_log() {
+    for moved in [true, false] {
+        let fixture = Fixture::new();
+        fixture.start(SESSION);
+        let id = issue_to(&fixture, SESSION, "shop-push");
+        let dir = fixture.env.store().session_dir(SESSION);
+        let (state, hidden) = (dir.join("session.json"), dir.join("hidden"));
+        std::fs::rename(&state, &hidden).unwrap();
+        let broker = broker(&fixture);
+        broker.revoke(&[id], Duration::from_secs(3)).unwrap();
+        if moved {
+            std::fs::rename(&hidden, &state).unwrap();
+            assert!(broker.standing(SESSION).unwrap().is_empty());
+        }
+        assert!(broker.still_open().0.is_empty(), "moved: {moved}");
+        call_until(&fixture, SESSION, || {
+            fixture.read_web(SESSION);
+            receipts(&fixture) == 1
+        });
+        let standing = broker.standing(SESSION).unwrap();
+        assert_eq!(standing.len(), 1, "moved: {moved}");
+        assert_eq!(standing[0].outcome, receipt::Outcome::ProvenDead);
+    }
 }

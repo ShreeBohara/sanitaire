@@ -899,3 +899,38 @@ fn a_refused_credential_that_expired_unproven_is_not_called_revoked() {
     assert!(!said.contains("had been revoked already"), "{said}");
     client.close();
 }
+
+/// The log could not take the request, so only the broker's record says who asked.
+#[test]
+fn an_operators_revocation_holds_although_the_log_does_not_have_it() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    let held = grants(&fixture)[0].id.clone();
+    let state = fixture.env.store().session_dir(SESSION);
+    let state = state.join("session.json");
+    let kept = std::fs::read(&state).unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    broker.revoke(&[held], Duration::from_secs(3)).unwrap();
+    assert_eq!(fixture.github.live_tokens(), 0);
+    std::fs::write(&state, kept).unwrap();
+    for _ in 0..2 {
+        assert_stopped(&policy.check(&json!({}), false));
+    }
+    assert_eq!(fixture.github.live_tokens(), 0);
+}
+
+#[test]
+fn a_launcher_that_leaves_revokes_its_credentials_without_the_sessions_record() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut policy = launcher(&fixture, SESSION);
+    policy.first_environment();
+    assert_eq!(fixture.github.live_tokens(), 1);
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    policy.finish();
+    assert_eq!(fixture.github.live_tokens(), 0);
+}

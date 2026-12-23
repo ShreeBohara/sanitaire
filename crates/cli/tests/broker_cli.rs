@@ -537,6 +537,41 @@ fn verify_finds_a_request_without_the_sessions_record() {
     assert!(!output.contains("no revocation is open"), "{output}");
 }
 
+/// The broker's own record says then what became of them. A session nobody knows is still an error.
+#[test]
+fn verify_goes_by_the_brokers_record_without_the_sessions() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let path = issue(&fixture, "shop-push");
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let dir = fixture.env.store().session_dir(SESSION);
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    // It still works, and a request for it may have been lost with the file.
+    let (success, output) = run(&fixture, FOR_SESSION);
+    assert!(!success, "{output}");
+    assert!(!output.contains("nothing left to prove"), "{output}");
+    assert!(output.contains(&format!("broker revoke {id}")), "{output}");
+    fixture.github.state.lock().unwrap().fail_revokes = usize::MAX;
+    let broker = Broker::open(&fixture.env).unwrap().unwrap();
+    let _ = broker.revoke(&[id], std::time::Duration::from_millis(500));
+    for args in [FOR_SESSION, FOR_ALL] {
+        let (success, output) = run(&fixture, args);
+        assert!(!success, "{output}");
+        assert!(
+            output.contains("credential://broker/shop-push/"),
+            "{output}"
+        );
+    }
+    fixture.github.state.lock().unwrap().fail_revokes = 0;
+    let (success, output) = run(&fixture, &["broker", "verify", "--session", SESSION]);
+    assert!(success, "{output}");
+    assert!(output.contains("no receipt"), "{output}");
+    assert_eq!(fixture.github.live_tokens(), 0);
+    let (success, output) = run(&fixture, &["broker", "verify", "--session", "nobodys"]);
+    assert!(!success, "{output}");
+    assert!(output.contains("no session"), "{output}");
+}
+
 /// The log never names a credential that was refused after it was minted.
 #[test]
 fn verify_and_status_show_a_refused_credential_that_may_still_work() {

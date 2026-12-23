@@ -192,6 +192,9 @@ Never committed; ask the owner before any new download or paid API call.
     credential, and a revocation ends although `session.json` is gone. A new credential reaches the
     server although the log cannot be read just then, a client that leaves during a renewal is not
     waited for, and an answer the launcher cannot parse still answers its call.
+  - Then smaller fixes: `broker revoke`, and a launcher that leaves, also revoke a credential whose
+    session's log cannot take the request. The broker's own record has it then, and there is no
+    receipt.
   - Left as it is: a clean session's hooks and the launcher give up on a credential server that needs
     more than about half a second per answer. `broker verify` waits longer.
 - **2026-11-29:**

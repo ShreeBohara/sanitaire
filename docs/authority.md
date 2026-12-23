@@ -249,10 +249,14 @@ answers, to the revocation and to the probe. So a server that needs more than ab
 each is only waited for by an exposed session's hooks and by `broker verify`. The launcher does not
 get that far either: Claude Code gives it half a second as it leaves.
 
-If a session's `session.json` is gone, nothing can be added to its log. Only what was requested
-before that is still revoked and probed. The outcome is then in the broker's own record, which
-`broker status` shows, and `broker verify` goes by that. There is no receipt. If the file comes back,
-`broker verify` adds the outcome to the log.
+If a session's `session.json` is gone, nothing can be added to its log, and no receipt is written.
+What was requested before that is still revoked and probed. `broker revoke` still works too, also on
+what was derived from the grant: the broker keeps the request in its own record. The outcome is then
+in that record, which `broker status` shows, and `broker verify` goes by that. If the file comes back,
+`broker verify` adds the outcome of every request the log has. A request may have been lost with the
+file, so `broker verify --session` also names each credential that may still work without a recorded
+request, and exits 1. If the log cannot take a request for another reason, such as a damaged file, the
+credential is revoked all the same. The command then says so and exits 1.
 
 Failed tries wait like probes do: 250 ms, doubling, at most a minute, or an hour once the credential
 has expired. The waits are on disk, so sessions share them. A longer one was written while the clock

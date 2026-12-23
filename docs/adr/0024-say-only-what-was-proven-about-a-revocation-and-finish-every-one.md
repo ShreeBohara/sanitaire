@@ -94,7 +94,8 @@ against that rule, we found places where it does not hold:
   replaces it. That is housekeeping, not an incident: no receipt, and no notice unless it stays open.
   A fence before the restart is done revokes both, and a call is not let through on the old one.
 - **An operator's revocation is final, also during a renewal.** The kernel requests each credential
-  once, and the log keeps that first request. So the launcher asks the log who came first. If an
+  once, and the log keeps that first request. So the launcher asks the log who came first, and the
+  broker's record of a request the log could not take. If an
   operator revoked the credential being replaced, its replacement is revoked too, and calls are
   refused. If a fence did, and the session was released since, the server gets fresh credentials. While
   the log cannot be read, calls are refused.
@@ -135,7 +136,11 @@ against that rule, we found places where it does not hold:
   `broker verify`. The launcher does not get that far as it leaves: Claude Code gives it half a second.
 - **A session whose `session.json` is gone still ends.** Nothing can be added to its log, so the
   broker's own record says what became of its credentials. If the file comes back, the log gets it.
-  Only what was requested before the file went is still revoked.
+- **Whoever asks for a revocation gets it, even if the log cannot take the request.** The broker then
+  keeps the request in its own record, with who asked, and requests what was derived from the
+  credential as well. The price is evidence: the log does not show the request, and no receipt is
+  written. Refusing would keep the evidence whole and leave the credential working. If only
+  `session.json` is gone, nothing can be repaired, so that is no error. Anything else is one.
 - **What still works goes first.** Credentials that are still valid are revoked before expired ones.
 
 ### Where credentials really derive from one another
