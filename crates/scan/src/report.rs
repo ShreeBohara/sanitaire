@@ -138,6 +138,18 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "SAN108",
+        name: "vulnerable-agent-action",
+        severity: Severity::High,
+        summary: "`anthropics/claude-code-action` runs in a version from before 1.0.298, or in one that cannot be told. Before 1.0.298, someone without write access to the repository may be able to run commands in the job or reach its credentials.",
+        help: "Use `v1`, or pin the commit of 1.0.298 or later with its version in a comment. If the old version is in `actions.lock`, run `gh actions-lock --relock`. If an old version ran on text from outsiders, replace the secrets that its workflow uses.",
+        references: &[
+            "https://github.com/anthropics/claude-code-action/security/advisories/GHSA-3p87-cmgv-85j2",
+            "https://github.com/anthropics/claude-code-action/blob/main/docs/migration-guide.md",
+            "https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles",
+        ],
+    },
+    Rule {
         id: "SAN201",
         name: "claude-local-settings-committed",
         severity: Severity::Medium,

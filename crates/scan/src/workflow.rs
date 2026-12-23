@@ -1089,17 +1089,16 @@ impl Workflow {
     /// # Errors
     /// Returns a message if the file is not valid YAML or not a workflow.
     pub fn parse(path: &str, source: &str) -> Result<Self, String> {
-        let mut workflow = Self::read(path, source)?;
+        let mut workflow = Self::read(path, &yaml::parse(source)?, source.len())?;
         workflow.follow_steps(&Repo::default());
         Ok(workflow)
     }
 
-    /// Parses a workflow file. [`Workflow::follow`] works out what it starts.
+    /// Reads a workflow file of `size` bytes. [`Workflow::follow`] works out what it starts.
     ///
     /// # Errors
-    /// Returns a message if the file is not valid YAML or not a workflow.
-    pub fn read(path: &str, source: &str) -> Result<Self, String> {
-        let root = yaml::parse(source)?;
+    /// Returns a message if the file is not a workflow.
+    pub fn read(path: &str, root: &Node, size: usize) -> Result<Self, String> {
         let on = root
             .entries()
             .iter()
@@ -1168,7 +1167,7 @@ impl Workflow {
             .unwrap_or_default();
         Ok(Self {
             path: path.to_owned(),
-            name: text(&root, "name"),
+            name: text(root, "name"),
             triggers,
             permissions: Permissions::parse(root.get("permissions")),
             env: pairs(root.get("env")),
@@ -1178,9 +1177,9 @@ impl Workflow {
                     .get("workflow_call")
                     .and_then(|call| call.get("inputs")),
             ),
-            directory: run_default(&root, "working-directory"),
-            shell: run_default(&root, "shell"),
-            size: source.len(),
+            directory: run_default(root, "working-directory"),
+            shell: run_default(root, "shell"),
+            size,
             not_followed: Vec::new(),
             unread: BTreeSet::new(),
         })

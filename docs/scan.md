@@ -45,12 +45,13 @@ binaries are published.
 | SAN105 `cache-poisoning-path` | critical (high if the shell is limited) | An exposed agent with a shell, in the default branch's cache scope, while a workflow holding secrets restores caches | Clinejection |
 | SAN106 `agent-to-agent-escalation` | critical | A privileged agent that obeys comments or labels from trusted accounts, plus an exposed agent that can write them as one | Google ADK |
 | SAN107 `long-lived-publish-token` | medium | Package publishing with a long-lived registry token instead of OIDC trusted publishing | Clinejection |
+| SAN108 `vulnerable-agent-action` | high, medium if the version cannot be told | `anthropics/claude-code-action` before 1.0.298, in a workflow, in an action of the repository or in `actions.lock` ([details](#versions-of-claude-code-action)) | GHSA-3p87-cmgv-85j2 |
 | SAN201 `claude-local-settings-committed` | medium | `.claude/settings.local.json` under version control | Apiiro |
 | SAN202 `secret-in-agent-config` | critical | Plaintext credentials in the settings of agents or in MCP configurations | Apiiro, infostealer reports |
 | SAN203 `permission-bypass` | medium | `bypassPermissions`, `Bash(*)`, `--dangerously-skip-permissions`, `--yolo` in settings, scripts or unattended CI agents | Agents deleting home directories in YOLO mode |
 | SAN204 `unpinned-mcp-server` | low | MCP servers launched from packages or images without a pinned version | Supply-chain compromises of CI tools |
 | SAN205 `startup-command` | medium, high with a sign of an attack | Settings that run a command when somebody opens the repository ([details](#commands-that-run-when-a-repository-is-opened)) | AI Hulud |
-| SAN301 `file-not-analyzed` | high, fails at every level | A workflow, settings file, MCP configuration or suppression file that could not be read or parsed | A clean result must mean the files were read |
+| SAN301 `file-not-analyzed` | high, fails at every level | A workflow, settings file, MCP configuration, lock file or suppression file that could not be read or parsed | A clean result must mean the files were read |
 
 ## How paths are built
 
@@ -130,6 +131,32 @@ SAN101 to SAN106 carry their path in the kernel's vocabulary (`feed://`, `agent:
 `ci_cache://`, `credential://`), plus the authority reachable at the end of it. The other rules are
 about one place, not a path, and carry only its location. The JSON report merges every path into one
 attack graph. SARIF output renders each path as a code flow, so GitHub can show the steps.
+
+## Versions of claude-code-action
+
+Before 1.0.298, someone without write access to a repository may be able to run commands in a job of
+`anthropics/claude-code-action`, or reach its credentials
+([GHSA-3p87-cmgv-85j2](https://github.com/anthropics/claude-code-action/security/advisories/GHSA-3p87-cmgv-85j2)).
+SAN108 checks every use of it, whatever starts the workflow:
+
+| Reference | Result |
+|---|---|
+| `v1`, `main`, `v1.0.298` or later | Nothing. `v1` moves with every release |
+| `v1.0.297` or earlier, `v0`, `beta` | High. The last two do not get the fix, so [move to `v1`](https://github.com/anthropics/claude-code-action/blob/main/docs/migration-guide.md) |
+| The commit of a release | By the version of that commit. If the comment behind it says something else, the finding says so |
+| Another commit, with a later version in its comment | A note, because the scanner cannot check the comment |
+| Any other commit, branch or tag, a version that an expression gives, or a copy under another owner | Medium, because the scanner cannot tell the version |
+
+- The scanner does not go online. It holds a list of all releases up to 1.0.298, with their commits.
+- It looks for references in workflows and in the repository's own actions. It reads inputs,
+  variables and matrices too, because some actions run another one that these name.
+- An `actions.lock` file
+  [decides which commit runs](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles),
+  even after the tag has moved on. So `v1` can be an old version. The finding is then in
+  `actions.lock`, and `gh actions-lock --relock` updates it. The file also names actions that other
+  actions use.
+- `v1` got the fix on 12 December 2026. If a workflow ran on text from outsiders before that, replace
+  the secrets it uses.
 
 ## Commands that run when a repository is opened
 
@@ -285,11 +312,14 @@ What it does not see:
   event text in the prompt of a gated agent as SAN102 at medium. It cannot tell when the agent
   fetches the text itself.
 - **Other repositories.** A reusable workflow elsewhere gets a note. An action elsewhere does not,
-  unless it is a known agent, is given a command, or takes a prompt and a model key.
+  unless it is a known agent, is given a command, or takes a prompt and a model key. An old
+  `anthropics/claude-code-action` inside of either is seen only if `actions.lock` names it. One that
+  was copied into this repository is not seen.
 - **Values set at run time.** A command built from a step's output, `GITHUB_ENV`, a download or a
   file written earlier in the job is not followed. Where the command itself shows this, it gets a
   note. If a step gives a variable another value through `GITHUB_ENV`, the value in the workflow is
-  still the one that is read.
+  still the one that is read. An action that an expression picks among several is not checked for its
+  version.
 - **Some ways to start a program.** An agent started in one of these ways is missed, often without a
   note:
   - by Python code that calls it through a library or in a way the scanner does not know;

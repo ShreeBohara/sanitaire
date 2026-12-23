@@ -35,6 +35,7 @@ pub mod signs;
 pub mod startup;
 pub mod suppress;
 pub mod text;
+pub mod versions;
 pub mod workflow;
 pub mod yaml;
 
@@ -55,6 +56,7 @@ use crate::{
     gate::TemplateLabels,
     report::{Collected, FileError, Location, Note},
     startup::Startup,
+    versions::Versions,
     workflow::Workflow,
 };
 
@@ -72,6 +74,9 @@ const SKIPPED_DIRS: &[&str] = &[
     "__pycache__",
     ".tox",
 ];
+
+/// The files that make a directory an action.
+const ACTION_FILES: [&str; 2] = ["action.yml", "action.yaml"];
 
 /// How deep the workspace walk goes. Whatever is deeper is reported as not analyzed.
 const MAX_DEPTH: usize = 40;
@@ -207,6 +212,11 @@ impl Walk {
             let name = entry.file_name();
             if file_type.is_dir() {
                 if SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
+                    // An action may have such a name too, as in `.github/actions/build`.
+                    let actions = ACTION_FILES.map(|name| path.join(name)).into_iter();
+                    let actions = actions.filter(|path| path.is_file());
+                    self.files
+                        .extend(actions.filter(|path| !options.excluded(&relative(root, path))));
                     continue;
                 }
                 if depth < MAX_DEPTH {
@@ -410,15 +420,26 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
     let mut walk = Walk::default();
     walk.search(root, root, 0, options);
 
+    let mut versions = Versions::default();
+    let lock = root.join(versions::LOCK);
+    if lock.symlink_metadata().is_ok() && !options.excluded(versions::LOCK) {
+        let (text, problem) = read(root, &lock);
+        let text = text.trim_start_matches('\u{feff}');
+        if let Err(message) = problem.map_or_else(|| versions.lock(text), Err) {
+            walk.fail(versions::LOCK.to_owned(), message);
+        }
+    }
     let mut workflows = Vec::new();
     for path in workflow_files(root, options, &mut walk) {
         let name = relative(root, &path);
         collected.files_scanned += 1;
         let (text, problem) = read(root, &path);
-        let parsed = match problem {
-            Some(message) => Err(message),
-            None => Workflow::read(&name, text.trim_start_matches('\u{feff}')),
-        };
+        let text = text.trim_start_matches('\u{feff}');
+        let tree = problem.map_or_else(|| yaml::parse(text), Err);
+        let parsed = tree.and_then(|tree| {
+            versions.analyze(&name, text, &tree);
+            Workflow::read(&name, &tree, text.len())
+        });
         match parsed {
             Ok(workflow) => workflows.push(workflow),
             Err(message) => walk.fail(name, message),
@@ -448,6 +469,30 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Report> {
             });
         }
     }
+    // Other repositories may use an action that no workflow here does, and a workflow one that is in a
+    // directory of dependencies.
+    let found = walk.files.iter().map(|path| relative(root, path));
+    let used = repo.files_read().into_iter();
+    let used = used.filter_map(|path| follow::join("", &path));
+    let actions = found.chain(used.filter(|path| !options.excluded(path)));
+    let actions = actions.filter(|name| {
+        let file = name.rsplit('/').next().unwrap_or_default();
+        ACTION_FILES.contains(&file) && !versions::is_workflow(name)
+    });
+    for name in actions.collect::<BTreeSet<_>>() {
+        let (text, problem) = read(root, &root.join(&name));
+        if !versions::mentions(&text) && (problem.is_none() || !text.is_empty()) {
+            continue;
+        }
+        collected.files_scanned += 1;
+        let text = text.trim_start_matches('\u{feff}');
+        match problem.map_or_else(|| yaml::parse(text), Err) {
+            Ok(tree) => versions.analyze(&name, text, &tree),
+            Err(message) => walk.fail(name, message),
+        }
+    }
+    collected.findings.extend(versions.findings);
+    collected.notes.extend(versions.notes);
     // Several workflows may run the same script.
     let mut unread: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (file, why) in workflows.iter().flat_map(|workflow| &workflow.unread) {

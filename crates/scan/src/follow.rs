@@ -124,6 +124,14 @@ impl Repo {
         text
     }
 
+    /// The path of every file that was read.
+    #[must_use]
+    pub fn files_read(&self) -> Vec<String> {
+        let texts = self.texts.borrow();
+        let read = texts.iter().filter(|(_, text)| text.is_ok());
+        read.map(|(path, _)| path.clone()).collect()
+    }
+
     /// Where a file of the repository really is, and its size.
     fn locate(&self, path: &str) -> Option<(PathBuf, u64)> {
         let root = self.root.as_ref()?.canonicalize().ok()?;
