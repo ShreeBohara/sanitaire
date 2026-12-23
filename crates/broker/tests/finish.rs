@@ -359,6 +359,24 @@ fn a_session_is_not_locked_while_a_credential_is_minted_and_exposure_in_between_
     assert_eq!(fixture.github.live_tokens(), 0);
 }
 
+/// Opening a session in the last hour of its delegation renews that, each time it is opened.
+#[test]
+fn a_session_whose_delegation_is_about_to_expire_gets_a_credential() {
+    let fixture = Fixture::new();
+    fixture.start(SESSION);
+    let mut env = fixture.env.clone();
+    env.now_ms += 7 * 24 * HOUR - HOUR / 2;
+    let broker = Broker::open(&env).unwrap().unwrap();
+    let issued = broker.issue(&IssueRequest {
+        credential: "shop-push".to_owned(),
+        session: SESSION.to_owned(),
+        holder: None,
+        parent: None,
+        delegation: None,
+    });
+    assert!(issued.is_ok(), "{:?}", issued.err());
+}
+
 // ----- Finishing what other sessions left -------------------------------------------------------
 
 #[test]

@@ -226,7 +226,14 @@ impl Issuing for GuardIssuing<'_> {
     fn record(self: Box<Self>, journal: Value) -> Result<String, String> {
         // The session stays locked from this answer until the grant is recorded.
         let issuing = ops::begin_issue(self.env, &self.issue)?;
-        if issuing.holder() != self.holder || issuing.delegation() != self.delegation.as_ref() {
+        // On whose behalf it was minted must still hold. Opening a session whose delegation is about
+        // to expire renews it, so its times and ids may differ.
+        let behalf = |facts: Option<&DelegationFacts>| {
+            facts.map(|facts| (facts.principal.clone(), facts.act.clone()))
+        };
+        if issuing.holder() != self.holder
+            || behalf(issuing.delegation()) != behalf(self.delegation.as_ref())
+        {
             return Err("the holder's delegation changed while it was minted".to_owned());
         }
         issuing.record(self.env, journal)
