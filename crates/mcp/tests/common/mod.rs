@@ -58,6 +58,8 @@ fn fake_server(
     };
     // Like the SDKs, each server numbers its questions from 0.
     let mut asked: Vec<Value> = Vec::new();
+    // Calls it answers only when its input has ended.
+    let mut last: Vec<Value> = Vec::new();
     for line in BufReader::new(stdin).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -123,6 +125,11 @@ fn fake_server(
                         send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
                     }
                     "exit" => return 3,
+                    "die" => {
+                        thread::sleep(Duration::from_millis(500));
+                        return 3;
+                    }
+                    "last" => last.push(id),
                     _ => send(
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{
                         "type": "text",
@@ -138,6 +145,10 @@ fn fake_server(
                 "error": { "code": -32601, "message": "not found" } })),
             _ => {}
         }
+    }
+    for id in last {
+        thread::sleep(Duration::from_millis(300));
+        send(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } }));
     }
     0
 }

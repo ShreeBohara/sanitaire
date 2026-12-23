@@ -12,7 +12,7 @@ use std::{
 };
 
 use common::{Client, FakeSpawner, Scripted, is_error, text};
-use sanitaire_mcp::proxy::{Policy, Verdict};
+use sanitaire_mcp::proxy::{Handle, Policy, Spawner, Started, Verdict};
 use serde_json::json;
 
 fn env(token: &str) -> Vec<(String, String)> {
@@ -624,4 +624,126 @@ fn a_client_that_leaves_during_a_restart_is_not_waited_for() {
     let _ = client.leave();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(finished.load(Ordering::SeqCst), 1);
+}
+
+// ----- No request is left without an answer -----------------------------------------------------
+
+fn call(client: &mut Client, tool: &str) -> u64 {
+    client.request("tools/call", json!({ "name": tool, "arguments": {} }))
+}
+
+fn error(client: &Client, request: u64) -> String {
+    let answer = client.until(request).pop().unwrap();
+    answer["error"]["message"].as_str().unwrap().to_owned()
+}
+
+/// Asks about each call for a while, and has the second one wait.
+struct Pondering(Duration, VecDeque<Verdict>);
+
+impl Policy for Pondering {
+    fn first_environment(&mut self) -> Vec<(String, String)> {
+        env("ghs_one")
+    }
+
+    fn check(&mut self, _message: &serde_json::Value, _busy: bool) -> Verdict {
+        let verdict = self.1.pop_front().unwrap_or(Verdict::Forward);
+        if matches!(verdict, Verdict::Wait(_)) {
+            std::thread::sleep(self.0);
+        }
+        verdict
+    }
+}
+
+#[test]
+fn a_held_back_call_does_not_wait_for_a_server_that_died() {
+    // It dies while the call waits, or while the policy is asked about it.
+    for pondering in [Duration::ZERO, Duration::from_secs(1)] {
+        let verdicts = VecDeque::from([
+            Verdict::Forward,
+            Verdict::Wait(Duration::from_secs(20)),
+            Verdict::Restart(env("ghs_two")),
+        ]);
+        let policy = Pondering(pondering, verdicts);
+        let mut client = Client::start(policy, FakeSpawner::default());
+        client.handshake();
+        let started = Instant::now();
+        let open = call(&mut client, "die");
+        let held = call(&mut client, "whoami");
+        let told = error(&client, open);
+        assert!(told.contains("may or may not have completed"), "{told}");
+        let answer = client.until(held).pop().unwrap();
+        assert!(text(&answer).contains("generation=2"), "{answer}");
+        assert!(started.elapsed() < Duration::from_secs(15), "{pondering:?}");
+        client.close();
+    }
+}
+
+#[test]
+fn every_call_is_answered_when_the_server_does_not_start_again() {
+    let spawner = FakeSpawner::default();
+    spawner.broken.store(2, Ordering::SeqCst);
+    let verdicts = VecDeque::from([Verdict::Restart(env("ghs_two"))]);
+    let mut client = Client::start(Scripted::new(env("ghs_one"), verdicts), spawner);
+    client.handshake();
+    let calls: Vec<u64> = (0..4).map(|_| call(&mut client, "whoami")).collect();
+    cancel(&mut client, calls[2]);
+    let told = error(&client, calls[0]);
+    assert!(told.contains("did not start again"), "{told}");
+    let told = error(&client, calls[1]);
+    assert!(told.contains("never saw this request"), "{told}");
+    // Nobody waits for the third one any more.
+    let last = client.until(calls[3]);
+    assert_eq!(last.len(), 1, "{last:?}");
+    let _ = client.relay.take().unwrap().join().unwrap().unwrap_err();
+}
+
+#[test]
+fn calls_are_answered_when_the_server_exits() {
+    let mut client = Client::start(
+        Scripted::new(env("ghs_one"), VecDeque::new()),
+        FakeSpawner::default(),
+    );
+    client.handshake();
+    let hanging = call(&mut client, "hang");
+    call(&mut client, "exit");
+    let told = error(&client, hanging);
+    assert!(told.contains("ended before it answered"), "{told}");
+    assert_eq!(client.relay.take().unwrap().join().unwrap().unwrap(), 3);
+}
+
+/// Servers that have ended by the time their last words arrive.
+struct EndedFirst(FakeSpawner);
+
+struct Ended(Box<dyn Handle>);
+
+impl Handle for Ended {
+    fn ended(&mut self) -> bool {
+        true
+    }
+
+    fn stop(&mut self, grace: Duration) -> Option<i32> {
+        self.0.stop(grace)
+    }
+}
+
+impl Spawner for EndedFirst {
+    fn spawn(&mut self, env: &[(String, String)]) -> std::io::Result<Started> {
+        let mut started = self.0.spawn(env)?;
+        started.handle = Box::new(Ended(started.handle));
+        Ok(started)
+    }
+}
+
+#[test]
+fn an_answer_that_arrives_after_the_old_server_has_ended_is_passed_on() {
+    let verdicts = VecDeque::from([Verdict::Forward, Verdict::Restart(env("ghs_two"))]);
+    let policy = Scripted::new(env("ghs_one"), verdicts);
+    let mut client = Client::start(policy, EndedFirst(FakeSpawner::default()));
+    client.handshake();
+    let last = call(&mut client, "last");
+    let next = call(&mut client, "whoami");
+    let answer = client.until(last).pop().unwrap();
+    assert!(answer.get("result").is_some(), "{answer}");
+    assert!(text(&client.until(next).pop().unwrap()).contains("generation=2"));
+    client.close();
 }
