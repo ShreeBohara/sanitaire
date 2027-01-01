@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p sanitaire-cli \
     && cp target/release/sanitaire /sanitaire
 
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git openssl python3 \
     && rm -rf /var/lib/apt/lists/*
